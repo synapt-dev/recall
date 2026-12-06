@@ -1,0 +1,395 @@
+"""Remove one value from a knowledge node everywhere recall keeps its text.
+
+A save over an existing node id appends a higher-revision row to
+``knowledge.jsonl`` and changes what recall returns, but every older row of the
+id stays on disk as written until a build compacts the file. For a value that
+must not survive (an address, a token), that is not enough: this module rewrites
+EVERY row of the named id, in the jsonl and in the index (the ``knowledge`` table,
+its ``knowledge_fts`` index, and any pending contradiction that quotes the
+value), then counts what is left.
+
+It rewrites only the declared CONTENT fields: ``content``, ``tags`` and
+``contradiction_note`` of the node (jsonl and index), and ``new_content``,
+``reason`` and ``claim_text`` of a pending contradiction. It COUNTS every text
+column, so a copy anywhere else still reads as a count. A value that sits in a
+structural field (an id, a status, a date, a category, a session id, a node
+reference) is REFUSED before anything is written, the backup included: rewriting
+a structural field would break the store, so the caller decides what to do.
+
+The value is read by the caller from a file or stdin, never from argv, and is
+never printed or logged here: results are counts only.
+
+Concurrency, stated: the jsonl rewrite is a read, a write beside the file and a
+swap, the same pattern as ``compact_knowledge``; it does not hold the lock
+``append_node`` takes, so a save that lands between the read and the swap is lost.
+Taking ``append_node``'s lock would not close it, because the swap replaces the
+file that lock is held on; only a separate lock file would. Run it while nothing
+is saving to the store.
+
+Scope, stated so the result is not read as more than it is: it reaches the one
+store it is pointed at. It does not reach copies of that store (backups, other
+gripspaces) or the session transcripts the value may also appear in; those are
+for the caller to name.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+MARKER = "[redacted]"
+CONTENT_KEYS = ("content", "tags", "contradiction_note")      # the node's content fields (jsonl keys and knowledge columns)
+PENDING_CONTENT = ("new_content", "reason", "claim_text")     # a pending contradiction's content columns
+
+
+class NodeNotFound(Exception):
+    """No row of the id exists in the jsonl; nothing was written."""
+
+
+class StructuralValue(Exception):
+    """The value sits in a structural field; nothing was written. ``places`` names fields only, never the value."""
+
+    def __init__(self, places):
+        super().__init__(", ".join(places))
+        self.places = list(places)
+
+
+class EmptyValue(Exception):
+    """An empty value would match everywhere; refused before any read."""
+
+
+@dataclass
+class RedactResult:
+    rows_rewritten: int       # jsonl rows of the id that held the value and were rewritten
+    jsonl_left: int           # occurrences of the value left in the whole jsonl
+    db_left: int              # rows in knowledge / pending_contradictions still holding it
+    fts_left: int             # knowledge_fts rows still matching it; -1 = the check could not run
+    backup_dir: Path | None = None   # the masked backup taken before the rewrite
+    backup_left: int = 0      # occurrences of the value left in the backup (jsonl + its tables)
+    chunks_left: int = -1     # transcript chunks still holding it; NOT touched by this command; -1 = not measured
+
+    @property
+    def clean(self) -> bool:
+        return (self.jsonl_left == 0 and self.db_left == 0 and self.fts_left == 0 and self.backup_left == 0)
+
+
+def _safe_load(line: str):
+    try:
+        return json.loads(line)
+    except ValueError:
+        return None
+
+
+def _utc_stamp() -> str:
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+
+
+def _scrub(obj, value: str):
+    """Replace ``value`` in every string of a JSON-shaped object (values, never keys)."""
+    if isinstance(obj, str):
+        return obj.replace(value, MARKER)
+    if isinstance(obj, list):
+        return [_scrub(v, value) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _scrub(v, value) for k, v in obj.items()}
+    return obj
+
+
+def _scrub_fields(rec: dict, value: str, keys) -> dict:
+    """``rec`` with ``value`` replaced in the named keys only; every other key is returned untouched."""
+    new = dict(rec)
+    for k in keys:
+        if k in new:
+            new[k] = _scrub(new[k], value)
+    return new
+
+
+def _forms(value: str) -> set[str]:
+    """The value as it can sit in the file: raw, and JSON-escaped (a quote or a non-ASCII character)."""
+    return {value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]}
+
+
+def _count_in_text(text: str, value: str) -> int:
+    return sum(text.count(f) for f in _forms(value))
+
+
+def redact_jsonl(path: Path, node_id: str, value: str) -> int:
+    """Rewrite every row of ``node_id`` that holds ``value``; every other row is written back byte for byte.
+
+    The new file is written beside the old one and swapped in with ``os.replace``, so a crash
+    before the swap leaves the original intact. Raises NodeNotFound (nothing written) when no
+    row carries the id.
+    """
+    raw = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    out: list[str] = []
+    seen = 0
+    changed = 0
+    for line in raw:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            out.append(line)
+            continue
+        if isinstance(rec, dict) and rec.get("id") == node_id:
+            seen += 1
+            new = _scrub_fields(rec, value, CONTENT_KEYS)
+            if new != rec:
+                changed += 1
+                out.append(json.dumps(new) + "\n")
+                continue
+        out.append(line)
+    if seen == 0:
+        raise NodeNotFound(node_id)
+    if changed == 0:
+        return 0
+    tmp = path.with_name(path.name + ".redact.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(out)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return changed
+
+
+def _fts_phrase(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
+def _text_cols(con: sqlite3.Connection, table: str) -> list[str]:
+    """Every TEXT column of ``table``, read from the schema so a column added later cannot hide a copy."""
+    return [r[1] for r in con.execute(f"PRAGMA table_info({table})") if "TEXT" in (r[2] or "").upper()]
+
+
+def _scrub_cell(v, value: str, col: str = ""):
+    """Replace ``value`` in one stored cell. Only the ``tags`` column holds JSON by the schema: it is scrubbed as the
+    DECODED object and written back with the encoding the save path uses, because a non-ASCII character, a quote or a
+    backslash sits in it as an escape that a replace on the raw text never matches. Every other column is plain text,
+    even when that text happens to parse as JSON, and gets a plain replace so its other characters are never re-encoded."""
+    if not isinstance(v, str):
+        return v
+    if col == "tags":
+        try:
+            obj = json.loads(v)
+        except ValueError:
+            obj = None
+        if isinstance(obj, (list, dict)):
+            new = _scrub(obj, value)
+            return json.dumps(new) if new != obj else v
+    return v.replace(value, MARKER)
+
+
+def _leaves(obj):
+    """Every string inside a decoded JSON object."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _leaves(v)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _leaves(v)
+
+
+def _cell_holds(c, value: str) -> bool:
+    """Does this stored cell still hold the value? Counted by a path of its own, NOT by the rewriter: the raw text in
+    every form, or any string leaf of the decoded JSON, so one regression in the rewriter cannot hide itself here."""
+    if not isinstance(c, str):
+        return False
+    if any(f in c for f in _forms(value)):
+        return True
+    try:
+        obj = json.loads(c)
+    except ValueError:
+        return False
+    return any(value in leaf for leaf in _leaves(obj))
+
+
+def _rows_holding(con: sqlite3.Connection, table: str, value: str) -> int:
+    """Counts only: rows of ``table`` where any TEXT cell still holds the value, raw or inside a JSON cell."""
+    cols = _text_cols(con, table)
+    if not cols:
+        return 0
+    n = 0
+    for row in con.execute(f"SELECT {','.join(cols)} FROM {table}"):
+        if any(_cell_holds(c, value) for c in row):
+            n += 1
+    return n
+
+
+def structural_places(jsonl_path: Path, db_path: Path | None, node_id: str, value: str) -> list[str]:
+    """Names (fields only, never the value) of the structural fields that hold the value: in the node's jsonl rows,
+    its ``knowledge`` row, and ANY pending contradiction row. Empty means the rewrite may go ahead."""
+    places: set[str] = set()
+    for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+        rec = _safe_load(line)
+        if isinstance(rec, dict) and rec.get("id") == node_id:
+            for k, v in rec.items():
+                if k not in CONTENT_KEYS and any(value in leaf for leaf in _leaves(v)):
+                    places.add(f"jsonl:{k}")
+    if db_path is not None and db_path.exists():
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+        try:
+            for table, where, args, content in (("knowledge", "id = ?", (node_id,), CONTENT_KEYS),
+                                                ("pending_contradictions", "1 = 1", (), PENDING_CONTENT)):
+                cols = _text_cols(con, table)
+                if not cols:
+                    continue
+                for row in con.execute(f"SELECT {','.join(cols)} FROM {table} WHERE {where}", args):
+                    for c, cell in zip(cols, row):
+                        if c not in content and _cell_holds(cell, value):
+                            places.add(f"{table}.{c}")
+        finally:
+            con.close()
+    return sorted(places)
+
+
+def redact_db(db_path: Path, node_id: str, value: str) -> None:
+    """Replace ``value`` in the index rows that carry the node's text, and drop the row's embedding.
+
+    The ``knowledge_au`` trigger keeps ``knowledge_fts`` in step with the content and tags updates.
+    The embedding is cleared because it was computed from the original text; it is rebuilt from the
+    redacted content.
+    """
+    con = sqlite3.connect(str(db_path), timeout=30)
+    try:
+        with con:
+            for table, where, args, content in (("knowledge", "id = ?", (node_id,), CONTENT_KEYS),
+                                                ("pending_contradictions", "1 = 1", (), PENDING_CONTENT)):
+                cols = [c for c in _text_cols(con, table) if c in content]
+                if not cols:
+                    continue
+                for row in con.execute(f"SELECT rowid, {','.join(cols)} FROM {table} WHERE {where}", args).fetchall():
+                    new = [_scrub_cell(c, value, name) for name, c in zip(cols, row[1:])]
+                    changed = [(c, n) for c, o, n in zip(cols, row[1:], new) if n != o]
+                    if not changed:
+                        continue
+                    sets = ", ".join(f"{c} = ?" for c, _ in changed) + (", embedding = NULL" if table == "knowledge" else "")
+                    con.execute(f"UPDATE {table} SET {sets} WHERE rowid = ?", [n for _, n in changed] + [row[0]])
+    finally:
+        con.close()
+
+
+def count_left(jsonl_path: Path, db_path: Path | None, value: str) -> tuple[int, int, int]:
+    """Counts only: (jsonl occurrences, db rows still holding it, fts rows still matching it)."""
+    jsonl_left = _count_in_text(jsonl_path.read_text(encoding="utf-8"), value) if jsonl_path.exists() else 0
+    if db_path is None or not db_path.exists():
+        return jsonl_left, 0, 0
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+    try:
+        db_left = _rows_holding(con, "knowledge", value) + _rows_holding(con, "pending_contradictions", value)
+        try:
+            fts_left = con.execute(
+                "SELECT count(*) FROM knowledge_fts WHERE knowledge_fts MATCH ?", (_fts_phrase(value),)
+            ).fetchone()[0]
+        except sqlite3.OperationalError:
+            fts_left = -1
+        return jsonl_left, db_left, fts_left
+    finally:
+        con.close()
+
+
+def make_masked_backup(jsonl_path: Path, db_path: Path | None, value: str, stamp: str) -> Path:
+    """Write the backup the head ruled: a copy of the store's knowledge text WITH THE VALUE ALREADY MASKED.
+
+    Every other byte stays restorable. The value is masked in the content fields of every row; every
+    other field is copied as stored, so a value that sits in another node's structural field stays in
+    the backup and is counted (exit 3). Of the index, only the tables that hold node text and are
+    not derivable from the jsonl are kept (``knowledge`` and ``pending_contradictions``), masked, in a
+    small database; ``chunks`` (transcripts) are neither backed up nor touched here. Returns the dir.
+    """
+    bdir = jsonl_path.parent / "redact-backups" / stamp
+    bdir.mkdir(parents=True, exist_ok=False)
+    out: list[str] = []
+    for line in jsonl_path.read_text(encoding="utf-8").splitlines(keepends=True):
+        rec = _safe_load(line)
+        if isinstance(rec, dict):
+            out.append(json.dumps(_scrub_fields(rec, value, CONTENT_KEYS)) + "\n")   # content values only, as the live rewrite
+        else:
+            for f in sorted(_forms(value), key=len, reverse=True):
+                line = line.replace(f, MARKER)
+            out.append(line)
+    (bdir / jsonl_path.name).write_text("".join(out), encoding="utf-8")
+    if db_path is not None and db_path.exists():
+        src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+        dst = sqlite3.connect(str(bdir / "tables.db"))
+        try:
+            for table in ("knowledge", "pending_contradictions"):
+                ddl = src.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+                if ddl is None:
+                    continue
+                dst.execute(ddl[0])
+                cols = [r[1] for r in src.execute(f"PRAGMA table_info({table})")]
+                marks = ",".join("?" for _ in cols)
+                content = CONTENT_KEYS if table == "knowledge" else PENDING_CONTENT
+                for row in src.execute(f"SELECT {','.join(cols)} FROM {table}"):
+                    dst.execute(
+                        f"INSERT INTO {table} ({','.join(cols)}) VALUES ({marks})",
+                        [_scrub_cell(v, value, c) if c in content else v for c, v in zip(cols, row)],
+                    )
+            dst.execute("UPDATE knowledge SET embedding = NULL WHERE embedding IS NOT NULL")
+            dst.commit()
+        finally:
+            src.close()
+            dst.close()
+    return bdir
+
+
+def count_backup_left(bdir: Path, value: str) -> int:
+    """Counts only: occurrences of the value left in a masked backup (its jsonl text and its tables)."""
+    n = 0
+    for f in bdir.glob("*.jsonl"):
+        n += _count_in_text(f.read_text(encoding="utf-8"), value)
+    dbf = bdir / "tables.db"
+    if dbf.exists():
+        con = sqlite3.connect(f"file:{dbf}?mode=ro", uri=True, timeout=30)
+        try:
+            n += _rows_holding(con, "knowledge", value) + _rows_holding(con, "pending_contradictions", value)
+        finally:
+            con.close()
+    return n
+
+
+def count_chunks(db_path: Path | None, value: str) -> int:
+    """Transcript chunks still holding the value. Informational: this command does not touch them. -1 = not measured."""
+    if db_path is None or not db_path.exists():
+        return -1
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+    try:
+        return con.execute(
+            "SELECT count(*) FROM chunks WHERE instr(user_text, ?) > 0 OR instr(assistant_text, ?) > 0 "
+            "OR instr(tool_content, ?) > 0", (value, value, value)).fetchone()[0]
+    except sqlite3.OperationalError:
+        return -1
+    finally:
+        con.close()
+
+
+def redact_node_value(node_id: str, value: str, jsonl_path: Path, db_path: Path | None) -> RedactResult:
+    """Redact ``value`` from every row of ``node_id``, then count what is left. Counts only."""
+    if not value:
+        raise EmptyValue()
+    # A missing node is refused before ANY write, the masked backup included.
+    if not any(
+        isinstance(r, dict) and r.get("id") == node_id
+        for r in (_safe_load(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines())
+    ):
+        raise NodeNotFound(node_id)
+    # A value in a structural field is refused before ANY write, the masked backup included.
+    places = structural_places(jsonl_path, db_path, node_id, value)
+    if places:
+        raise StructuralValue(places)
+    stamp = _utc_stamp()
+    bdir = make_masked_backup(jsonl_path, db_path, value, stamp)
+    rows = redact_jsonl(jsonl_path, node_id, value)
+    if db_path is not None and db_path.exists():
+        redact_db(db_path, node_id, value)
+    jsonl_left, db_left, fts_left = count_left(jsonl_path, db_path, value)
+    return RedactResult(rows, jsonl_left, db_left, fts_left, bdir, count_backup_left(bdir, value),
+                        count_chunks(db_path, value))
