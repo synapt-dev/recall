@@ -4,6 +4,14 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+## [0.30.1] - 2026-12-07
+
+Patch release with one fix. `tree-sitter-language-pack` 2.0.0 removed
+`get_parser`, which the code index imports, so a fresh install of the
+`code-index`, `all` or `full` extra resolved 2.0.0 and built an empty code
+index. Those extras, and the `test` extra, now ask for
+`tree-sitter-language-pack>=0.7,<2`. Nothing else changed from 0.30.0.
+
 ## [0.30.0] - 2026-10-23
 
 Minor release. A new command, `synapt recall channel watch`, follows one or
