@@ -29,6 +29,9 @@ from synapt.recall.config import clear_config_cache
 
 REFUSE = "0:100:2.0:0"   # free_inactive 2.0 GB, under the 6.0 floor
 PASS = "0:100:9.0:0"
+# The store fixture replaces subprocess.run (cli.subprocess is this same module), so a row that must
+# run the real CLI keeps the real function, taken at import before any fixture patches it.
+_REAL_SUBPROCESS_RUN = subprocess.run
 
 
 @pytest.fixture(autouse=True)
@@ -188,7 +191,7 @@ def test_every_command_the_notice_names_is_one_the_cli_accepts(store):
     assert commands, f"the notice names no synapt command: {notice!r}"
     for command in commands:
         argv = command.split()[1:] + ["--help"]
-        proc = subprocess.run(
+        proc = _REAL_SUBPROCESS_RUN(
             [sys.executable, "-c", "from synapt.cli import main; main()", *argv],
             capture_output=True, text=True, timeout=120,
         )
