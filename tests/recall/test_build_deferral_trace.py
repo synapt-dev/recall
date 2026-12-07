@@ -144,10 +144,10 @@ def test_a_refused_catchup_reaches_resume_output(store, monkeypatch):
     _catchup()
     out = _resume(store, monkeypatch)
     assert "RESUME BODY" in out
-    assert "automatic build deferred 1 time (memory floor); run synapt build" in out
+    assert "automatic build deferred 1 time (memory floor); run synapt recall build --no-embeddings" in out
     assert "index last built (date not recorded); automatic build deferred 1 time" in out
     _catchup()
-    assert "automatic build deferred 2 times (memory floor); run synapt build" in _resume(store, monkeypatch)
+    assert "automatic build deferred 2 times (memory floor); run synapt recall build --no-embeddings" in _resume(store, monkeypatch)
 
 
 def test_control_resume_with_no_refusal_prints_no_notice(store, monkeypatch):
@@ -174,7 +174,27 @@ def test_the_last_built_date_comes_from_the_index(store):
     os.utime(store.index / "CURRENT", (stamp, stamp))
     record_deferral(store.data, "catchup", "free_inactive_gb=2.00 floor_gb=6.0")
     assert deferral_notice(store.data, store.index) == (
-        "index last built 2026-09-26; automatic build deferred 1 time (memory floor); run synapt build")
+        "index last built 2026-09-26; automatic build deferred 1 time (memory floor); run synapt recall build --no-embeddings")
+
+
+def test_every_command_the_notice_names_is_one_the_cli_accepts(store):
+    """The notice once told every reader to "run synapt build", a verb the top-level CLI refuses
+    ("Unknown command: build"). So take each `synapt ...` command the REAL notice names and run it
+    through the REAL console entry (``synapt.cli:main``) with --help."""
+    import re
+    record_deferral(store.data, "catchup", "free_inactive_gb=2.00 floor_gb=6.0")
+    notice = deferral_notice(store.data, store.index)
+    commands = re.findall(r"\bsynapt(?: [a-z][\w-]*| --[\w-]+)+", notice or "")
+    assert commands, f"the notice names no synapt command: {notice!r}"
+    for command in commands:
+        argv = command.split()[1:] + ["--help"]
+        proc = subprocess.run(
+            [sys.executable, "-c", "from synapt.cli import main; main()", *argv],
+            capture_output=True, text=True, timeout=120,
+        )
+        out = proc.stdout + proc.stderr
+        assert proc.returncode == 0 and "Unknown command" not in out, (
+            f"the notice names {command!r}, and the CLI answers rc {proc.returncode}: {out[-400:]}")
 
 
 def test_a_refused_precompact_records_a_row_and_keeps_the_journal_write(store, monkeypatch):
@@ -195,7 +215,7 @@ def test_a_refused_catchup_reaches_the_session_start_wake(store, monkeypatch, tm
     from test_hook_session_start_bounded import _run_hook
     record_deferral(store.data, "catchup", "free_inactive_gb=2.00 floor_gb=6.0")
     out, _ = _run_hook(monkeypatch, tmp_path)
-    assert "automatic build deferred 1 time (memory floor); run synapt build" in out
+    assert "automatic build deferred 1 time (memory floor); run synapt recall build --no-embeddings" in out
     (store.data / DEFERRALS_FILENAME).unlink()
     out2, _ = _run_hook(monkeypatch, tmp_path)
     assert "memory floor" not in out2, "control: no refusal on record, no banner"
