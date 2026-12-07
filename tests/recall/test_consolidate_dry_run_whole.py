@@ -7,6 +7,8 @@ printed nothing, and no line said where an entry lives.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import re
 from pathlib import Path
@@ -194,3 +196,81 @@ def test_one_entry_prints_under_unclustered(tmp_path, capsys):
     sections = _sections(out)
     assert [(k, n, [i for i, _, _ in items]) for k, n, items in sections] == [("unclustered", 1, [0])]
     assert len(rich) == 1
+
+
+# --- the MCP tool: the listing is captured, returned, capped, and stdout is restored ---
+
+import sys  # noqa: E402
+
+import synapt.recall.consolidate as consolidate_mod  # noqa: E402
+from synapt.recall import server  # noqa: E402
+
+
+def _patch_consolidate(monkeypatch, tmp_path, rows):
+    journal = _write(tmp_path / "journal.jsonl", rows)
+    real = consolidate_mod.consolidate
+
+    def fixture_consolidate(**kw):
+        kw.pop("model", None)
+        return real(project_dir=tmp_path, min_entries=1, explicit_journal_path=journal,
+                    explicit_knowledge_path=tmp_path / "knowledge.jsonl",
+                    **{k: v for k, v in kw.items() if k in ("dry_run", "force")})
+
+    monkeypatch.setattr(consolidate_mod, "consolidate", fixture_consolidate)
+    return journal
+
+
+def test_mcp_dry_run_writes_nothing_to_stdout_and_returns_the_listing(tmp_path, monkeypatch, capfd):
+    _patch_consolidate(monkeypatch, tmp_path, _main_rows())
+    out = server.recall_consolidate(dry_run=True, force=True)
+    captured = capfd.readouterr()
+    assert captured.out == ""
+    rich_n = 10
+    assert out.startswith(f"Dry run: {rich_n} entries, ")
+    printed = {int(m.group(1)) for m in map(ENTRY.match, out.splitlines()) if m}
+    assert printed == set(range(rich_n))
+
+
+def test_mcp_dry_run_over_the_cap_is_cut_with_a_counted_notice(tmp_path, monkeypatch):
+    rows = [_row(f"2026-12-04T00:{k // 60:02d}:{k % 60:02d}Z", f"c{k}", f"capword{k} " + "x" * 300, ("cap.py",))
+            for k in range(200)]
+    _patch_consolidate(monkeypatch, tmp_path, rows)
+    monkeypatch.setattr(server, "_DRY_RUN_RETURN_CAP", 5_000)
+    out = server.recall_consolidate(dry_run=True, force=True)
+    head, _, rest = out.partition("\n")
+    notice = out.rstrip("\n").splitlines()[-1]
+    m = re.match(r"^(\d+) more entry lines not shown \((\d+) entries\); the whole listing: "
+                 r"synapt recall consolidate --dry-run$", notice)
+    assert m, notice
+    body = rest[: rest.rfind(notice)]
+    assert len(body) <= 5_000
+    # the full listing, counted the other way
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        consolidate_mod.consolidate(dry_run=True, force=True)
+    full_entry_lines = [ln for ln in buf.getvalue().splitlines() if ENTRY.match(ln)]
+    returned_entry_lines = [ln for ln in body.splitlines() if ENTRY.match(ln)]
+    assert int(m.group(1)) == len(full_entry_lines) - len(returned_entry_lines)
+    assert int(m.group(1)) > 0
+    returned_ids = {ENTRY.match(ln).group(1) for ln in returned_entry_lines}
+    cut_ids = {ENTRY.match(ln).group(1) for ln in full_entry_lines[len(returned_entry_lines):]}
+    assert int(m.group(2)) == len(cut_ids)
+    # every kept entry line keeps its source line
+    lines = body.splitlines()
+    for k, ln in enumerate(lines):
+        if ENTRY.match(ln):
+            assert k + 1 < len(lines) and SOURCE.match(lines[k + 1]), ln
+    assert returned_ids
+
+
+def test_mcp_dry_run_restores_stdout_when_consolidate_raises(monkeypatch):
+    orig = sys.stdout
+
+    def boom(**kw):
+        print("partial line")
+        raise RuntimeError("journal unreadable")
+
+    monkeypatch.setattr(consolidate_mod, "consolidate", boom)
+    out = server.recall_consolidate(dry_run=True)
+    assert out == "Consolidation failed: journal unreadable"
+    assert sys.stdout is orig
