@@ -27,6 +27,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import functools
+import io
 import json
 import logging
 import os
@@ -2172,6 +2173,51 @@ def recall_stats() -> str:
         return f"Stats failed: {exc}"
 
 
+# The MCP result carries the dry-run listing up to this many characters (about
+# 10k tokens); the CLI prints it whole. A real journal's listing measured
+# 428,688 bytes, larger than a tool result is likely to be delivered whole.
+_DRY_RUN_RETURN_CAP = 40_000
+
+
+def _cap_dry_run_listing(text: str, cap: int = _DRY_RUN_RETURN_CAP) -> str:
+    """Return the dry-run listing, cut at an entry boundary when over ``cap``.
+
+    A cut ends with one line naming how many entry lines were not shown, how
+    many entries appear nowhere above the cut, and where the whole listing is,
+    so a cut never reads as complete.
+    """
+    if len(text) <= cap:
+        return text
+    lines = text.splitlines(keepends=True)
+    kept: list[str] = []
+    size = 0
+    k = 0
+    while k < len(lines):
+        block = [lines[k]]
+        if lines[k].startswith("    - #") and k + 1 < len(lines) \
+                and lines[k + 1].startswith("      [source:"):
+            block.append(lines[k + 1])
+        if size + sum(len(b) for b in block) > cap:
+            break
+        kept.extend(block)
+        size += sum(len(b) for b in block)
+        k += len(block)
+    def _ids(block_lines):
+        return {ln[len("    - #"):].split(" ", 1)[0]
+                for ln in block_lines if ln.startswith("    - #")}
+
+    entry_lines = [ln for ln in lines[k:] if ln.startswith("    - #")]
+    # An entry in two overlapping clusters may print above the cut and below
+    # it; count only the entries that appear nowhere in the kept text.
+    unseen = _ids(lines[k:]) - _ids(kept)
+    return (
+        "".join(kept)
+        + f"{len(entry_lines)} more entry lines not shown "
+        f"({len(unseen)} entries not shown above); "
+        "the whole listing: synapt recall consolidate --dry-run\n"
+    )
+
+
 def recall_consolidate(
     dry_run: bool = False,
     force: bool = False,
@@ -2203,12 +2249,18 @@ def recall_consolidate(
             kwargs["model"] = model
         if adapter_path:
             kwargs["adapter_path"] = adapter_path
-        result = consolidate(**kwargs)
         if dry_run:
+            # The dry run prints its listing. Under the stdio transport that
+            # stdout is the protocol stream, so capture it and return it.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                result = consolidate(**kwargs)
             return (
                 f"Dry run: {result.entries_processed} entries, "
-                f"{result.clusters_found} clusters found"
+                f"{result.clusters_found} clusters found\n"
+                + _cap_dry_run_listing(buf.getvalue(), cap=_DRY_RUN_RETURN_CAP)
             )
+        result = consolidate(**kwargs)
         if result.inference_unavailable:
             resolved = _resolve_consolidation_model(model or None)
             return f"Consolidation refused: {inference_refusal_detail(result, resolved)}"
