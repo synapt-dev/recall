@@ -33,6 +33,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from synapt.recall.freshness import REMEDY_COMMAND
+
 DEFERRALS_FILENAME = "build-deferrals.jsonl"
 _KEEP_LINES = 200
 # A ``built`` row now carries the caller's argv and its parent's command line, and a command
@@ -187,6 +189,6 @@ def deferral_notice(data_dir: Path, index_dir: Path) -> str | None:
         when = datetime.fromtimestamp(built).strftime("%Y-%m-%d") if built else "(date not recorded)"
         times = "time" if n == 1 else "times"
         return (f"index last built {when}; automatic build deferred {n} {times} "
-                "(memory floor); run synapt build")
+                f"(memory floor); run {REMEDY_COMMAND}")
     except Exception:  # noqa: BLE001 -- a notice must never break resume or the wake
         return None
