@@ -2182,8 +2182,9 @@ _DRY_RUN_RETURN_CAP = 40_000
 def _cap_dry_run_listing(text: str, cap: int = _DRY_RUN_RETURN_CAP) -> str:
     """Return the dry-run listing, cut at an entry boundary when over ``cap``.
 
-    A cut ends with one line naming how many entry lines and entries were not
-    shown, and where the whole listing is, so a cut never reads as complete.
+    A cut ends with one line naming how many entry lines were not shown, how
+    many entries appear nowhere above the cut, and where the whole listing is,
+    so a cut never reads as complete.
     """
     if len(text) <= cap:
         return text
@@ -2201,12 +2202,18 @@ def _cap_dry_run_listing(text: str, cap: int = _DRY_RUN_RETURN_CAP) -> str:
         kept.extend(block)
         size += sum(len(b) for b in block)
         k += len(block)
-    cut = lines[k:]
-    entry_lines = [ln for ln in cut if ln.startswith("    - #")]
-    entries = {ln[len("    - #"):].split(" ", 1)[0] for ln in entry_lines}
+    def _ids(block_lines):
+        return {ln[len("    - #"):].split(" ", 1)[0]
+                for ln in block_lines if ln.startswith("    - #")}
+
+    entry_lines = [ln for ln in lines[k:] if ln.startswith("    - #")]
+    # An entry in two overlapping clusters may print above the cut and below
+    # it; count only the entries that appear nowhere in the kept text.
+    unseen = _ids(lines[k:]) - _ids(kept)
     return (
         "".join(kept)
-        + f"{len(entry_lines)} more entry lines not shown ({len(entries)} entries); "
+        + f"{len(entry_lines)} more entry lines not shown "
+        f"({len(unseen)} entries not shown above); "
         "the whole listing: synapt recall consolidate --dry-run\n"
     )
 

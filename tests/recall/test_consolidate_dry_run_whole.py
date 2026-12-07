@@ -239,7 +239,7 @@ def test_mcp_dry_run_over_the_cap_is_cut_with_a_counted_notice(tmp_path, monkeyp
     out = server.recall_consolidate(dry_run=True, force=True)
     head, _, rest = out.partition("\n")
     notice = out.rstrip("\n").splitlines()[-1]
-    m = re.match(r"^(\d+) more entry lines not shown \((\d+) entries\); the whole listing: "
+    m = re.match(r"^(\d+) more entry lines not shown \((\d+) entries not shown above\); the whole listing: "
                  r"synapt recall consolidate --dry-run$", notice)
     assert m, notice
     body = rest[: rest.rfind(notice)]
@@ -254,13 +254,64 @@ def test_mcp_dry_run_over_the_cap_is_cut_with_a_counted_notice(tmp_path, monkeyp
     assert int(m.group(1)) > 0
     returned_ids = {ENTRY.match(ln).group(1) for ln in returned_entry_lines}
     cut_ids = {ENTRY.match(ln).group(1) for ln in full_entry_lines[len(returned_entry_lines):]}
-    assert int(m.group(2)) == len(cut_ids)
+    assert int(m.group(2)) == len(cut_ids - returned_ids)
     # every kept entry line keeps its source line
     lines = body.splitlines()
     for k, ln in enumerate(lines):
         if ENTRY.match(ln):
             assert k + 1 < len(lines) and SOURCE.match(lines[k + 1]), ln
     assert returned_ids
+
+
+def test_cap_notice_counts_an_overlap_entry_shown_above_the_cut_as_shown():
+    """Entry 3 prints in cluster 1 (kept) and again in cluster 2 (cut): it is not 'not shown'."""
+    def entry(i):
+        return f"    - #{i} focus {i}\n      [source: j.jsonl timestamp=t{i} session=s{i}]\n"
+    kept = "  Cluster 1: 2 entries\n" + entry(2) + entry(3)
+    cut = "  Cluster 2: 3 entries\n" + entry(3) + entry(4) + entry(5)
+    out = server._cap_dry_run_listing(kept + cut, cap=len(kept))
+    assert out.splitlines()[-1].startswith(
+        "3 more entry lines not shown (2 entries not shown above); ")
+
+
+def test_r4b_every_str_splitlines_break_is_escaped():
+    """Derive the break set from the language, not from a typed list: one entry, one line."""
+    breaks = [chr(cp) for cp in range(0x110000) if len(("a" + chr(cp) + "b").splitlines()) == 2]
+    assert len(breaks) >= 9, breaks
+    for ch in breaks + ["\r\n"]:
+        assert len(consolidate_mod._one_line("a" + ch + "b").splitlines()) == 1, repr(ch)
+
+
+def test_r4c_each_break_has_its_own_visible_escape():
+    """CRLF prints as \\r\\n, not \\n; other breaks print their code point."""
+    one = consolidate_mod._one_line
+    assert one("a\r\nb") == "a\\r\\nb"
+    assert one("a\nb") == "a\\nb"
+    assert one("a\rb") == "a\\rb"
+    assert one("a\x1cb") == "a\\x1cb"
+    assert one("a\u2028b") == "a\\u2028b"
+
+
+def test_r2b_timestamp_and_session_print_on_the_source_line(capsys):
+    """A break inside the timestamp or the session id stays on the one source line."""
+    from types import SimpleNamespace
+    e = SimpleNamespace(focus="f", timestamp="t1\nt2", session_id="s1\u2028s2")
+    consolidate_mod._print_dry_run([e], [[e]], Path("j.jsonl"))
+    out = capsys.readouterr().out
+    src = [ln for ln in out.splitlines() if ln.startswith("      [source:")]
+    assert src == ["      [source: j.jsonl timestamp=t1\\nt2 session=s1\\u2028s2]"]
+
+
+def test_cap_never_keeps_an_entry_line_without_its_source_line():
+    """A cap that fits the entry line but not its source line cuts before the entry."""
+    head = "  Cluster 1: 1 entries\n"
+    i = 0
+    ent = f"    - #{i} focus {i}\n"
+    src = "      [source: j.jsonl timestamp=t0 session=s0]\n"
+    out = server._cap_dry_run_listing(head + ent + src + "tail\n", cap=len(head + ent))
+    assert out.splitlines()[0] == head.rstrip("\n")
+    assert not out.splitlines()[1].startswith("    - #")
+    assert out.splitlines()[-1].startswith("1 more entry lines not shown (1 entries not shown above); ")
 
 
 def test_mcp_dry_run_restores_stdout_when_consolidate_raises(monkeypatch):
