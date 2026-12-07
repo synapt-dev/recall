@@ -4247,6 +4247,59 @@ def _rejoin_create_actions(
     return output
 
 
+# Every line break str.splitlines knows, so one entry always prints as one line.
+_LINE_BREAKS = re.compile("\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+_BREAK_ESCAPES = {"\r\n": "\\r\\n", "\n": "\\n", "\r": "\\r"}
+
+
+def _one_line(text: str) -> str:
+    """Return text with every line break escaped as visible characters."""
+    def _escape(m: re.Match) -> str:
+        s = m.group(0)
+        if s in _BREAK_ESCAPES:
+            return _BREAK_ESCAPES[s]
+        return f"\\x{ord(s):02x}" if ord(s) < 0x100 else f"\\u{ord(s):04x}"
+    return _LINE_BREAKS.sub(_escape, text)
+
+
+def _print_dry_run(rich_entries: list, clusters: list[list], journal_path: Path) -> None:
+    """Print each entry the run would consider, whole, with where it lives.
+
+    Every rich entry prints: in each cluster it belongs to (the overlap windows
+    of _split_large_cluster and the temporal fallback put one entry in two
+    clusters, marked "also in cluster j"), and an entry in no cluster prints
+    under "Unclustered". "#i" is the entry's position in rich_entries, taken by
+    identity, since two field-identical entries compare equal. The source names
+    the journal path, the timestamp and the session id; two rows equal in both
+    share a source, and "#i" tells the printed entries apart.
+    """
+    position = {id(e): i for i, e in enumerate(rich_entries)}
+    member_of: dict[int, list[int]] = {}
+    for c, cluster in enumerate(clusters):
+        for e in cluster:
+            member_of.setdefault(id(e), []).append(c + 1)
+
+    def _line(e, here: int | None) -> str:
+        focus = _one_line(e.focus) if e.focus else "(no focus)"
+        also = [c for c in member_of.get(id(e), []) if c != here]
+        mark = f" (also in cluster {', '.join(str(c) for c in also)})" if also else ""
+        return (f"    - #{position[id(e)]} {focus}{mark}\n"
+                f"      [source: {journal_path} timestamp={_one_line(e.timestamp)} "
+                f"session={_one_line(e.session_id)}]")
+
+    print(f"  Entries to process: {len(rich_entries)}")
+    print(f"  Clusters found: {len(clusters)}")
+    for c, cluster in enumerate(clusters):
+        sessions = [e.session_id[:8] for e in cluster if e.session_id]
+        print(f"  Cluster {c+1}: {len(cluster)} entries — sessions: {', '.join(sessions)}")
+        for e in cluster:
+            print(_line(e, c + 1))
+    unclustered = [e for e in rich_entries if id(e) not in member_of]
+    print(f"  Unclustered (not consolidated): {len(unclustered)}")
+    for e in unclustered:
+        print(_line(e, None))
+
+
 def consolidate(
     project_dir: Path | None = None,
     model: str | None = None,
@@ -4340,14 +4393,7 @@ def consolidate(
     result.clusters_found = len(clusters)
 
     if dry_run:
-        print(f"  Entries to process: {len(rich_entries)}")
-        print(f"  Clusters found: {len(clusters)}")
-        for i, cluster in enumerate(clusters):
-            sessions = [e.session_id[:8] for e in cluster if e.session_id]
-            foci = [e.focus[:60] for e in cluster if e.focus]
-            print(f"  Cluster {i+1}: {len(cluster)} entries — sessions: {', '.join(sessions)}")
-            for f in foci:
-                print(f"    - {f}")
+        _print_dry_run(rich_entries, clusters, journal_path)
         return result
 
     # Load existing knowledge for context

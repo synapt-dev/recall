@@ -1,0 +1,196 @@
+"""consolidate --dry-run prints each entry the run would consider, whole, with its source.
+
+The dry run used to print `e.focus[:60]` for entries
+with a focus only, per cluster, so a cluster could not be read whole from it:
+a long focus was cut, a no-focus entry printed nothing, an entry in no cluster
+printed nothing, and no line said where an entry lives.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from synapt.recall.consolidate import cluster_journal_entries, consolidate
+from synapt.recall.journal import _dedup_entries, _read_all_entries
+
+LONG_FOCUS = "lighthouse " * 13 + "keeper"  # 149 characters
+ENTRY = re.compile(r"^    - #(\d+) (.*)$")
+SOURCE = re.compile(r"^      \[source: (.*) timestamp=(.*) session=(.*)\]$")
+CLUSTER = re.compile(r"^  Cluster (\d+): (\d+) entries")
+UNCLUSTERED = re.compile(r"^  Unclustered \(not consolidated\): (\d+)$")
+
+
+def _row(ts, sid, focus="", files=(), done=()):
+    return {"timestamp": ts, "session_id": sid, "focus": focus,
+            "files_modified": list(files), "done": list(done)}
+
+
+def _write(path: Path, rows: list[dict]) -> Path:
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+def _dry_run(tmp_path: Path, rows: list[dict], capsys):
+    journal = _write(tmp_path / "journal.jsonl", rows)
+    consolidate(project_dir=tmp_path, dry_run=True, force=True, min_entries=1,
+                explicit_journal_path=journal,
+                explicit_knowledge_path=tmp_path / "knowledge.jsonl")
+    out = capsys.readouterr().out.splitlines()
+    rich = [e for e in _dedup_entries(_read_all_entries(journal)) if e.has_rich_content()]
+    return journal, out, rich
+
+
+def _sections(out: list[str]):
+    """Return [(header kind, header N, [(i, text, source line)])] in print order."""
+    sections, cur = [], None
+    for k, line in enumerate(out):
+        m = CLUSTER.match(line) or UNCLUSTERED.match(line)
+        if m:
+            n = int(m.group(2)) if CLUSTER.match(line) else int(m.group(1))
+            cur = ("cluster" if CLUSTER.match(line) else "unclustered", n, [])
+            sections.append(cur)
+            continue
+        m = ENTRY.match(line)
+        if m:
+            assert cur is not None, f"entry line outside a section: {line!r}"
+            src = out[k + 1] if k + 1 < len(out) else ""
+            cur[2].append((int(m.group(1)), m.group(2), src))
+    return sections
+
+
+def _main_rows():
+    a = ("a.py",)
+    return [
+        # five sharing a.py: one cluster of 5, split into overlapping windows
+        _row("2026-12-01T00:00:01Z", "s1", LONG_FOCUS, a),
+        _row("2026-12-01T00:00:02Z", "s2", "first line\nsecond line", a),
+        _row("2026-12-01T00:00:03Z", "s3", "before\x85after", a),
+        _row("2026-12-01T00:00:04Z", "s4", "", a, done=["tidied the parser"]),
+        _row("2026-12-01T00:00:05Z", "s5", "fifth shared entry", a),
+        # a singleton: its own file, no shared words
+        _row("2026-12-01T00:00:06Z", "s6", "zebra quartz", ("z.py",)),
+        # two no-session entries, one timestamp, different focus and files
+        _row("2026-12-01T00:00:07Z", "", "orchid", ("p.py",)),
+        _row("2026-12-01T00:00:07Z", "", "tungsten", ("q.py",)),
+        # two no-session entries equal in every field
+        _row("2026-12-01T00:00:08Z", "", "twin", ("t.py",)),
+        _row("2026-12-01T00:00:08Z", "", "twin", ("t.py",)),
+    ]
+
+
+def test_preconditions_the_fixture_has_each_shape(tmp_path):
+    """The fixture holds an overlap, a singleton, a no-focus entry and an equal pair."""
+    journal = _write(tmp_path / "journal.jsonl", _main_rows())
+    rich = [e for e in _dedup_entries(_read_all_entries(journal)) if e.has_rich_content()]
+    clusters = cluster_journal_entries(rich)
+    counts = {}
+    for c in clusters:
+        for e in c:
+            counts[id(e)] = counts.get(id(e), 0) + 1
+    assert any(v > 1 for v in counts.values()), "no entry sits in two clusters"
+    assert any(id(e) not in counts for e in rich), "no unclustered entry"
+    assert any(not e.focus for e in rich), "no no-focus entry"
+    twins = [e for e in rich if e.focus == "twin"]
+    assert len(twins) == 2 and twins[0] == twins[1] and twins[0] is not twins[1]
+
+
+def test_r1_a_long_focus_prints_whole(tmp_path, capsys):
+    _, out, _ = _dry_run(tmp_path, _main_rows(), capsys)
+    texts = [t for _, _, items in _sections(out) for _, t, _ in items]
+    assert len(LONG_FOCUS) > 60
+    assert any(t == LONG_FOCUS or t.startswith(LONG_FOCUS + " (also") for t in texts)
+
+
+def test_r2_each_entry_names_its_journal_timestamp_and_session(tmp_path, capsys):
+    journal, out, rich = _dry_run(tmp_path, _main_rows(), capsys)
+    rows = journal.read_text(encoding="utf-8").splitlines()
+    seen = 0
+    for _, _, items in _sections(out):
+        for i, _, src in items:
+            m = SOURCE.match(src)
+            assert m, f"no source line after entry #{i}: {src!r}"
+            path, ts, sid = m.groups()
+            assert Path(path) == journal
+            e = rich[i]
+            assert ts == e.timestamp and sid == e.session_id
+            in_file = sum(1 for r in rows if json.loads(r)["timestamp"] == ts)
+            in_rich = sum(1 for x in rich if x.timestamp == ts)
+            assert in_file == in_rich, (ts, in_file, in_rich)
+            seen += 1
+    assert seen >= len(rich)
+
+
+def test_r3_every_entry_prints_and_each_cluster_prints_its_n(tmp_path, capsys):
+    _, out, rich = _dry_run(tmp_path, _main_rows(), capsys)
+    sections = _sections(out)
+    printed = {i for _, _, items in sections for i, _, _ in items}
+    assert printed == set(range(len(rich)))
+    for kind, n, items in sections:
+        assert len(items) == n, (kind, n, [i for i, _, _ in items])
+
+
+def test_r3_the_two_equal_entries_print_two_positions(tmp_path, capsys):
+    _, out, rich = _dry_run(tmp_path, _main_rows(), capsys)
+    twins = [i for i, e in enumerate(rich) if e.focus == "twin"]
+    printed = [i for _, _, items in _sections(out) for i, t, _ in items if t.startswith("twin")]
+    assert set(printed) == set(twins) and len(twins) == 2
+
+
+def test_r3_an_overlap_entry_prints_in_each_cluster_marked(tmp_path, capsys):
+    _, out, _ = _dry_run(tmp_path, _main_rows(), capsys)
+    clusters = [items for kind, _, items in _sections(out) if kind == "cluster"]
+    where = {}
+    for c, items in enumerate(clusters, 1):
+        for i, t, _ in items:
+            where.setdefault(i, []).append((c, t))
+    overlaps = {i: v for i, v in where.items() if len(v) > 1}
+    assert overlaps, "the file-sharing cluster of 5 gave no overlap"
+    for i, places in overlaps.items():
+        for c, t in places:
+            others = [str(o) for o, _ in places if o != c]
+            assert t.endswith(f"(also in cluster {', '.join(others)})"), (i, c, t)
+
+
+def test_r4_line_breaks_print_on_one_line(tmp_path, capsys):
+    _, out, _ = _dry_run(tmp_path, _main_rows(), capsys)
+    texts = [t for _, _, items in _sections(out) for _, t, _ in items]
+    assert any(t.startswith("first line\\nsecond line") for t in texts)
+    assert any(t.startswith("before\\x85after") for t in texts)
+    assert not any("\x85" in line for line in out)
+
+
+def test_r3_a_no_focus_entry_prints(tmp_path, capsys):
+    _, out, rich = _dry_run(tmp_path, _main_rows(), capsys)
+    no_focus = [i for i, e in enumerate(rich) if not e.focus]
+    texts = {i: t for _, _, items in _sections(out) for i, t, _ in items}
+    assert no_focus and all(texts[i].startswith("(no focus)") for i in no_focus)
+
+
+def test_the_temporal_fallback_overlap_is_marked(tmp_path, capsys):
+    words = ["amber", "basalt", "cobalt", "dune", "ember", "fjord", "garnet"]
+    rows = [_row(f"2026-12-02T00:00:0{k}Z", f"t{k}", w) for k, w in enumerate(words, 1)]
+    _, out, rich = _dry_run(tmp_path, rows, capsys)
+    sections = _sections(out)
+    clusters = [items for kind, _, items in sections if kind == "cluster"]
+    assert len(clusters) == 3, out
+    where = {}
+    for c, items in enumerate(clusters, 1):
+        for i, t, _ in items:
+            where.setdefault(i, []).append((c, t))
+    overlaps = {i: v for i, v in where.items() if len(v) > 1}
+    assert len(overlaps) == 2, overlaps
+    for i, places in overlaps.items():
+        for c, t in places:
+            other = [o for o, _ in places if o != c][0]
+            assert t.endswith(f"(also in cluster {other})"), (i, c, t)
+    assert {i for i in where} == set(range(len(rich)))
+
+
+def test_one_entry_prints_under_unclustered(tmp_path, capsys):
+    _, out, rich = _dry_run(tmp_path, [_row("2026-12-03T00:00:01Z", "u1", "solitary")], capsys)
+    assert "  Clusters found: 0" in out
+    assert "  Unclustered (not consolidated): 1" in out
+    sections = _sections(out)
+    assert [(k, n, [i for i, _, _ in items]) for k, n, items in sections] == [("unclustered", 1, [0])]
+    assert len(rich) == 1
