@@ -98,9 +98,16 @@ class ShardedRecallDB:
     access tracking).
     """
 
-    def __init__(self, index_db: RecallDB, data_dbs: list[RecallDB] | None = None):
+    def __init__(
+        self,
+        index_db: RecallDB,
+        data_dbs: list[RecallDB] | None = None,
+        read_only_shards: frozenset[int] | None = None,
+    ):
         self._index = index_db
         self._data_dbs = data_dbs or []
+        # Shard indexes (1-based) that are attached to be read and never written: a stranded recall.db base.
+        self._read_only_shards = frozenset(read_only_shards or ())
 
     @staticmethod
     def _encode_chunk_rowid(shard_idx: int, rowid: int) -> int:
@@ -172,8 +179,12 @@ class ShardedRecallDB:
         """
         if is_sharded(index_dir):
             index_db = RecallDB(index_dir / "index.db", deadline=deadline)
-            data_dbs = [RecallDB(p, deadline=deadline) for p in list_shards(cls._data_shard_dir(index_dir))]
-            return cls(index_db, data_dbs)
+            shard_paths = list_shards(cls._data_shard_dir(index_dir))
+            data_dbs = [RecallDB(p, deadline=deadline) for p in shard_paths]
+            if not shard_paths:
+                data_dbs = cls._stranded_base(index_dir, immutable=False)
+            read_only = frozenset(range(1, len(data_dbs) + 1)) if not shard_paths else frozenset()
+            return cls(index_db, data_dbs, read_only)
 
         # Monolithic: single recall.db serves as both index and data
         db = RecallDB(index_dir / "recall.db", deadline=deadline)
@@ -190,16 +201,44 @@ class ShardedRecallDB:
         if is_sharded(index_dir):
             index_db = RecallDB.open_readonly(index_dir / "index.db", immutable=immutable)
             try:
-                data_dbs = [
-                    RecallDB.open_readonly(p, immutable=immutable)
-                    for p in list_shards(cls._data_shard_dir(index_dir))
-                ]
+                shard_paths = list_shards(cls._data_shard_dir(index_dir))
+                data_dbs = [RecallDB.open_readonly(p, immutable=immutable) for p in shard_paths]
+                if not shard_paths:
+                    data_dbs = cls._stranded_base(index_dir, immutable=immutable)
             except Exception:
                 index_db.close()
                 raise
-            return cls(index_db, data_dbs)
+            read_only = frozenset(range(1, len(data_dbs) + 1)) if not shard_paths else frozenset()
+            return cls(index_db, data_dbs, read_only)
 
         return cls(RecallDB.open_readonly(index_dir / "recall.db", immutable=immutable), [])
+
+    @staticmethod
+    def _stranded_base(index_dir: Path, immutable: bool = False) -> list[RecallDB]:
+        """A read-only ``recall.db`` as the base, ONLY in the stranded state.
+
+        Stranded: ``index.db`` exists, no data shard exists (current generation or
+        flat dir), and ``recall.db`` still holds chunk rows. A store that has any
+        data shard never reads ``recall.db`` (a split leaves it behind, and reading
+        it again would count every chunk twice). Never writes, moves or deletes it;
+        any failure to open it falls back to no base, as before.
+        """
+        path = index_dir / "recall.db"
+        if not path.exists():
+            return []
+        db = None
+        try:
+            db = RecallDB.open_readonly(path, immutable=immutable)
+            if db.chunk_count() > 0:
+                return [db]
+        except Exception:
+            logger.debug("stranded recall.db unreadable: %s", path, exc_info=True)
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+        return []
 
     @staticmethod
     def _data_shard_dir(index_dir: Path) -> Path:
@@ -812,6 +851,7 @@ class ShardedRecallDB:
         self._data_dbs = [
             RecallDB(p) for p in list_shards(self._data_shard_dir(index_dir))
         ]
+        self._read_only_shards = frozenset()   # real shards now; a stranded base is no longer attached
 
         logger.info("save_chunks: published a new generation with %d chunks across %d shard(s)",
                      len(chunks), len(self._data_dbs))
@@ -995,7 +1035,13 @@ class ShardedRecallDB:
             grouped: dict[int, dict[int, list[float]]] = {}
             for rowid, emb in embeddings.items():
                 shard_idx, local_rowid = self._decode_chunk_rowid(rowid)
+                if self._read_only_shards and (shard_idx <= 0 or shard_idx in self._read_only_shards):
+                    # A stranded recall.db base is read, never written; its rows stay unembedded until a build. Query-tail
+                    # rows have negative rowids (shard index -1), no shard to write to, and are skipped the same way.
+                    continue
                 grouped.setdefault(shard_idx, {})[local_rowid] = emb
+            if not grouped and embeddings:
+                return
             not_checkpointed: list[str] = []
             for shard_idx, shard_embs in grouped.items():
                 db = self._data_dbs[shard_idx - 1]
