@@ -147,3 +147,34 @@ def test_a_corrupt_recall_db_beside_an_index_db_loads_the_tail_as_today(tmp_path
     _tail(d, "s9", ["s9:t0"], suppresses_base=False)
     index = TranscriptIndex.load(d)
     assert [c.id for c in index.chunks] == ["s9:t0"]
+
+
+def test_saving_embeddings_on_a_stranded_store_skips_the_read_only_base_and_does_not_raise(tmp_path):
+    # The background embedding build opens the store writable, maps every loaded chunk to its rowid and saves
+    # the vectors. The stranded recall.db rows are in that map (shard 1); writing them hits a read-only file.
+    d = _stranded_store(tmp_path, 6)
+    before = _sha(d / "recall.db")
+    db = ShardedRecallDB.open(d)
+    try:
+        rowids = list(db.get_chunk_id_rowid_map().values())
+        assert len(rowids) == 6, rowids          # fixture control: the base rows are in the map
+        db.save_embeddings({rid: [0.1] * 384 for rid in rowids})   # must not raise
+        assert db.get_embeddings(rowids) == {}   # nothing written to the base
+    finally:
+        db.close()
+    assert _sha(d / "recall.db") == before
+
+
+def test_a_rebuild_clears_the_read_only_mark_so_real_shards_take_embeddings(tmp_path):
+    d = _stranded_store(tmp_path, 6)
+    db = ShardedRecallDB.open(d)
+    try:
+        assert db._read_only_shards == frozenset({1})
+        db.save_chunks([_chunk("n:t0", "n", 0), _chunk("n:t1", "n", 1)])
+        assert db._read_only_shards == frozenset()
+        rowids = list(db.get_chunk_id_rowid_map().values())
+        assert len(rowids) == 2
+        db.save_embeddings({rid: [0.2] * 384 for rid in rowids})
+        assert len(db.get_embeddings(rowids)) == 2
+    finally:
+        db.close()
