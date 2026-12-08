@@ -178,3 +178,20 @@ def test_a_rebuild_clears_the_read_only_mark_so_real_shards_take_embeddings(tmp_
         assert len(db.get_embeddings(rowids)) == 2
     finally:
         db.close()
+
+
+def test_saving_embeddings_on_a_stranded_store_with_a_query_tail_skips_the_tail_rows_too(tmp_path):
+    # Tail chunks carry negative rowids (shard index -1). A stranded store has one data database, so grouping them
+    # indexed _data_dbs[-2] and raised IndexError: the same build failure, on the store the change describes.
+    d = _stranded_store(tmp_path, 6)
+    _tail(d, "s9", ["s9:t0", "s9:t1"], suppresses_base=False)
+    before = _sha(d / "recall.db")
+    db = ShardedRecallDB.open(d)
+    try:
+        rowids = list(db.get_chunk_id_rowid_map().values())
+        assert len(rowids) == 8 and any(r < 0 for r in rowids), rowids   # fixture control: the tail rows are in the map
+        db.save_embeddings({rid: [0.1] * 384 for rid in rowids})   # must not raise
+        assert db.get_embeddings([r for r in rowids if r > 0]) == {}
+    finally:
+        db.close()
+    assert _sha(d / "recall.db") == before
