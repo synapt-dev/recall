@@ -5687,8 +5687,14 @@ class _FullRebuild(argparse.Action):
         namespace.incremental = False
 
 
-def make_parser() -> argparse.ArgumentParser:
-    """Build the full `synapt` argument parser.
+def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
+    """Build the full `synapt recall` argument parser.
+
+    ``prog`` is the command a user typed to reach this parser, so every usage line
+    names a command that exists: "synapt recall" through synapt.cli (the documented
+    front door), "synapt-recall" through recall's own console script. The top-level
+    ``synapt`` refuses recall's subcommands ("Unknown command: build"), so a usage
+    line that said "synapt build" sent a reader to a verb that does not exist.
 
     Extracted from ``main()`` so DEFAULTS ARE TESTABLE. While the parser was
     built inline, no test could ask what a bare ``synapt build`` actually
@@ -5696,7 +5702,7 @@ def make_parser() -> argparse.ArgumentParser:
     defaults for the same operation without anything going red.
     """
     parser = argparse.ArgumentParser(
-        prog="synapt",
+        prog=prog,
         description="Persistent conversational memory for Claude Code sessions (per-project)",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -6130,7 +6136,8 @@ def main():
             stream=sys.stderr,
         )
 
-    parser = make_parser()
+    entered = os.path.basename(sys.argv[0]) if sys.argv else ""
+    parser = make_parser("synapt-recall" if entered.split(".")[0] == "synapt-recall" else "synapt recall")
 
     args = parser.parse_args()
 
