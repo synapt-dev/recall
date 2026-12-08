@@ -172,7 +172,10 @@ class ShardedRecallDB:
         """
         if is_sharded(index_dir):
             index_db = RecallDB(index_dir / "index.db", deadline=deadline)
-            data_dbs = [RecallDB(p, deadline=deadline) for p in list_shards(cls._data_shard_dir(index_dir))]
+            shard_paths = list_shards(cls._data_shard_dir(index_dir))
+            data_dbs = [RecallDB(p, deadline=deadline) for p in shard_paths]
+            if not shard_paths:
+                data_dbs = cls._stranded_base(index_dir, immutable=False)
             return cls(index_db, data_dbs)
 
         # Monolithic: single recall.db serves as both index and data
@@ -190,16 +193,43 @@ class ShardedRecallDB:
         if is_sharded(index_dir):
             index_db = RecallDB.open_readonly(index_dir / "index.db", immutable=immutable)
             try:
-                data_dbs = [
-                    RecallDB.open_readonly(p, immutable=immutable)
-                    for p in list_shards(cls._data_shard_dir(index_dir))
-                ]
+                shard_paths = list_shards(cls._data_shard_dir(index_dir))
+                data_dbs = [RecallDB.open_readonly(p, immutable=immutable) for p in shard_paths]
+                if not shard_paths:
+                    data_dbs = cls._stranded_base(index_dir, immutable=immutable)
             except Exception:
                 index_db.close()
                 raise
             return cls(index_db, data_dbs)
 
         return cls(RecallDB.open_readonly(index_dir / "recall.db", immutable=immutable), [])
+
+    @staticmethod
+    def _stranded_base(index_dir: Path, immutable: bool = False) -> list[RecallDB]:
+        """A read-only ``recall.db`` as the base, ONLY in the stranded state.
+
+        Stranded: ``index.db`` exists, no data shard exists (current generation or
+        flat dir), and ``recall.db`` still holds chunk rows. A store that has any
+        data shard never reads ``recall.db`` (a split leaves it behind, and reading
+        it again would count every chunk twice). Never writes, moves or deletes it;
+        any failure to open it falls back to no base, as before.
+        """
+        path = index_dir / "recall.db"
+        if not path.exists():
+            return []
+        db = None
+        try:
+            db = RecallDB.open_readonly(path, immutable=immutable)
+            if db.chunk_count() > 0:
+                return [db]
+        except Exception:
+            logger.debug("stranded recall.db unreadable: %s", path, exc_info=True)
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+        return []
 
     @staticmethod
     def _data_shard_dir(index_dir: Path) -> Path:
