@@ -4676,67 +4676,86 @@ def cmd_hook(args: argparse.Namespace) -> None:
     elif event == "precompact":
         # Rebuild with sync
         project = Path.cwd().resolve()
-        if project_transcript_dirs(project):
-            precompact_index_dir = project_index_dir(project)
-            # recall#1123 hardening: same invariant assertion as cmd_build --
-            # index_dir is derived FROM project here, so a live refusal would
-            # mean a future change gave this branch its own ambient index
-            # resolution.
-            _refuse_if_index_disagrees_with_source(args, precompact_index_dir, project)
-            _configure_codex_cwd_cache(precompact_index_dir)
-            # The rebuild is the memory consumer here (measured at 1.58 GB in 2.5
-            # minutes, which took free+inactive to 3.63 GB and held off another
-            # build), so it is gated on host memory and limited to one host-wide,
-            # the same way cmd_catchup gates its tail. The journal write below is
-            # deliberately OUTSIDE both gates: crash-recovery state is why this
-            # hook exists, so it must survive a refusal.
-            verdict, numbers = _host_memory_verdict()
-            if verdict == "refuse":
-                # The origin travels on the REFUSE line, and only there: a deferred user needs
-                # to know WHERE to change the number, and a pass has nothing to change. It is
-                # the NOTE when there is one, because a REJECTED setting returns source
-                # "default", so printing the source alone would tell the reader the least at
-                # exactly the moment they need the most.
-                _floor, _source, _note = _resolve_build_min_free_gb()
-                print(f"[precompact] rebuild skipped: memory gate REFUSE ({numbers}; "
-                      f"{_note or f'floor from {_source}'})",
-                      file=sys.stderr)
-                from synapt.recall.build_deferrals import record_deferral
-                record_deferral(project_data_dir(project), "precompact", numbers)
-            else:
-                if verdict == "cannot_measure":
-                    print(f"[precompact] memory gate could not measure ({numbers}); "
-                          "rebuilding, because an unreadable instrument is not a "
-                          "memory verdict", file=sys.stderr)
-                host_fd = _acquire_build_lock(
-                    _host_synapt_dir(), timeout=0, name=_HOST_BUILD_LOCK
-                )
-                if host_fd is None:
-                    print(f"[precompact] rebuild skipped: {_HOST_BUILD_LOCK} is held "
-                          f"({_build_lock_busy_message(_host_synapt_dir(), name=_HOST_BUILD_LOCK)})",
-                          file=sys.stderr)
-                else:
-                    try:
-                        final_index = _archive_and_build(
-                            project, use_embeddings=False, incremental=True
-                        )
-                        if final_index:
-                            stats = final_index.stats()
-                            print(f"synapt: rebuilt index ({stats['chunk_count']} chunks)",
-                                  file=sys.stderr)
-                        _sync_after_rebuild(project)
-                    finally:
-                        _release_build_lock(host_fd)
-            # Write an interim journal entry so mid-session state is captured
-            # even when SessionEnd never fires (crash, kill, etc.).
-            _precompact_journal_write(project)
-
-        # Heartbeat to keep presence alive
+        # The run record: one `started` row and one `completed` (or `failed`) row in hook-runs.jsonl, carrying
+        # what the memory gate said, the phase timings and the process peak RSS. Before this a precompact that
+        # PASSED the gate left no trace at all (only a refusal wrote a row, to build-deferrals.jsonl), so "did the
+        # gate run on that hook, and how large did it get" could not be answered. It changes nothing the hook does
+        # or prints: a previous run that never finished is recorded on the new row, not printed.
+        from synapt.recall.session_start import HookRun
+        run = HookRun("precompact", "hook")
+        _previous_unfinished = run.begin()
+        gate_fields: dict = {}
         try:
-            from synapt.recall.channel import channel_heartbeat
-            channel_heartbeat()
-        except Exception:
-            pass  # Channel is non-critical
+            if project_transcript_dirs(project):
+                precompact_index_dir = project_index_dir(project)
+                # recall#1123 hardening: same invariant assertion as cmd_build --
+                # index_dir is derived FROM project here, so a live refusal would
+                # mean a future change gave this branch its own ambient index
+                # resolution.
+                _refuse_if_index_disagrees_with_source(args, precompact_index_dir, project)
+                _configure_codex_cwd_cache(precompact_index_dir)
+                # The rebuild is the memory consumer here (measured at 1.58 GB in 2.5
+                # minutes, which took free+inactive to 3.63 GB and held off another
+                # build), so it is gated on host memory and limited to one host-wide,
+                # the same way cmd_catchup gates its tail. The journal write below is
+                # deliberately OUTSIDE both gates: crash-recovery state is why this
+                # hook exists, so it must survive a refusal.
+                with run.phase("gate"):
+                    verdict, numbers = _host_memory_verdict()
+                gate_fields["gate_verdict"], gate_fields["gate_numbers"] = verdict, numbers
+                if verdict == "refuse":
+                    # The origin travels on the REFUSE line, and only there: a deferred user needs
+                    # to know WHERE to change the number, and a pass has nothing to change. It is
+                    # the NOTE when there is one, because a REJECTED setting returns source
+                    # "default", so printing the source alone would tell the reader the least at
+                    # exactly the moment they need the most.
+                    _floor, _source, _note = _resolve_build_min_free_gb()
+                    print(f"[precompact] rebuild skipped: memory gate REFUSE ({numbers}; "
+                          f"{_note or f'floor from {_source}'})",
+                          file=sys.stderr)
+                    from synapt.recall.build_deferrals import record_deferral
+                    record_deferral(project_data_dir(project), "precompact", numbers)
+                else:
+                    if verdict == "cannot_measure":
+                        print(f"[precompact] memory gate could not measure ({numbers}); "
+                              "rebuilding, because an unreadable instrument is not a "
+                              "memory verdict", file=sys.stderr)
+                    with run.phase("lock"):
+                        host_fd = _acquire_build_lock(
+                            _host_synapt_dir(), timeout=0, name=_HOST_BUILD_LOCK
+                        )
+                    if host_fd is None:
+                        print(f"[precompact] rebuild skipped: {_HOST_BUILD_LOCK} is held "
+                              f"({_build_lock_busy_message(_host_synapt_dir(), name=_HOST_BUILD_LOCK)})",
+                              file=sys.stderr)
+                    else:
+                        try:
+                            with run.phase("build"):
+                                final_index = _archive_and_build(
+                                    project, use_embeddings=False, incremental=True
+                                )
+                                if final_index:
+                                    stats = final_index.stats()
+                                    print(f"synapt: rebuilt index ({stats['chunk_count']} chunks)",
+                                          file=sys.stderr)
+                                _sync_after_rebuild(project)
+                        finally:
+                            _release_build_lock(host_fd)
+                # Write an interim journal entry so mid-session state is captured
+                # even when SessionEnd never fires (crash, kill, etc.).
+                with run.phase("journal"):
+                    _precompact_journal_write(project)
+
+            # Heartbeat to keep presence alive
+            try:
+                from synapt.recall.channel import channel_heartbeat
+                channel_heartbeat()
+            except Exception:
+                pass  # Channel is non-critical
+        except BaseException as exc:
+            run.fail(exc, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
+            raise
+        run.finish(output_bytes=0, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
 
     elif event == "check-directives":
         # Fast path: check for unread directives targeted at this agent.
@@ -4749,6 +4768,20 @@ def cmd_hook(args: argparse.Namespace) -> None:
                 print(output)
         except Exception:
             pass  # Never block a tool call for channel issues
+
+
+def _precompact_record_fields(gate_fields: dict, previous_unfinished: "str | None") -> dict:
+    """The fields a precompact run adds to its terminal row: what the gate said, the process
+    peak RSS (always BYTES, with the unit named in the row so a reader cannot take it for KiB),
+    and a previous precompact that never finished, which is recorded here rather than printed."""
+    from synapt.recall.session_start import process_peak_rss_bytes
+
+    fields = dict(gate_fields)
+    fields["peak_rss_bytes"] = process_peak_rss_bytes()
+    fields["peak_rss_unit"] = "bytes"
+    if previous_unfinished:
+        fields["previous_unfinished"] = previous_unfinished
+    return fields
 
 
 def _precompact_journal_write(project: Path) -> None:
@@ -5533,6 +5566,41 @@ def _check_build_floor() -> int:
     return CHECK_FLOOR_REFUSE if verdict == "refuse" else CHECK_FLOOR_OK
 
 
+def _code_record_state(path: "Path | str", recorded: "str | None") -> str:
+    """Does the installed file still hash to what its package's RECORD says it was shipped as?
+
+    ``match`` or ``MISMATCH``; ``unknown (...)`` when there is nothing to compare (an editable
+    install or a source tree has no RECORD entry for the file, and an unreadable file has no
+    hash). ``unknown`` is deliberately not ``match``: a check that could not run must not read
+    as one that passed. *recorded* is the RECORD's own ``sha256=<urlsafe base64>`` string.
+    """
+    if not recorded:
+        return "unknown (no RECORD entry: an editable install or a source tree)"
+    import base64
+    import hashlib
+
+    try:
+        digest = hashlib.sha256(Path(path).read_bytes()).digest()
+    except OSError as exc:
+        return f"unknown ({type(exc).__name__})"
+    actual = "sha256=" + base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+    return "match" if actual == recorded else "MISMATCH"
+
+
+def _installed_record_hash(path: "Path | str") -> "str | None":
+    """The RECORD's hash string for *path* in the installed ``synapt`` distribution, or ``None``."""
+    try:
+        from importlib import metadata
+
+        target = Path(path).resolve()
+        for entry in metadata.distribution("synapt").files or []:
+            if entry.hash is not None and Path(entry.locate()).resolve() == target:
+                return f"{entry.hash.mode}={entry.hash.value}"
+    except Exception:  # noqa: BLE001 -- no metadata is "unknown", never a reason to fail a status
+        return None
+    return None
+
+
 def cmd_maintenance(args: argparse.Namespace) -> None:
     """``synapt maintenance status`` -- each guard beside its live reading and its source.
 
@@ -5556,6 +5624,19 @@ def cmd_maintenance(args: argparse.Namespace) -> None:
     if note:
         line += f"  |  note: {note}"
     print(line)
+
+    # Which code answered. Two installs can carry the same version number and read the same config
+    # differently (one had a local edit); without this line the same command prints OK on one and
+    # DEFER on the other and nothing says why.
+    try:
+        from importlib import metadata
+
+        version = metadata.version("synapt")
+    except Exception:  # noqa: BLE001 -- a source tree has no distribution
+        version = "unknown"
+    module_file = Path(__file__).resolve()
+    print(f"code  {module_file}  version {version}  record: "
+          f"{_code_record_state(module_file, _installed_record_hash(module_file))}")
 
     # A project config carrying a guard key looks applied and is not (these are host
     # properties). Saying so is the difference between a user fixing their setting and a user

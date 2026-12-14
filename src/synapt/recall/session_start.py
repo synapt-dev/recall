@@ -91,6 +91,30 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def peak_rss_bytes(raw: int, platform: str) -> int | None:
+    """``resource.getrusage().ru_maxrss`` normalised to BYTES.
+
+    The unit differs by platform and a slip is wrong by exactly 1024: macOS reports bytes,
+    Linux reports KiB. Where there is no ``resource`` module (Windows) the answer is ``None``,
+    never ``0``: a peak of zero would read as a hook that used no memory.
+    """
+    if platform == "darwin":
+        return int(raw)
+    if platform.startswith("linux"):
+        return int(raw) * 1024
+    return None
+
+
+def process_peak_rss_bytes() -> int | None:
+    """This process's peak resident set so far, in bytes, or ``None`` when it cannot be read."""
+    try:
+        import resource
+
+        return peak_rss_bytes(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, sys.platform)
+    except Exception:  # noqa: BLE001 -- an unreadable instrument, not a reason to fail the hook
+        return None
+
+
 def _read_records(path: Path) -> list[dict]:
     if not path.exists():
         return []
@@ -286,9 +310,11 @@ class HookRun:
         except OSError:
             records = []
         mine = [r for r in records if r.get("event") == self.event and r.get("run_id") != self.run_id]
-        completed_ids = {r.get("run_id") for r in mine if r.get("status") == "completed"}
+        # A run that wrote its own terminal row (completed, or failed) is not dead: a failure the hook
+        # recorded must not make the NEXT run accuse it of never finishing.
+        completed_ids = {r.get("run_id") for r in mine if r.get("status") in ("completed", "failed")}
         dead = [r for r in mine if _run_is_dead(r, completed_ids)]
-        finished_or_alive = [r for r in mine if r.get("status") == "completed" or (r.get("status") == "started" and r not in dead)]
+        finished_or_alive = [r for r in mine if r.get("status") in ("completed", "failed") or (r.get("status") == "started" and r not in dead)]
         self.previous = finished_or_alive[-1] if finished_or_alive else (mine[-1] if mine else None)
         warning = None
         if dead:
@@ -319,19 +345,34 @@ class HookRun:
         finally:
             self.phases[name] = round(time.monotonic() - t, 3)
 
-    def finish(self, output_bytes: int) -> None:
+    def finish(self, output_bytes: int, extra: dict | None = None) -> None:
+        """Append the ``completed`` row. *extra* adds fields a run wants on its row (a precompact
+        run's gate verdict and peak RSS); it can never replace one of the base fields, and a run
+        that passes none writes exactly the row it always did."""
+        self._terminal("completed", {"output_bytes": int(output_bytes)}, extra)
+
+    def fail(self, exc: BaseException, extra: dict | None = None) -> None:
+        """Append the ``failed`` row for a run that raised, so the run is never left as a dangling
+        ``started``. Takes any BaseException (a hook that exits through SystemExit is recorded too);
+        the caller re-raises, this never swallows."""
+        self._terminal("failed", {"error": type(exc).__name__}, extra)
+
+    def _terminal(self, status: str, fields: dict, extra: dict | None) -> None:
         try:
-            _append_record(self.log_path, {
+            record = {
                 "event": self.event,
                 "source": self.source,
-                "status": "completed",
+                "status": status,
                 "finished": _now_iso(),
                 "pid": os.getpid(),
                 "run_id": self.run_id,
                 "total_s": round(time.monotonic() - self._t0, 3),
                 "phases": dict(self.phases),
-                "output_bytes": int(output_bytes),
-            })
+            }
+            record.update(fields)
+            for key, value in (extra or {}).items():
+                record.setdefault(key, value)
+            _append_record(self.log_path, record)
             # Trim only once the file is well past the bound, so the common
             # path is one append and nothing else.
             if self.log_path.stat().st_size > HOOK_RUN_LOG_MAX_RECORDS * 150:
@@ -346,6 +387,8 @@ class HookRun:
             return "first run"
         if p.get("status") == "started":
             return "previous run DID NOT FINISH" if not _pid_alive(p.get("pid")) else "a sibling run is in progress"
+        if p.get("status") == "failed":
+            return f"previous run FAILED ({p.get('error', '?')})"
         return f"previous run ok {p.get('total_s', '?')}s"
 
 
