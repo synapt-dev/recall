@@ -192,6 +192,18 @@ def test_R5_a_session_start_row_keeps_its_exact_shape(tmp_path):
     assert set(done) == {"event", "source", "status", "finished", "pid", "run_id", "total_s", "phases", "output_bytes"}, done
 
 
+def test_R5c_extra_fields_can_never_replace_a_base_field_of_the_row(tmp_path):
+    """The terminal row's own fields (status, run_id, pid, event) are the ledger's identity: an extra that
+    names one of them must lose, or a hook could rewrite which run a row belongs to."""
+    log = tmp_path / "hook-runs.jsonl"
+    run = session_start.HookRun("precompact", "hook", log_path=log)
+    run.begin()
+    run.finish(output_bytes=0, extra={"status": "forged", "run_id": "forged", "event": "forged", "gate_verdict": "pass"})
+    done = _rows(log)[-1]
+    assert done["status"] == "completed" and done["run_id"] == run.run_id and done["event"] == "precompact", done
+    assert done["gate_verdict"] == "pass", "a field that is NOT a base field must still be added"
+
+
 def test_R5b_a_precompact_run_does_not_disturb_the_session_start_health_phrase(tmp_path):
     log = tmp_path / "hook-runs.jsonl"
     a = session_start.HookRun("session-start", "startup", log_path=log)
