@@ -129,7 +129,10 @@ def test_R2_a_passed_run_records_the_verdict_the_phases_and_a_numeric_peak_rss(p
     done = rows[1]
     assert done["gate_verdict"] == "pass", done
     assert set(done["phases"]) == {"gate", "lock", "build", "journal"}, done["phases"]
-    assert isinstance(done["peak_rss_bytes"], int) and done["peak_rss_bytes"] > 0, done
+    if sys.platform == "win32":   # no resource module there: None, never 0 (R2b pins the pure function on all three names)
+        assert done["peak_rss_bytes"] is None, done
+    else:
+        assert isinstance(done["peak_rss_bytes"], int) and done["peak_rss_bytes"] > 0, done
     assert done["peak_rss_unit"] == "bytes", "the unit must travel in the row"
     assert len(precompact_env.built) == 1, "a pass must still rebuild exactly once"
 
@@ -274,7 +277,7 @@ def test_R6b_maintenance_status_prints_the_module_file_the_version_and_the_recor
     out = capsys.readouterr().out
     code_lines = [ln for ln in out.splitlines() if ln.startswith("code  ")]
     assert len(code_lines) == 1, out
-    assert str(Path(cli.__file__)) in code_lines[0], code_lines[0]
+    assert str(Path(cli.__file__).resolve()) in code_lines[0], code_lines[0]   # the code prints the resolved path; a symlinked checkout differs
     assert "record: " in code_lines[0], code_lines[0]
     assert any(ln.startswith("build_min_free_gb") for ln in out.splitlines()), "the original line must remain"
 
