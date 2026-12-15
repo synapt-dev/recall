@@ -3610,6 +3610,15 @@ def recall_save(
                 backfill_knowledge_embeddings(
                     db, provider, limit=KNOWLEDGE_BACKFILL_PER_SAVE
                 )
+            # A NEW node gets one line naming its closest earlier node and the call that flags it, so the
+            # writer (who holds the context) can judge a conflict now. Nothing is queued or held. An
+            # update of an existing node is not checked. Best-effort: the helper never raises, and a save
+            # with no vector says the check was skipped.
+            conflict_note = ""
+            if not existing:
+                from synapt.recall.core import closest_save_neighbor_note
+
+                conflict_note = closest_save_neighbor_note(db, node, embedding)
         finally:
             db.close()
 
@@ -3623,6 +3632,7 @@ def recall_save(
         return (
             f"Knowledge node {action}: {node.id} ({node.category}, "
             f"confidence={node.confidence:.2f}{version_tag}). {emb_status}."
+            + (f" {conflict_note}" if conflict_note else "")
         )
     except Exception as exc:
         return f"Knowledge save failed: {exc}"
