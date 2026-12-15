@@ -802,6 +802,22 @@ def _month_number(month_name: str) -> int | None:
     return _MONTH_NAMES.get(month_name.lower())
 
 
+def _default_year(month: int | None, now: datetime, day: int | None = None) -> int:
+    """The year a month named WITHOUT a year refers to: the most recent one not after `now`.
+
+    A person asking in January 2024 about "December" means December 2023; defaulting to now.year pointed
+    at December 2024, a month that had not happened, and no chunk could match it. The current month (and,
+    with a day, today and any earlier day this year) stays in the current year.
+    """
+    if month is None:
+        return now.year
+    if day is None:
+        later = month > now.month
+    else:
+        later = (month, day) > (now.month, now.day)
+    return now.year - 1 if later else now.year
+
+
 def extract_temporal_range(
     query: str,
     now: datetime | None = None,
@@ -885,8 +901,8 @@ def extract_temporal_range(
         end_year = int(match.group(4)) if match.group(4) else None
         if start_month and end_month:
             if start_year is None and end_year is None:
-                start_year = now.year
-                end_year = now.year + 1 if start_month > end_month else now.year
+                start_year = _default_year(start_month, now)
+                end_year = start_year + 1 if start_month > end_month else start_year
             elif start_year is None:
                 start_year = end_year if start_month <= end_month else end_year - 1
             elif end_year is None:
@@ -898,7 +914,7 @@ def extract_temporal_range(
     match = _SINCE_MONTH_PATTERN.search(query)
     if match:
         month = _month_number(match.group(1))
-        year = int(match.group(2)) if match.group(2) else now.year
+        year = int(match.group(2)) if match.group(2) else _default_year(month, now)
         if month:
             start = _month_start(year, month)
             return (start.strftime("%Y-%m-%d"), None)
@@ -906,7 +922,7 @@ def extract_temporal_range(
     match = _BEFORE_MONTH_PATTERN.search(query)
     if match:
         month = _month_number(match.group(1))
-        year = int(match.group(2)) if match.group(2) else now.year
+        year = int(match.group(2)) if match.group(2) else _default_year(month, now)
         if month:
             end = _month_start(year, month)
             return (None, end.strftime("%Y-%m-%d"))
@@ -914,7 +930,7 @@ def extract_temporal_range(
     match = _MONTH_ONLY_PATTERN.search(query)
     if match:
         month = _month_number(match.group(1))
-        year = int(match.group(2)) if match.group(2) else now.year
+        year = int(match.group(2)) if match.group(2) else _default_year(month, now)
         if month:
             start = _month_start(year, month)
             end = _add_months(start, 1)

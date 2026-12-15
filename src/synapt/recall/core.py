@@ -345,6 +345,23 @@ class TranscriptChunk:
         )
 
 
+def _describe_dropped_range(rng: tuple[str | None, str | None]) -> str:
+    """One line for the top of an answer whose query-named date range matched nothing."""
+    after, before = rng
+    label = None
+    try:
+        if after and before:
+            a = datetime.strptime(after, "%Y-%m-%d")
+            b = datetime.strptime(before, "%Y-%m-%d")
+            if a.day == 1 and b.day == 1 and (b.year * 12 + b.month) - (a.year * 12 + a.month) == 1:
+                label = a.strftime("%B %Y")
+    except ValueError:
+        pass
+    if label is None:
+        label = f"{after or 'the start'} to {before or 'now'}"
+    return f"No memories dated {label}; showing the best matches from all dates."
+
+
 @dataclass
 class SearchDiagnostics:
     """Diagnostic info collected when a search returns no results."""
@@ -358,6 +375,8 @@ class SearchDiagnostics:
     embeddings_available: bool = True  # False when search ran without embeddings
     semantic_search_used: bool = False
     reason: str = ""                 # empty_index, empty_query, no_matches
+    # (after, before) of a date range the QUERY produced that matched no chunk and was dropped
+    date_filter_dropped: tuple[str | None, str | None] | None = None
     oldest_indexed_at: str | None = None
 
     def format_message(self) -> str:
@@ -2325,6 +2344,7 @@ class TranscriptIndex:
         emb_weight = 1.0
         kb_default = 2.0
         intent = ""
+        auto_range: tuple[str | None, str | None] | None = None  # a range the QUERY produced
         caller_set_half_life = half_life is not None
         if half_life is None:
             half_life = 60.0
@@ -2358,6 +2378,7 @@ class TranscriptIndex:
                 if extracted_after is not None:
                     after = extracted_after
                     before = extracted_before
+                    auto_range = (after, before)
                     logger.debug(
                         "Auto-extracted date range: after=%s, before=%s",
                         after, before,
@@ -2392,6 +2413,14 @@ class TranscriptIndex:
 
         date_filter = self._filter_by_date(after, before)
 
+        # A range the query itself produced ("in March") that matches no chunk would empty the whole
+        # answer; the caller never asked for it, so drop it and say so. A range the caller passed stays.
+        dropped_range = None
+        if auto_range is not None and date_filter is not None and not date_filter:
+            dropped_range = auto_range
+            date_filter = None
+            after = before = None
+
         if max_sessions is not None:
             result = self._progressive_lookup(
                 retrieval_query, query_tokens, max_chunks, max_tokens, max_sessions,
@@ -2413,6 +2442,14 @@ class TranscriptIndex:
                 intent=intent, min_confidence=min_confidence, context=context,
                 agent_id=agent_id,
                 detect_contradictions=detect_contradictions,
+            )
+
+        if dropped_range is not None:
+            if result:
+                result = f"{_describe_dropped_range(dropped_range)}\n{result}"
+            self._last_diagnostics = replace(
+                self._last_diagnostics or SearchDiagnostics(total_chunks=len(self.chunks)),
+                date_filter_dropped=dropped_range,
             )
 
         # Cache the result (LRU eviction when full)
