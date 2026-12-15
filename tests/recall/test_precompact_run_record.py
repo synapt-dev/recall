@@ -75,9 +75,13 @@ def precompact_env(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_host_synapt_dir", lambda: tmp_path / "hostsynapt")
     # the deferral log goes beside the index; keep it in tmp as well
     monkeypatch.setattr(cli, "project_data_dir", lambda *a, **k: tmp_path / "store")
-    log = tmp_path / "hook-runs.jsonl"
-    monkeypatch.setattr(session_start, "hook_run_log_path", lambda: log)
+    # The record belongs in the PROJECT's store (the same directory the deferral row goes to). The ambient
+    # resolver is pointed at a DIFFERENT file, so a row written there instead is visible to every test.
+    log = tmp_path / "store" / "hook-runs.jsonl"
+    ambient = tmp_path / "ambient" / "hook-runs.jsonl"
+    monkeypatch.setattr(session_start, "hook_run_log_path", lambda: ambient)
     rec.log = log
+    rec.ambient = ambient
     return rec
 
 
@@ -320,3 +324,39 @@ def test_R7c_status_reports_floor_6_and_DEFER_under_that_config(_isolate_the_con
     assert first.startswith("build_min_free_gb  6  -> DEFER"), first
     assert "requested 0" in first, first
 
+
+
+# --- where the record lives, and when it is written -----------------------------------------
+
+
+def test_R8_the_record_sits_beside_the_deferral_row_and_not_in_the_ambient_file(precompact_env, monkeypatch):
+    """The ambient resolver (SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT first) can name a different store than the
+    project the hook runs in. The deferral row and the index are keyed on the project, so the run record
+    must be too, or one run's evidence lands in two stores."""
+    monkeypatch.setenv("SYNAPT_RECALL_MEM_FAKE", "100:4096:5.9:9")
+    cli.cmd_hook(_args())
+
+    store = precompact_env.log.parent
+    assert [r["status"] for r in _precompact_rows(precompact_env.log)] == ["started", "completed"]
+    assert (store / "build-deferrals.jsonl").exists(), "the refusal wrote no deferral row beside the record"
+    assert not precompact_env.ambient.exists(), "the record went to the ambient file instead of the project's store"
+
+
+def test_R9_a_run_with_nothing_to_rebuild_leaves_no_row_and_adds_no_resolver_call(precompact_env, monkeypatch):
+    """Before the record existed this branch touched the store resolver exactly once: the hook's own opt-out check
+    (the no-auto-capture file) asks for the project's data directory on every event, so that call is the baseline and
+    cannot be removed. The record must add none to it: no row, and no second call, so the resolver's own named
+    refusals cannot be reached a second time from a directory the hook has nothing to do in."""
+    monkeypatch.setattr(cli, "project_transcript_dirs", lambda project: [])
+    calls = []
+
+    def _counted(*a, **k):
+        calls.append(1)
+        return precompact_env.log.parent
+
+    monkeypatch.setattr(cli, "project_data_dir", _counted)
+    cli.cmd_hook(_args())
+
+    assert len(calls) == 1, "%d resolver calls; the opt-out check makes one and the record must add none" % len(calls)
+    assert not precompact_env.log.exists() and not precompact_env.ambient.exists()
+    assert precompact_env.built == [] and precompact_env.journaled == []

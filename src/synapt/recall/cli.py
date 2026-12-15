@@ -4682,11 +4682,17 @@ def cmd_hook(args: argparse.Namespace) -> None:
         # gate run on that hook, and how large did it get" could not be answered. It changes nothing the hook does
         # or prints: a previous run that never finished is recorded on the new row, not printed.
         from synapt.recall.session_start import HookRun
-        run = HookRun("precompact", "hook")
-        _previous_unfinished = run.begin()
+        run = None
+        _previous_unfinished = None
         gate_fields: dict = {}
         try:
             if project_transcript_dirs(project):
+                # The record sits in the PROJECT's store, beside build-deferrals.jsonl and the index, so the
+                # three evidence files of one run stay together. HookRun's default path is the ambient one
+                # (SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT first), which can name a different store than the
+                # project this hook runs in. A run with nothing to rebuild leaves no row, as before.
+                run = HookRun("precompact", "hook", log_path=project_data_dir(project) / "hook-runs.jsonl")
+                _previous_unfinished = run.begin()
                 precompact_index_dir = project_index_dir(project)
                 # recall#1123 hardening: same invariant assertion as cmd_build --
                 # index_dir is derived FROM project here, so a live refusal would
@@ -4753,9 +4759,11 @@ def cmd_hook(args: argparse.Namespace) -> None:
             except Exception:
                 pass  # Channel is non-critical
         except BaseException as exc:
-            run.fail(exc, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
+            if run is not None:
+                run.fail(exc, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
             raise
-        run.finish(output_bytes=0, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
+        if run is not None:
+            run.finish(output_bytes=0, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
 
     elif event == "check-directives":
         # Fast path: check for unread directives targeted at this agent.
