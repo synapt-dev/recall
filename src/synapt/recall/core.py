@@ -65,6 +65,107 @@ def _pair_clears_floor(vec_a: list[float], vec_b: list[float]) -> bool:
     """
     return cosine_similarity(vec_a, vec_b) >= CO_RETRIEVAL_SIMILARITY_FLOOR
 
+
+# A fresh save names its closest earlier node only above this cosine. The co-retrieval floor (0.40) is far too
+# loose for "every earlier node of the category": replayed on 120 sampled saves of a real 7,763-node store it
+# named a node for 91% of saves, 41 per save on average, and no cosine threshold separates a contradiction from a
+# restatement (the two real contradictions measured 0.614 and 0.673; the top hits at 0.70 and above were
+# duplicates, updates and overlapping rules). 0.60 names a node for about a third of saves.
+SAVE_NEIGHBOR_FLOOR = 0.60
+# Keyword overlap at or above this reads as the SAME text (a repeat), and is named as a duplicate instead of a
+# neighbour. 0.9 is a choice, not a measurement: a one-word addition to a seven-word note stays below it.
+SAVE_DUPLICATE_OVERLAP = 0.9
+
+
+def closest_save_neighbor_note(db, node, embedding) -> str:
+    """The note a NEW save appends to its reply: the single closest earlier node, and how to flag it.
+
+    Nothing is queued and nothing is written: this is a notice for the writer, who holds the context to
+    judge in a moment whether the new note contradicts the old one. The candidate is an active node of the
+    same category, not in the new node's lineage, with keyword jaccard under 0.3 (a high overlap reads as a
+    restatement) and the highest embedding cosine at or above ``SAVE_NEIGHBOR_FLOOR``.
+
+    A save whose keyword overlap with an earlier same-category node is at or above ``SAVE_DUPLICATE_OVERLAP``
+    is a repeat: the note names that node (no vector needed) and says to update it instead of adding a copy.
+
+    Returns ``""`` when there is no such node, ``"Closest-node check skipped (no embedding)."`` when the save
+    has no vector to compare (so the skip is never silent), and otherwise one sentence naming the node and the
+    exact ``recall_contradict`` call that flags it. BEST-EFFORT: any failure returns ``""`` and never fails
+    the save, which has already committed.
+    """
+    try:
+        new_id = getattr(node, "id", "")
+        category = getattr(node, "category", "")
+        new_lineage = getattr(node, "lineage_id", "") or ""
+        new_tokens = set(_tokenize(getattr(node, "content", "")))
+        if not new_id or not new_tokens:
+            return ""
+        pool = []
+        for other in db.load_knowledge_nodes("active"):
+            oid = other.get("id", "")
+            if not oid or oid == new_id or other.get("category", "") != category:
+                continue
+            if other.get("confidence", 0) < 0.4:
+                continue
+            lid = other.get("lineage_id", "") or ""
+            if lid and lid == new_lineage:
+                continue
+            pool.append(other)
+        # With a vector, score the cosine FIRST (one dot product per node) and tokenize only the nodes near
+        # the new text. Both lines need such a node, so the answer is the same, and tokenizing every node of a
+        # large category was most of the cost: 0.66 s of 0.94 s for 4,966 nodes, where 4 cleared the floor.
+        # A node with no stored vector is kept, since only the repeat line can name it.
+        cos_by_id = {}
+        if embedding is not None and pool:
+            vecs = db.get_knowledge_embeddings_by_ids([p["id"] for p in pool])
+            near = []
+            for other in pool:
+                vec = vecs.get(other["id"])
+                if vec is None:
+                    near.append(other)
+                    continue
+                cos = cosine_similarity(embedding, vec)
+                if cos >= SAVE_NEIGHBOR_FLOOR:
+                    cos_by_id[other["id"]] = cos
+                    near.append(other)
+            pool = near
+        candidates = []
+        duplicate_id, duplicate_overlap = "", 0.0
+        for other in pool:
+            other_tokens = set(_tokenize(other.get("content", "")))
+            if not other_tokens:
+                continue
+            overlap = len(new_tokens & other_tokens) / len(new_tokens | other_tokens)
+            if overlap >= SAVE_DUPLICATE_OVERLAP:
+                if overlap > duplicate_overlap:
+                    duplicate_id, duplicate_overlap = other["id"], overlap
+                continue
+            if overlap >= 0.3:
+                continue
+            candidates.append(other)
+        if duplicate_id:
+            # Needs no vector: a save that repeats an earlier node's text is told so, whatever the embedding.
+            return (
+                f"Existing node {duplicate_id} already says this ({duplicate_overlap:.0%} keyword overlap); "
+                f"to change it, save with node_id='{duplicate_id}' instead of adding a copy."
+            )
+        if embedding is None:
+            return "Closest-node check skipped (no embedding)."
+        best_id, best_cos = "", -1.0
+        for other in candidates:
+            cos = cos_by_id.get(other["id"])
+            if cos is not None and cos > best_cos:
+                best_id, best_cos = other["id"], cos
+        if not best_id:
+            return ""
+        return (
+            f"Closest existing node: {best_id} (cos {best_cos:.2f}). If your note conflicts with it: "
+            f"recall_contradict(action='flag', old_node_id='{best_id}', claim='<what conflicts>')."
+        )
+    except Exception:  # noqa: BLE001 - best-effort: the save has already committed
+        logging.getLogger("synapt.recall").debug("closest-node check failed", exc_info=True)
+        return ""
+
 # Category-intent alignment map: which knowledge node categories are most
 # relevant for each query intent. Used to boost aligned nodes by 1.5×.
 _CAT_INTENT_MAP: dict[str, set[str]] = {
