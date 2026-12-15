@@ -531,20 +531,60 @@ def _dedup_entries(entries: list[JournalEntry]) -> list[JournalEntry]:
     return list(best.values()) + no_sid
 
 
+def _compact_for_storage(entries: list[JournalEntry]) -> list[JournalEntry]:
+    """Choose which entries journal.jsonl keeps on disk.
+
+    Storage is not the read view. :func:`_dedup_entries` serves one entry per
+    session because the newest write's next_steps are the handoff; storage keeps
+    every manual entry, so a session's earlier checkpoints are not replaced by
+    its later ones. Removed here, and only here:
+
+    1. a row identical to an earlier row (an archive merge appends copies);
+    2. an auto entry whose session has a manual entry;
+    3. in a session with only auto entries, every auto but the newest.
+
+    Entries without a session_id follow rule 1 only.
+    """
+    seen_rows: set[str] = set()
+    unique: list[JournalEntry] = []
+    for entry in entries:
+        row = json.dumps(entry.to_dict(), sort_keys=True)
+        if row in seen_rows:
+            continue
+        seen_rows.add(row)
+        unique.append(entry)
+
+    has_manual = {e.session_id for e in unique if e.session_id and not e.auto}
+    newest_auto: dict[str, JournalEntry] = {}
+    for entry in unique:
+        if entry.session_id and entry.auto and entry.session_id not in has_manual:
+            existing = newest_auto.get(entry.session_id)
+            if existing is None or _entry_richness(entry) > _entry_richness(existing):
+                newest_auto[entry.session_id] = entry
+
+    kept: list[JournalEntry] = []
+    for entry in unique:
+        if not entry.session_id or not entry.auto:
+            kept.append(entry)
+        elif newest_auto.get(entry.session_id) is entry:
+            kept.append(entry)
+    return kept
+
+
 def compact_journal(path: Path | None = None) -> int:
     """Physically dedup and sort journal.jsonl.
 
-    Reads all entries, deduplicates by session_id (keeps newest within the
-    manual/auto class, with richness as an exact-timestamp tie-breaker),
-    sorts chronologically, and rewrites the file in-place.
+    Reads all entries, removes exact duplicate rows and auto entries (see
+    :func:`_compact_for_storage`; every manual entry is kept, so a session's
+    checkpoints all survive), sorts chronologically, and rewrites the file
+    in-place.
 
     Uses an exclusive flock on the journal file itself (not a temp file)
     so concurrent append_entry calls block for the entire read-dedup-rewrite
     cycle and cannot sneak in entries that would be silently dropped.
 
-    Note: entries with session_id="" are kept as-is and are never
-    deduplicated against each other — only entries sharing a non-empty
-    session_id are collapsed.
+    Note: entries with session_id="" are removed only when they are an exact
+    copy of an earlier row; they are never collapsed by session.
 
     Returns the number of duplicate entries removed.
     """
@@ -576,7 +616,7 @@ def compact_journal(path: Path | None = None) -> int:
                 entries.append(JournalEntry.from_dict(json.loads(line)))
             except (json.JSONDecodeError, TypeError):
                 continue
-        deduped = _dedup_entries(entries)
+        deduped = _compact_for_storage(entries)
         removed = len(entries) - len(deduped)
         if removed == 0:
             return 0
