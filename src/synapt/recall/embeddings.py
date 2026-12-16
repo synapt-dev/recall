@@ -210,13 +210,11 @@ class ChildEmbeddings(EmbeddingProvider):
         import queue
         import subprocess
 
-        nice = self._nice
-        # POSIX only: Windows has no nice(), and there the child simply runs at normal priority.
-        renice = (lambda: os.nice(nice)) if nice and hasattr(os, "nice") and sys.platform != "win32" else None
         self._proc = subprocess.Popen(
             self._cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, bufsize=1, preexec_fn=renice,
+            text=True, bufsize=1,
         )
+        self._lower_priority(self._proc.pid)
         # Replies come through a reader thread and a queue, not select(): on Windows select()
         # takes sockets only, so a pipe there cannot be waited on with a timeout any other way.
         replies: "queue.Queue[str | None]" = queue.Queue()
@@ -232,6 +230,22 @@ class ChildEmbeddings(EmbeddingProvider):
         self._replies = replies
         self._reader = threading.Thread(target=read, name="synapt-embed-child-reader", daemon=True)
         self._reader.start()
+
+    def _lower_priority(self, pid: int) -> None:
+        """Make the child `nice` steps nicer than this process, from the parent after the spawn.
+
+        Not a preexec_fn: that runs Python code in the forked child, which the subprocess
+        documentation calls unsafe when the parent has threads, and the build starts from a
+        background thread. The cost is the few milliseconds before the child is lowered.
+        POSIX only: Windows has no process nice value, and there the child runs at normal priority.
+        """
+        if not self._nice or sys.platform == "win32" or not hasattr(os, "setpriority"):
+            return
+        try:
+            target = min(19, os.getpriority(os.PRIO_PROCESS, 0) + self._nice)
+            os.setpriority(os.PRIO_PROCESS, pid, target)
+        except OSError:
+            pass  # the child keeps normal priority; the build is slower to yield, not wrong
 
     def _stop(self) -> None:
         proc, self._proc = self._proc, None

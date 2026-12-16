@@ -2096,9 +2096,9 @@ def recall_stats() -> str:
         lines.append(f"Unique tools: {stats.get('total_tools_used', 0)}")
         lines.append(f"Unique files: {stats.get('total_files_touched', 0)}")
 
-        # Embedding status: ask the store, not this load's own flag. recall_stats loads the
-        # index without embeddings, so the flag says "not requested" even on a store that is
-        # keyword-only; the chunk vectors on disk are what search will actually use.
+        # Embedding status: ask the store, not this load's own flag. The flag says "not
+        # requested" for a store with no vectors, whatever the load asked for; the chunk
+        # vectors on disk are what search will actually use.
         embedded = None
         if index._db is not None:
             try:

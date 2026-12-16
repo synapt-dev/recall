@@ -198,6 +198,16 @@ def test_R8_the_build_child_runs_at_the_named_lower_priority(monkeypatch):
         child.close()
 
 
+def test_R8c_a_child_with_nice_zero_keeps_the_priority_of_its_parent(monkeypatch):
+    monkeypatch.setenv("RECALL_EMBED_CHILD_FAKE", "1")
+    child = emb.ChildEmbeddings(nice=0)
+    try:
+        child.embed(["x"])
+        assert os.getpriority(os.PRIO_PROCESS, child._proc.pid) == os.getpriority(os.PRIO_PROCESS, 0)
+    finally:
+        child.close()
+
+
 def test_R8b_a_build_gets_its_own_child_while_queries_keep_the_shared_one(monkeypatch):
     shared = emb.ChildEmbeddings()
     monkeypatch.setattr(emb, "get_embedding_provider", lambda prefer_local=True: shared)

@@ -51,7 +51,9 @@ def _listing(index_dir: Path):
 def _cmd_build(store):
     args = argparse.Namespace(source=[str(store["source"])], hf=None, chatgpt_archive=None,
                               no_embeddings=True, incremental=False)
-    with mock.patch("synapt.recall.cli.Path.cwd", return_value=store["project"]):
+    # no provider, whatever the host has installed: these rows are about the refusal, not about embeddings
+    with mock.patch("synapt.recall.embeddings.get_embedding_provider", return_value=None), \
+            mock.patch("synapt.recall.cli.Path.cwd", return_value=store["project"]):
         cli.cmd_build(args)
 
 

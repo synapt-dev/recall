@@ -93,6 +93,32 @@ def test_R11b_stats_count_the_vectors_on_disk(tmp_path, monkeypatch):
     assert line.startswith("Embeddings: 2 of 3 chunks"), line
 
 
+def test_R11c_stats_through_the_servers_own_load_report_a_running_build_then_the_count(tmp_path, monkeypatch):
+    """The real `_get_index` path, not a stub: recall_stats loads the store the way the server does, with the
+    first build starting under it, and prints "building" while it runs and the vector count once it ends."""
+    from synapt.recall import server
+
+    db = RecallDB(tmp_path / "recall.db")
+    chunks = _chunks()
+    TranscriptIndex(chunks, use_embeddings=False, cache_dir=tmp_path, db=db).save(tmp_path)
+    assert db.embedded_chunk_count() == 0
+    monkeypatch.setattr(server, "project_index_dir", lambda *a, **k: tmp_path)
+    for name in ("_cached_has_embeddings", "_cached_mtime", "_cached_dir", "_cached_token"):
+        monkeypatch.setattr(server, name, getattr(server, name))  # restored at teardown
+    monkeypatch.setattr(server, "_cached_index", None)
+    gate = threading.Event()
+    try:
+        with patch(_PROVIDER, return_value=_Slow(gate)):
+            during = _embeddings_line(server.recall_stats())
+            assert during == "Embeddings: building, 0 of 3 chunks", during
+            gate.set()
+            server._cached_index._embedding_build_thread.join(15)
+        after = _embeddings_line(server.recall_stats())
+        assert after.startswith("Embeddings: 3 of 3 chunks"), after
+    finally:
+        gate.set()
+
+
 def test_R10c_wait_for_embeddings_also_waits_for_another_process_building_the_store(tmp_path):
     from synapt.recall.core import EMBED_CLAIM_STALE_S
     db = RecallDB(tmp_path / "recall.db")
