@@ -558,8 +558,13 @@ Search prior sessions, file history, timelines, and journals on one machine.
 
 ```bash
 synapt recall search "how did we fix auth"
-synapt recall files "src/auth.py"
-synapt recall timeline
+```
+
+File history and timelines are MCP tools your agent calls:
+
+```python
+recall_files(pattern="src/auth.py")
+recall_timeline()
 ```
 
 ### 2. Multi-agent memory
@@ -662,10 +667,10 @@ Search a prior fix:
 synapt recall search "why did we disable snippets in retrieval-only mode"
 ```
 
-Find a file’s prior context:
+Find a file’s prior context (an MCP tool your agent calls):
 
-```bash
-synapt recall files "src/synapt/recall/channel.py"
+```python
+recall_files(pattern="src/synapt/recall/channel.py")
 ```
 
 Run Codex on a timed review loop:
