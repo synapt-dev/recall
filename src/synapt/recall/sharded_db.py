@@ -78,6 +78,8 @@ INDEX_ONLY_FALLTHROUGH = frozenset({
     "query_tail_id_rowid_map", "query_tail_suppressed_sessions", "recompute_decay_scores", "replace_query_tail",
     "save_chunk_links", "save_knowledge_embeddings", "set_cached_shard_overview", "set_metadata",
     "update_promotion_tier",
+    # the one-builder claim for the chunk-embedding build: touches the metadata table only
+    "claim_embedding_build", "embedding_build_claim", "heartbeat_embedding_build", "release_embedding_build",
 })
 
 
@@ -1061,6 +1063,12 @@ class ShardedRecallDB:
         if self._data_dbs:
             return any(db.has_embeddings() for db in self._data_dbs)
         return self._index.has_embeddings()
+
+    def embedded_chunk_count(self) -> int:
+        """How many chunks carry a stored embedding, summed over the chunk-bearing databases."""
+        if self._data_dbs:
+            return sum(db.embedded_chunk_count() for db in self._data_dbs)
+        return self._index.embedded_chunk_count()
 
     def get_all_embeddings(self) -> dict[int, list[float]]:
         """Load all chunk embeddings keyed by global sharded rowids."""
