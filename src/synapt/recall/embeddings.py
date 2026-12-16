@@ -20,6 +20,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import os
+import sys
 import threading
 import urllib.request
 from typing import List, Optional
@@ -196,11 +198,10 @@ class ChildEmbeddings(EmbeddingProvider):
     meets the child as it exits (for idle, or because it died) is retried ONCE on a new child.
     """
 
-    def __init__(self, cmd: list[str] | None = None, timeout: float = 60.0):
-        import sys
-
+    def __init__(self, cmd: list[str] | None = None, timeout: float = 60.0, nice: int = 0):
         self._cmd = cmd or [sys.executable, "-I", "-m", "synapt.recall.embed_child"]
         self._timeout = timeout
+        self._nice = nice
         self._lock = threading.Lock()
         self._proc = None
         self._dim_cached: int | None = None
@@ -213,6 +214,7 @@ class ChildEmbeddings(EmbeddingProvider):
             self._cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, bufsize=1,
         )
+        self._lower_priority(self._proc.pid)
         # Replies come through a reader thread and a queue, not select(): on Windows select()
         # takes sockets only, so a pipe there cannot be waited on with a timeout any other way.
         replies: "queue.Queue[str | None]" = queue.Queue()
@@ -228,6 +230,22 @@ class ChildEmbeddings(EmbeddingProvider):
         self._replies = replies
         self._reader = threading.Thread(target=read, name="synapt-embed-child-reader", daemon=True)
         self._reader.start()
+
+    def _lower_priority(self, pid: int) -> None:
+        """Make the child `nice` steps nicer than this process, from the parent after the spawn.
+
+        Not a preexec_fn: that runs Python code in the forked child, which the subprocess
+        documentation calls unsafe when the parent has threads, and the build starts from a
+        background thread. The cost is the few milliseconds before the child is lowered.
+        POSIX only: Windows has no process nice value, and there the child runs at normal priority.
+        """
+        if not self._nice or sys.platform == "win32" or not hasattr(os, "setpriority"):
+            return
+        try:
+            target = min(19, os.getpriority(os.PRIO_PROCESS, 0) + self._nice)
+            os.setpriority(os.PRIO_PROCESS, pid, target)
+        except OSError:
+            pass  # the child keeps normal priority; the build is slower to yield, not wrong
 
     def _stop(self) -> None:
         proc, self._proc = self._proc, None
@@ -350,6 +368,38 @@ class OllamaEmbeddings(EmbeddingProvider):
 
 _singleton_lock = threading.Lock()
 _singleton_cache: dict[bool, tuple[bool, Optional[EmbeddingProvider]]] = {}
+
+# How much nicer than the server a background chunk-embedding build runs, when the
+# embedding model lives in a child process. A POLICY DEFAULT, not a measurement: nice
+# only matters under CPU contention. Override with RECALL_EMBED_BUILD_NICE (0 = off).
+DEFAULT_BUILD_NICE = 10
+
+
+def build_nice() -> int:
+    raw = os.environ.get("RECALL_EMBED_BUILD_NICE", "").strip()
+    if not raw:
+        return DEFAULT_BUILD_NICE
+    try:
+        return max(0, min(19, int(raw)))
+    except ValueError:
+        return DEFAULT_BUILD_NICE
+
+
+def get_build_embedding_provider() -> Optional[EmbeddingProvider]:
+    """The provider a BACKGROUND chunk-embedding build should use.
+
+    When the model lives in the embed child, the build gets its OWN child at a lower
+    priority, so interactive query embedding (the shared child, serialized by one lock)
+    is not queued behind a whole-store build. The caller closes it when the build ends.
+    In-process providers (the CLI, tests) are returned as they are: a thread's priority
+    cannot be lowered portably, so there the build runs at normal priority.
+    """
+    provider = get_embedding_provider()
+    if isinstance(provider, ChildEmbeddings):
+        nice = build_nice()
+        if nice:
+            return ChildEmbeddings(cmd=provider._cmd, timeout=provider._timeout, nice=nice)
+    return provider
 
 
 def get_embedding_provider(prefer_local: bool = True) -> Optional[EmbeddingProvider]:

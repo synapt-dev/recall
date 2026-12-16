@@ -426,6 +426,11 @@ def _release_if_idle(interval: float, now: float | None = None) -> bool:
     with _activity_lock:
         if _calls_in_flight or _cached_index is None or now < _last_activity + interval:
             return False
+        # A running chunk-embedding build holds the index in memory either way, so dropping the
+        # cache would free nothing and the next call would load a second whole index.
+        build = getattr(_cached_index, "_embedding_build_thread", None)
+        if isinstance(build, threading.Thread) and build.is_alive():
+            return False
         _invalidate_cache()
     gc.collect()
     _trim_allocator()
@@ -2091,8 +2096,33 @@ def recall_stats() -> str:
         lines.append(f"Unique tools: {stats.get('total_tools_used', 0)}")
         lines.append(f"Unique files: {stats.get('total_files_touched', 0)}")
 
-        # Embedding status
-        if stats.get("embeddings_active"):
+        # Embedding status: ask the store, not this load's own flag. The flag says "not
+        # requested" for a store with no vectors, whatever the load asked for; the chunk
+        # vectors on disk are what search will actually use.
+        embedded = None
+        if index._db is not None:
+            try:
+                embedded = index._db.embedded_chunk_count()
+            except Exception:
+                embedded = None
+        total_chunks = stats.get("chunk_count", 0)
+        if embedded is not None and total_chunks:
+            if embedded == 0:
+                state = getattr(index, "_embedding_status", "")
+                building = state == "building"
+                done, total = getattr(index, "_embedding_progress", (0, 0))
+                if building:
+                    lines.append(f"Embeddings: building, {done} of {total} chunks")
+                else:
+                    lines.append(
+                        f"Embeddings: not built (0 of {total_chunks} chunks); search is keyword-only. "
+                        "Run `synapt build` (it waits until done) to build them."
+                    )
+            else:
+                provider_name = stats.get("embedding_provider")
+                suffix = f" ({provider_name})" if provider_name else ""
+                lines.append(f"Embeddings: {embedded} of {total_chunks} chunks{suffix}")
+        elif stats.get("embeddings_active"):
             lines.append(f"Embeddings: active ({stats.get('embedding_provider', 'unknown')})")
         elif index._embedding_status == "unavailable":
             lines.append(

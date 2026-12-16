@@ -24,6 +24,8 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import threading
+import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1340,6 +1342,29 @@ def backfill_knowledge_embeddings(db, provider, limit: int | None = None) -> int
 # TranscriptIndex
 # ---------------------------------------------------------------------------
 
+NOT_BUILT_REASON = (
+    "Chunk embeddings are not built for this store; search is keyword-only. "
+    "Run `synapt build` (it waits until the embeddings are done) to build them."
+)
+
+# Chunks embedded per provider call. One name, so the build and its progress
+# line cannot drift apart.
+EMBED_BATCH = 64
+# Chunk texts are read this many rows at a time by the build, so the build thread holds one slice of
+# text rather than the whole store (a 353,165-chunk store grew the owner process from 825 M to 1.6 G
+# when every text was read up front).
+EMBED_SLICE = 4096
+# The claim thread stops refreshing once no slice read or batch has finished for this many times the
+# stale limit, so a build that is hung for good (a provider call that never returns) goes stale and the
+# takeover path still works. A GUESS, like the stale limit itself.
+EMBED_CLAIM_STALL_FACTOR = 4
+
+# Several recall servers share one store, and a store allows one writer: only ONE process may embed it
+# (the claim in the metadata table). A claim whose owner has not heartbeated for this long is its dead
+# owner's, and the next opener takes it over. A POLICY GUESS: a batch of 64 took about 2 s in the box.
+EMBED_CLAIM_STALE_S = 300.0
+
+
 class TranscriptIndex:
     """Searchable index over transcript chunks.
 
@@ -1492,9 +1517,32 @@ class TranscriptIndex:
         self._embeddings_loaded: bool = False
         self._cache_dir = cache_dir
         # Track embedding status for user-facing messages
-        self._embedding_status: str = "disabled"  # disabled | active | unavailable
+        # disabled | active | unavailable | building | not built
+        self._embedding_status: str = "disabled"
         self._embedding_reason: str = ""
-        if use_embeddings:
+        # (chunks embedded so far, chunks to embed) while a build runs; the
+        # build thread writes it, search and stats read it.
+        self._embedding_progress: tuple[int, int] = (0, 0)
+        self._embedding_build_thread = None
+        # Bumped under the lock each time a build finishes writing vectors, so
+        # a search that loaded an older (or empty) matrix reloads on its next call.
+        self._embeddings_generation: int = 0
+        self._embeddings_seen_generation: int = 0
+        self._embeddings_requested: bool = bool(use_embeddings)
+        self._embeddings_generation_lock = threading.Lock()
+        # Another process is filling this store right now: its vectors cover only part of the chunks
+        # until it ends, and a search over part of them would rank the embedded chunks ahead of the
+        # rest. Report "building" and stay keyword-only for this open (it picks the vectors up at its
+        # next open).
+        building_elsewhere = bool(use_embeddings and self._db is not None and self._building_elsewhere())
+        if building_elsewhere:
+            self._embedding_status = "building"
+            self._embedding_progress = (self._db.embedded_chunk_count(), len(self._idx_to_rowid))
+            self._embedding_reason = (
+                "Chunk embeddings are being built by another process; "
+                "search is keyword-only for this session until it finishes."
+            )
+        if use_embeddings and not building_elsewhere:
             try:
                 has_chunk_embeddings = self._db.has_embeddings() if self._db is not None else True
                 # Only build embeddings if storage is available.
@@ -1512,7 +1560,17 @@ class TranscriptIndex:
                 # the first query that uses them, so a store with neither
                 # chunk nor knowledge embeddings keeps the BM25-only fast
                 # path and pays nothing.
-                if not has_chunk_embeddings:
+                if not has_chunk_embeddings and (
+                    self._embedding_build_thread is not None or self._embedding_status == "building"
+                ):
+                    # A first build was started by the load above, and it set
+                    # the status and provider itself BEFORE its thread started
+                    # (a fast build can finish before this line runs, so this
+                    # branch must not write them). Searches stay keyword-only
+                    # until it finishes, then pick the vectors up (see
+                    # _ensure_embeddings_loaded).
+                    pass
+                elif not has_chunk_embeddings:
                     has_knowledge_embeddings = bool(
                         self._db.get_knowledge_embeddings()
                     ) if self._db is not None else False
@@ -1535,10 +1593,8 @@ class TranscriptIndex:
                                 "pip install sentence-transformers"
                             )
                     else:
-                        self._embedding_reason = (
-                            "Chunk embeddings are not available for this index yet; "
-                            "using BM25-only search."
-                        )
+                        self._embedding_status = "not built"
+                        self._embedding_reason = NOT_BUILT_REASON
                 else:
                     from synapt.recall.embeddings import get_embedding_provider
                     provider = get_embedding_provider()
@@ -1571,42 +1627,176 @@ class TranscriptIndex:
             return self._db
         return ShardedRecallDB.open(self._cache_dir)
 
-    def _build_embeddings_background(self, content_hash: str) -> None:
-        """Build chunk + knowledge embeddings in a background thread."""
-        db = None
-        try:
-            from synapt.recall.embeddings import get_embedding_provider
+    def _chunk_texts_for_build(self, db, start: int, stop: int) -> list[str]:
+        """Chunk text for index positions ``start`` to ``stop``, read through ``db``: the thread's OWN handle.
 
+        A lazily loaded store keeps its chunk text in the database, and the index's own handle belongs
+        to the thread that opened the index, so a build thread must never read through it (SQLite
+        refuses, and the build used to fail at once on every real store). Nothing is written back into
+        the index from this thread either: hydrating ``self.chunks`` is the search path's job.
+        """
+        chunks = self.chunks[start:stop]
+        if not self._lazy_chunks or self._db is None:
+            return [c.text[:500] for c in chunks]
+        texts: list[str | None] = [None] * len(chunks)
+        to_load: dict[int, int] = {}
+        for k, chunk in enumerate(chunks):
+            if chunk.user_text or chunk.assistant_text or chunk.tool_content or chunk.transcript_path:
+                texts[k] = chunk.text[:500]
+                continue
+            rowid = self._idx_to_rowid.get(start + k)
+            if rowid is not None:
+                to_load[rowid] = k
+        if to_load:
+            loaded = db.load_chunks_by_rowids(list(to_load.keys()))
+            for rowid, k in to_load.items():
+                hydrated = loaded.get(rowid)
+                if hydrated is not None:
+                    texts[k] = hydrated.text[:500]
+        return [t if t is not None else chunks[k].text[:500] for k, t in enumerate(texts)]
+
+    def _start_claim_keeper(self, stop: threading.Event, lost: threading.Event, progress_at: list):
+        """Refresh this build's claim every third of the stale limit until ``stop``; set ``lost`` if it is gone.
+
+        It also gives up, and sets ``lost``, when ``progress_at[0]`` (a monotonic stamp the build moves after
+        every slice read and batch) is older than EMBED_CLAIM_STALL_FACTOR stale limits: a hung build must
+        not hold the claim for ever.
+
+        It runs on its own database handle. Returns the thread, or None when this process holds no claim.
+        """
+        owner = getattr(self, "_embedding_build_owner", None)
+        if owner is None:
+            return None
+
+        def keep() -> None:
+            beat_db = None
+            try:
+                beat_db = self._open_background_db()
+                if beat_db is None:
+                    return
+                interval = max(EMBED_CLAIM_STALE_S / 3.0, 0.2)
+                while not stop.wait(interval):
+                    if time.monotonic() - progress_at[0] > EMBED_CLAIM_STALL_FACTOR * EMBED_CLAIM_STALE_S:
+                        logger.warning("Chunk-embedding build made no progress; letting its claim go stale.")
+                        lost.set()
+                        return
+                    try:
+                        if not beat_db.heartbeat_embedding_build(owner, EMBED_CLAIM_STALE_S):
+                            lost.set()
+                            return
+                    except Exception as e:  # a busy store: try again at the next interval
+                        logger.debug("Claim refresh failed, will retry: %s", e)
+            except Exception as e:
+                logger.warning("Claim keeper could not start: %s", e)
+            finally:
+                if beat_db is not None and beat_db is not self._db:
+                    with contextlib.suppress(Exception):
+                        beat_db.close()
+
+        thread = threading.Thread(target=keep, name="recall-claim-keeper", daemon=True)
+        thread.start()
+        return thread
+
+    def _build_embeddings_background(self, content_hash: str, first: bool = False, provider=None) -> None:
+        """Build chunk + knowledge embeddings in a background thread.
+
+        ``first`` is True for a store that had no chunk vectors: only then does
+        this thread own the status ("building" while it runs, "active" when it
+        ends, "not built" when it cannot finish).
+        """
+        db = None
+        built = False
+        keeper = None
+        keeper_stop = threading.Event()
+        try:
             db = self._open_background_db()
             if db is None:
                 return
-            provider = get_embedding_provider()
+            if provider is None:
+                from synapt.recall.embeddings import get_build_embedding_provider
+                provider = get_build_embedding_provider()
             if provider is None:
                 return
 
-            texts = [c.text[:500] for c in self._materialize_all_chunks()]
-            all_embs: list[list[float]] = []
-            for i in range(0, len(texts), 64):
-                batch = texts[i:i + 64]
-                all_embs.extend(provider.embed(batch))
+            total = len(self.chunks)
+            if first:
+                self._embedding_progress = (0, total)
+            # A slice read, the child starting and the model loading can each outlast the stale limit on
+            # a big store, and a claim that has gone stale cannot be revived (that is what lets a second
+            # opener take it). So a thread refreshes the claim for as long as this build runs.
+            claim_lost = threading.Event()
+            keeper_stop = threading.Event()
+            progress_at = [time.monotonic()]
+            keeper = self._start_claim_keeper(keeper_stop, claim_lost, progress_at)
+            # Save each batch as it is made: holding every vector as Python floats until the end
+            # (what this did) is about 12 KB per chunk, so a 350,000-chunk store would need several
+            # GB, and an interrupted build would lose everything it had done. The texts are read a
+            # slice at a time for the same reason.
+            saved = 0
+            for s in range(0, total, EMBED_SLICE):
+                texts = self._chunk_texts_for_build(db, s, min(s + EMBED_SLICE, total))
+                progress_at[0] = time.monotonic()
+                if claim_lost.is_set():
+                    logger.warning("Chunk-embedding build lost its claim; another process has the store.")
+                    return
+                for i in range(0, len(texts), EMBED_BATCH):
+                    batch = texts[i:i + EMBED_BATCH]
+                    embs = provider.embed(batch)
+                    if claim_lost.is_set():
+                        logger.warning("Chunk-embedding build lost its claim; not writing.")
+                        return
+                    batch_mapping: dict[int, list[float]] = {}
+                    for j, emb in enumerate(embs):
+                        rowid = self._idx_to_rowid.get(s + i + j)
+                        if rowid is not None:
+                            batch_mapping[rowid] = emb
+                    if batch_mapping:
+                        db.save_embeddings(batch_mapping)
+                        saved += len(batch_mapping)
+                    progress_at[0] = time.monotonic()
+                    if first:
+                        self._embedding_progress = (min(s + i + len(batch), total), total)
+                    owner = getattr(self, "_embedding_build_owner", None)
+                    if owner is not None and not db.heartbeat_embedding_build(owner, EMBED_CLAIM_STALE_S):
+                        logger.warning("Chunk-embedding build lost its claim; another process has the store.")
+                        return
 
-            emb_mapping: dict[int, list[float]] = {}
-            for i, emb in enumerate(all_embs):
-                rowid = self._idx_to_rowid.get(i)
-                if rowid is not None:
-                    emb_mapping[rowid] = emb
-            if emb_mapping:
-                db.save_embeddings(emb_mapping)
+            if saved:
                 db.set_metadata("embedding_hash", content_hash)
+                built = True
                 logger.info(
                     "Background embedding build complete: %d chunks",
-                    len(emb_mapping),
+                    saved,
                 )
+                # The vectors are written: a search that loaded an older matrix
+                # must reload on its next call.
+                with self._embeddings_generation_lock:
+                    self._embeddings_generation += 1
+                if first:
+                    self._embedding_status = "active"
+                    self._embedding_reason = ""
 
             self._build_knowledge_embeddings(db=db, provider=provider)
         except Exception as e:
             logger.warning("Background embedding build failed: %s", e)
+            if first and not built:
+                self._embedding_status = "not built"
+                self._embedding_reason = f"{NOT_BUILT_REASON} (the build failed: {e})"
         finally:
+            if keeper is not None:
+                keeper_stop.set()
+                keeper.join(10)
+            owner = getattr(self, "_embedding_build_owner", None)
+            if owner is not None and db is not None:
+                with contextlib.suppress(Exception):
+                    db.release_embedding_build(owner)
+            close = getattr(provider, "close", None) if provider is not None else None
+            if close is not None and provider is not self._embed_provider:
+                with contextlib.suppress(Exception):
+                    close()  # the build's own reniced child, not the shared one
+            if first and not built and self._embedding_status == "building":
+                self._embedding_status = "not built"
+                self._embedding_reason = NOT_BUILT_REASON
             if db is not None and db is not self._db:
                 with contextlib.suppress(Exception):
                     db.close()
@@ -1719,11 +1909,15 @@ class TranscriptIndex:
 
         Skips loading if embeddings were already injected (e.g. by tests).
         """
-        if self._embeddings_loaded:
+        generation = self._embeddings_generation
+        if self._embeddings_loaded and self._embeddings_seen_generation == generation:
             return
+        # A second pass happens only because a build finished since the first load.
+        reloading = self._embeddings_loaded
         self._embeddings_loaded = True
+        self._embeddings_seen_generation = generation
         # Respect manually injected embeddings (used in integration tests)
-        if self._all_embeddings:
+        if self._all_embeddings and not reloading:
             return
         if self._db is None:
             return
@@ -1994,13 +2188,22 @@ class TranscriptIndex:
             except (json.JSONDecodeError, KeyError):
                 pass
 
-        # Build embeddings
+        # Build embeddings. The caller has not set self._embed_provider yet on
+        # this path (the constructor sets it after this returns), so resolve it
+        # here; without it every legacy build failed on None.embed.
+        provider = self._embed_provider
+        if provider is None:
+            from synapt.recall.embeddings import get_embedding_provider
+            provider = get_embedding_provider()
+        if provider is None:
+            self._embeddings = None
+            return
         texts = [c.text[:500] for c in self._materialize_all_chunks()]  # cap text length
         try:
             all_embs = []
             for i in range(0, len(texts), 64):
                 batch = texts[i:i + 64]
-                all_embs.extend(self._embed_provider.embed(batch))
+                all_embs.extend(provider.embed(batch))
             self._embeddings = all_embs
 
             if cache_path:
@@ -2020,6 +2223,9 @@ class TranscriptIndex:
         pick up the fresh embeddings via _ensure_embeddings_loaded().
         """
         if not self._db.has_embeddings():
+            # A store with chunks and NO chunk embeddings used to return here,
+            # so nothing ever built the first one. Start the build.
+            self._start_first_chunk_embedding_build()
             return
 
         content_hash = self._content_hash()
@@ -2035,14 +2241,58 @@ class TranscriptIndex:
             "Rebuilding in background...",
             (stored_hash or "none")[:8], content_hash[:8],
         )
-        import threading
+        self._start_embedding_thread(content_hash)
+
+    def _building_elsewhere(self) -> bool:
+        """True when a live claim on this store belongs to another index (this process or another)."""
+        try:
+            claim = self._db.embedding_build_claim(EMBED_CLAIM_STALE_S)
+        except Exception:
+            return False
+        return claim is not None and claim[0] != getattr(self, "_embedding_build_owner", None)
+
+    def _start_first_chunk_embedding_build(self) -> None:
+        """Start the background build for a store that holds chunks and no chunk vectors.
+
+        The ONE place the first build is started. The constructor calls the loader
+        only when the index holds chunks, so there is no chunk-count test here (it
+        was unreachable, and a mutant that removed it survived). With no provider
+        it does nothing and the constructor reports "not built" with the command.
+        """
+        from synapt.recall.embeddings import get_embedding_provider
+        provider = get_embedding_provider()
+        if provider is None:
+            return
+        self._embed_provider = provider
+        self._embedding_status = "building"
+        self._embedding_reason = (
+            "Chunk embeddings are being built in the background; "
+            "search is keyword-only until they finish."
+        )
+        self._embedding_progress = (0, len(self._idx_to_rowid))
+        # False means another index (this process or another server) already holds the build: this one
+        # reports "building" from the store and starts nothing.
+        self._start_embedding_thread(self._content_hash(), first=True)
+
+    def _start_embedding_thread(self, content_hash: str, first: bool = False) -> bool:
+        # Resolve the build's provider HERE, in the caller's thread, and hand it over: the
+        # constructor decided to build because a provider exists, and a second lookup inside
+        # the thread could find a different answer (a patched or reset provider cache).
+        owner = f"{os.getpid()}:{id(self)}"
+        if self._db is not None and not self._db.claim_embedding_build(owner, EMBED_CLAIM_STALE_S):
+            logger.info("Chunk-embedding build already running on this store; not starting another.")
+            return False
+        from synapt.recall.embeddings import get_build_embedding_provider
+        provider = get_build_embedding_provider()
+        self._embedding_build_owner = owner
         self._embedding_build_thread = threading.Thread(
             target=self._build_embeddings_background,
-            args=(content_hash,),
+            args=(content_hash, first, provider),
             daemon=True,
             name="synapt-embedding-build",
         )
         self._embedding_build_thread.start()
+        return True
 
     def _content_hash(self) -> str:
         """Hash of chunk IDs + text content for embedding cache invalidation.
@@ -2323,6 +2573,9 @@ class TranscriptIndex:
             half_life, threshold_ratio, depth, include_archived,
             include_historical, now, knowledge_boost, max_knowledge,
             agent_id, detect_contradictions,
+            # An answer cached while a build ran is keyword-only; once the build writes its vectors
+            # the same question must be computed again, so the generation is part of the key.
+            self._embeddings_generation,
         )
         cached = self._query_cache.get(cache_key)
         if cached is not None:
@@ -4684,6 +4937,7 @@ class TranscriptIndex:
             self._db.retire_absorbed_query_tails()
             self._db.save_manifest(manifest)
             self._refresh_rowid_map()
+            self._start_first_build_after_save()
             return
 
         # Legacy file-based path
@@ -4699,6 +4953,24 @@ class TranscriptIndex:
 
         manifest["chunks_hash"] = h.hexdigest()[:16]
         atomic_json_write(manifest, directory / "manifest.json")
+
+    def _start_first_build_after_save(self) -> None:
+        """Start the first chunk-embedding build for an index whose chunks were saved only now.
+
+        `synapt build` constructs the index BEFORE it saves the chunks, so the constructor saw a store
+        with no chunks, reported "not built" and started nothing; once `save` has written the chunks
+        and the row map is filled, nothing else would ever start the build, and the command printed
+        that it was building the embeddings and finished without them. Only an index that asked for
+        embeddings, was left "not built", and has chunks and no vectors starts one.
+        """
+        if (
+            self._embeddings_requested
+            and self._embedding_status == "not built"
+            and self._db is not None
+            and self._idx_to_rowid
+            and not self._db.has_embeddings()
+        ):
+            self._start_first_chunk_embedding_build()
 
     @classmethod
     def with_tail(cls, old: TranscriptIndex) -> TranscriptIndex | None:

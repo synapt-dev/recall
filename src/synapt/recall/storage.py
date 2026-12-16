@@ -3130,6 +3130,94 @@ class RecallDB:
         ).fetchone()
         return row is not None
 
+    # -- the one-builder claim: several servers share one store, so only one may embed it --------------
+
+    EMBED_CLAIM_KEY = "embedding_build_claim"
+
+    def _read_embedding_claim(self, now: float, stale_after: float):
+        raw = self.get_metadata(self.EMBED_CLAIM_KEY)
+        if not raw:
+            return None
+        try:
+            held = json.loads(raw)
+            owner, stamp = str(held["owner"]), float(held["ts"])
+        except (ValueError, KeyError, TypeError):
+            return None  # an unreadable claim holds nobody
+        if now - stamp >= stale_after:
+            return None  # its owner stopped heartbeating: treated as gone
+        return owner, stamp
+
+    def claim_embedding_build(self, owner: str, stale_after: float, now: float | None = None) -> bool:
+        """Take the store's single chunk-embedding build, atomically. False when a live owner holds it.
+
+        BEGIN IMMEDIATE takes the write lock before the read, so two openers cannot both see "free".
+        A claim whose owner has not heartbeated for ``stale_after`` seconds is free (the owner died).
+        """
+        import time as _time
+        now = _time.time() if now is None else now
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            held = self._read_embedding_claim(now, stale_after)
+            if held is not None and held[0] != owner:
+                self._conn.rollback()
+                return False
+            self._conn.execute(
+                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+                (self.EMBED_CLAIM_KEY, json.dumps({"owner": owner, "ts": now})),
+            )
+            self._conn.commit()
+            return True
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    def heartbeat_embedding_build(self, owner: str, stale_after: float, now: float | None = None) -> bool:
+        """Refresh the claim's stamp. False when the claim is no longer this owner's."""
+        import time as _time
+        now = _time.time() if now is None else now
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            held = self._read_embedding_claim(now, stale_after)
+            if held is None or held[0] != owner:
+                self._conn.rollback()
+                return False
+            self._conn.execute(
+                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+                (self.EMBED_CLAIM_KEY, json.dumps({"owner": owner, "ts": now})),
+            )
+            self._conn.commit()
+            return True
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    def release_embedding_build(self, owner: str) -> None:
+        """Drop the claim if it is this owner's (never another owner's)."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            raw = self.get_metadata(self.EMBED_CLAIM_KEY)
+            try:
+                mine = bool(raw) and json.loads(raw).get("owner") == owner
+            except (ValueError, AttributeError):
+                mine = False
+            if mine:
+                self._conn.execute("DELETE FROM metadata WHERE key = ?", (self.EMBED_CLAIM_KEY,))
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    def embedding_build_claim(self, stale_after: float, now: float | None = None):
+        """(owner, stamp) of the live claim, or None when no build holds the store."""
+        import time as _time
+        return self._read_embedding_claim(_time.time() if now is None else now, stale_after)
+
+    def embedded_chunk_count(self) -> int:
+        """How many chunks carry a stored embedding (read-only; stats and the build progress line)."""
+        return self._conn.execute(
+            "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL"
+        ).fetchone()[0]
+
     def content_hash(self) -> str:
         """Compute a content hash directly from the DB.
 

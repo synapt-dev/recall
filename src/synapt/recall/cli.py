@@ -57,6 +57,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -854,6 +855,65 @@ class _PressureWatchdog:
 KEYWORD_ONLY_LINE = (
     "Embeddings are not built for this store; it searches by keyword only."
 )
+
+
+BUILDING_LINE = (
+    "Embeddings are not built for this store yet; building them now "
+    "(this waits until they are done)."
+)
+
+
+def _no_embeddings_line() -> str:
+    """What to say before a build on a store with no chunk embeddings.
+
+    With a provider the build starts them and ``_wait_for_embeddings`` waits;
+    without one the store stays keyword-only, and the line says so.
+    """
+    from synapt.recall.embeddings import get_embedding_provider
+    try:
+        provider = get_embedding_provider()
+    except Exception:
+        provider = None
+    return BUILDING_LINE if provider else KEYWORD_ONLY_LINE
+
+
+def _wait_for_embeddings(index, poll: float = 2.0, say=print) -> None:
+    """Wait for the chunk-embedding build the index started, printing progress.
+
+    The build thread is a daemon: a one-shot CLI that returned without waiting
+    would exit in the middle of it and leave partial or no vectors.
+    """
+    import threading
+
+    thread = getattr(index, "_embedding_build_thread", None)
+    if not isinstance(thread, threading.Thread):
+        # No build of ours. If another process holds the store's one build, wait for it too: a one-shot
+        # `synapt build` that returned now would report a store that is still being filled.
+        if getattr(index, "_embedding_status", None) == "building" and getattr(index, "_db", None) is not None:
+            from synapt.recall.core import EMBED_CLAIM_STALE_S
+            total = index._embedding_progress[1]
+            last = None
+            while index._db.embedding_build_claim(EMBED_CLAIM_STALE_S) is not None:
+                done = index._db.embedded_chunk_count()
+                if done != last:
+                    say(f"[build] Embeddings: {done} of {total} chunks (another process is building them)")
+                    last = done
+                time.sleep(poll)
+            say(f"[build] Embeddings: {index._db.embedded_chunk_count()} of {total} chunks")
+        return
+    last = None
+    while thread.is_alive():
+        thread.join(poll)
+        progress = getattr(index, "_embedding_progress", (0, 0))
+        if progress != last and progress[1] and thread.is_alive():
+            say(f"[build] Embeddings: {progress[0]} of {progress[1]} chunks")
+            last = progress
+    done, total = getattr(index, "_embedding_progress", (0, 0))
+    status = getattr(index, "_embedding_status", "")
+    if status == "active":
+        say(f"[build] Embeddings: {done} of {total} chunks")
+    else:
+        say(f"[build] Embeddings: {status}. {getattr(index, '_embedding_reason', '')}".rstrip())
 
 
 def _store_has_embeddings(project: Path) -> bool:
@@ -1877,7 +1937,7 @@ def cmd_build(args: argparse.Namespace) -> None:
             sys.exit(1)
 
     if use_emb and not _store_has_embeddings(project):
-        print(f"[build] {KEYWORD_ONLY_LINE}")
+        print(f"[build] {_no_embeddings_line()}")
     elif use_emb:
         print("[build] Computing embeddings (this may take a moment) ...")
 
@@ -1897,6 +1957,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         print("Error: no chunks found.", file=sys.stderr)
         sys.exit(1)
 
+    _wait_for_embeddings(final_index)
     stats = final_index.stats()
     print(f"\n[build] Done!")
     print(f"  Chunks: {stats['chunk_count']}")
@@ -4937,7 +4998,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
     else:
         use_emb = not args.no_embeddings
         if use_emb and not _store_has_embeddings(project):
-            print(f"  {KEYWORD_ONLY_LINE}")
+            print(f"  {_no_embeddings_line()}")
         elif use_emb:
             print("  Computing embeddings ...")
 
@@ -4946,6 +5007,8 @@ def cmd_setup(args: argparse.Namespace) -> None:
             use_embeddings=use_emb,
         )
 
+        if final_index:
+            _wait_for_embeddings(final_index)
         if final_index and final_index.chunks:
             stats = final_index.stats()
             print(f"  Index saved: {stats['chunk_count']} chunks, {stats['session_count']} sessions")

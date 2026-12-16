@@ -252,6 +252,16 @@ class TestEmbeddingSearchNumpy(unittest.TestCase):
         self.assertEqual(results[0][0], 1)
 
 
+class _FakeProvider:
+    """A provider that really embeds (fixed-width vectors), so a build that uses it can reach "active"."""
+
+    def embed(self, texts):
+        return [_make_embedding(0.1) for _ in texts]
+
+    def embed_single(self, text):
+        return self.embed([text])[0]
+
+
 class TestShardedColdStartEmbeddingGate(unittest.TestCase):
     """Sharded indexes without chunk embeddings stay on the fast BM25 path."""
 
@@ -311,19 +321,37 @@ class TestShardedColdStartEmbeddingGate(unittest.TestCase):
         data_db.close()
 
         with patch("synapt.recall.embeddings.get_embedding_provider") as mock_get:
+            mock_get.return_value = _FakeProvider()
             index = TranscriptIndex.load(self.index_dir, use_embeddings=True)
             result = index.lookup("cold start fact", max_chunks=3, max_tokens=200)
 
         self.assertIn("cold start fact", result)
         self.assertIsNotNone(index._embed_provider)
-        self.assertIn("Knowledge-only semantic search", index._embedding_reason)
         mock_get.assert_called()
+        # A store that holds CHUNKS and no chunk embeddings now starts the background chunk-embedding
+        # build, so this store is "building", not knowledge-only; the knowledge-only reason applies only
+        # when the store has no chunks.
+        self.assertIsNotNone(index._embedding_build_thread)
+        index._embedding_build_thread.join(10)
+        # The join alone passes when the build fails, so read what the build left behind.
+        self.assertEqual(index._embedding_status, "active", (index._embedding_status, index._embedding_reason))
+        from synapt.recall.sharded_db import ShardedRecallDB
+
+        check = ShardedRecallDB.open(self.index_dir)
+        try:
+            self.assertEqual(check.embedded_chunk_count(), 1)
+        finally:
+            check.close()
 
 
-    def test_sharded_lookup_skips_provider_when_no_embeddings_exist(self):
-        """The original cold-start contract, where it still holds: a store
-        with neither chunk nor knowledge embeddings creates no provider and
-        never touches get_embedding_provider — BM25-only, zero model load."""
+    def test_sharded_lookup_starts_the_first_build_when_no_embeddings_exist(self):
+        """REVERSED on purpose. This row pinned the cold-start contract "a store with neither chunk nor
+        knowledge embeddings creates no provider and never touches get_embedding_provider: BM25-only,
+        zero model load". That contract is what left every such store keyword-only for ever, because
+        nothing else ever built the first chunk vectors. A store that holds chunks and no chunk
+        embeddings now resolves the provider and starts the background build (low priority, status
+        "building"); a load that does not ask for embeddings still touches nothing (see
+        tests/recall/test_first_chunk_embeddings.py, R9)."""
         from synapt.recall.core import TranscriptIndex
 
         index_db = RecallDB(self.index_dir / "index.db")
@@ -355,13 +383,24 @@ class TestShardedColdStartEmbeddingGate(unittest.TestCase):
         data_db.close()
 
         with patch("synapt.recall.embeddings.get_embedding_provider") as mock_get:
+            mock_get.return_value = _FakeProvider()
             index = TranscriptIndex.load(self.index_dir, use_embeddings=True)
             result = index.lookup("cold start fact", max_chunks=3, max_tokens=200)
 
         self.assertIn("cold start fact", result)
-        self.assertIsNone(index._embed_provider)
-        self.assertIn("BM25-only", index._embedding_reason)
-        mock_get.assert_not_called()
+        self.assertIsNotNone(index._embed_provider)
+        mock_get.assert_called()
+        self.assertIsNotNone(index._embedding_build_thread)
+        index._embedding_build_thread.join(10)
+        # The join alone passes when the build fails, so read what the build left behind.
+        self.assertEqual(index._embedding_status, "active", (index._embedding_status, index._embedding_reason))
+        from synapt.recall.sharded_db import ShardedRecallDB
+
+        check = ShardedRecallDB.open(self.index_dir)
+        try:
+            self.assertEqual(check.embedded_chunk_count(), 1)
+        finally:
+            check.close()
 
 
 if __name__ == "__main__":
