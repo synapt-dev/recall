@@ -781,8 +781,11 @@ def recall_search(
         max_chunks: Maximum number of result chunks to return.
         max_tokens: Approximate token budget for the response.
         max_sessions: If set, only search the N most recent sessions.
-        after: Only include results from after this date (ISO 8601, e.g. "2026-02-28").
-        before: Only include results from before this date (ISO 8601, e.g. "2026-03-01").
+        after: Only include results from after this date (ISO 8601, e.g. "2026-02-28"). Chunks are bounded by their own
+            time; saved knowledge by its validity window and by the dates of the sessions it came from (a node whose newest
+            session is before this date is left out). A node with no date information is kept.
+        before: Only include results from before this date (ISO 8601, e.g. "2026-03-01"). Same reading: a node whose
+            oldest session is at or after this date is left out.
         half_life: Days for recency decay to reach ~50%. 0 disables decay.
                    Default 60: a session from 2 months ago scores ~50% of today's,
                    making work from past quarters still discoverable.

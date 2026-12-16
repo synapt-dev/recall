@@ -149,3 +149,30 @@ def test_a_cluster_hit_answers_without_the_chunk_retry(tmp_path) -> None:
     assert "zebrafish quarantine protocol" in result
     assert "No prior keyword match found" not in result
     assert not spy.called, "a concise answer must not be followed by a second, chunk-level search"
+
+
+# Row 5: in production _get_index returns two DIFFERENT objects, a keyword one and an
+# embeddings-enabled one. The retry must land on the keyword one, so the query is never embedded a second time.
+def test_the_retry_lands_on_the_keyword_index_not_the_semantic_one(tmp_path) -> None:
+    (tmp_path / "kw").mkdir()
+    (tmp_path / "sem").mkdir()
+    kw = _index(tmp_path / "kw")
+    sem = _index(tmp_path / "sem")
+
+    def get_index(use_embeddings=False):
+        return sem if use_embeddings else kw
+
+    def depths(spy):
+        return [c.kwargs.get("depth") for c in spy.call_args_list]
+
+    with (
+        patch.object(kw, "lookup", wraps=kw.lookup) as kw_spy,
+        patch.object(sem, "lookup", wraps=sem.lookup) as sem_spy,
+        patch("synapt.recall.server._get_index", side_effect=get_index),
+        patch("synapt.recall.server.project_index_dir", return_value=None),
+        patch("synapt.recall.server._query_freshness_line", return_value="Freshness: NOT_BOUND test"),
+    ):
+        recall_quick(ABSENT)
+
+    assert depths(kw_spy) == ["concise", "full"], depths(kw_spy)
+    assert depths(sem_spy) == ["concise"], depths(sem_spy)

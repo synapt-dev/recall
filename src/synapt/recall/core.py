@@ -3630,6 +3630,41 @@ class TranscriptIndex:
             agent_id=agent_id,
         )
 
+    def _session_time_bounds(self, session_id: str) -> tuple[str, str] | None:
+        """The earliest and latest chunk timestamp of one session, as the chunk date filter reads timestamps.
+
+        None when the session has no chunk here (pruned, archived, never indexed) or no chunk carries a timestamp.
+        Cached per index: one pass over a session's chunks, however many nodes cite it.
+        """
+        cache = self.__dict__.setdefault("_session_bounds_cache", {})
+        if session_id in cache:
+            return cache[session_id]
+        stamps = [c.timestamp for c in self.sessions.get(session_id, ()) if c.timestamp]
+        cache[session_id] = (min(stamps), max(stamps)) if stamps else None
+        return cache[session_id]
+
+    def _knowledge_evidence_outside(
+        self, node: dict, after: str | None, before: str | None,
+    ) -> bool:
+        """True when after/before exclude a knowledge node by the dates of the sessions it came from.
+
+        created_at and updated_at are consolidation run-time, not event-time, so they are never used. The node's
+        evidence is its source sessions, read with the chunk rule's own meaning: the node is out of ``after`` when the
+        NEWEST chunk across its sessions is before ``after``, and out of ``before`` when the OLDEST chunk across them is
+        at or after ``before``. A session that straddles the bound keeps the node. A node with no source session, or
+        whose sessions resolve to no chunk, is kept: its chronology is unknown, and unknown is not excluded.
+        """
+        bounds = [
+            b for b in (self._session_time_bounds(sid) for sid in node.get("source_sessions") or ()) if b
+        ]
+        if not bounds:
+            return False
+        if after and max(hi for _, hi in bounds) < after:
+            return True
+        if before and min(lo for lo, _ in bounds) >= before:
+            return True
+        return False
+
     def _search_knowledge(
         self,
         query: str,
@@ -3656,6 +3691,11 @@ class TranscriptIndex:
             # Aggregation queries gather facts scattered across many sessions,
             # so widen the search net to surface more knowledge nodes.
             search_mult = 4 if intent == "aggregation" else 2
+            if after or before:
+                # The date rule drops nodes AFTER this cut, so with a bound the cut must be wide enough that older
+                # nodes outranking the in-window ones cannot fill it (measured on a real store: the plain top-2x came
+                # back short in 6 of 36 query/bound pairs).
+                search_mult *= 10
             fts_hits = self._db.knowledge_fts_search(
                 query, limit=max_results * search_mult,
                 include_historical=include_historical,
@@ -3772,11 +3812,15 @@ class TranscriptIndex:
                         pass  # Invalid date format — don't filter
                 temporal_overlap = True
                 has_temporal_bounds = False
-                if intent == "temporal" and (after or before):
+                if after or before:
+                    # after/before bound saved knowledge for EVERY intent, as they bound chunks. A node is out when its
+                    # validity window misses the bound, or when the sessions it came from do (see _knowledge_evidence_outside).
                     temporal_overlap, has_temporal_bounds = (
                         _knowledge_overlaps_temporal_window(node, after, before)
                     )
                     if not temporal_overlap:
+                        continue
+                    if self._knowledge_evidence_outside(node, after, before):
                         continue
                 node_content = node.get("content", "")
                 node_tokens = set(_tokenize(node_content))
