@@ -1052,6 +1052,7 @@ def _recall_quick_impl(
         # fact in vector space). Retry once through an embeddings-enabled
         # index. If that also finds nothing, the miss is reported from THAT
         # index, so "semantic search was also used" reflects what ran.
+        kw_index = index
         sem_index = (
             _get_index(use_embeddings=True) if semantic_fallback else None
         )
@@ -1070,6 +1071,35 @@ def _recall_quick_impl(
             if result:
                 return _with_query_freshness(result, freshness_line)
             index = sem_index
+        # A fresh index holds chunks and no clusters or saved knowledge, and
+        # concise/summary depth cannot see a chunk that has no parent cluster.
+        # Retry once at full depth (raw chunk keyword search) before saying
+        # nothing matched. The fast path (semantic_fallback off: the
+        # grep-intercept hook's 500 ms budget) skips the retry and says so.
+        # The retry runs on the keyword index, so it never embeds the query a
+        # second time; the miss line still reports the semantic pass from `index`.
+        chunks_searched = depth == "full"
+        pre = index._last_diagnostics
+        if (
+            not chunks_searched and semantic_fallback
+            and pre is not None and pre.total_chunks == 0
+        ):
+            chunks_searched = True  # an index with no chunks has nothing more to search
+        if not chunks_searched and semantic_fallback:
+            result = kw_index.lookup(
+                query,
+                max_chunks=5,
+                max_tokens=quick_budget,
+                half_life=params.get("half_life"),
+                depth="full",
+                threshold_ratio=0.2,
+                knowledge_boost=params.get("knowledge_boost"),
+                max_knowledge=params.get("max_knowledge"),
+                detect_contradictions=False,
+            )
+            if result:
+                return _with_query_freshness(result, freshness_line)
+            chunks_searched = True
         diag = index._last_diagnostics
         if diag:
             sessions = f"{diag.total_sessions} session"
@@ -1086,6 +1116,13 @@ def _recall_quick_impl(
                     "corpus to search."
                 ), freshness_line)
             if diag.reason == "no_matches":
+                if not chunks_searched:
+                    held = f"the index holds {sessions} across {chunks}"
+                    if diag.oldest_indexed_at:
+                        held += f", indexed back to {diag.oldest_indexed_at}"
+                    return _with_query_freshness(
+                        no_chunk_search_message(query, held), freshness_line,
+                    )
                 coverage = f"searched {sessions} across {chunks}"
                 if diag.oldest_indexed_at:
                     coverage += f", indexed back to {diag.oldest_indexed_at}"
@@ -1102,6 +1139,17 @@ def _recall_quick_impl(
         return _with_query_freshness("No results found.", freshness_line)
     except Exception as exc:
         return _with_query_freshness(f"Search failed: {exc}", freshness_line)
+
+
+def no_chunk_search_message(query: str, held: str) -> str:
+    """The miss answer for the fast path, which checks saved knowledge and topic
+    clusters only. It must not claim a keyword check of transcript chunks."""
+    return (
+        f"No saved knowledge or topic cluster matched '{query}'.\n"
+        f"On this fast path raw transcript chunks were not searched; {held}.\n"
+        "Run recall_search for a full keyword search over the transcript chunks "
+        "before concluding nothing was discussed."
+    )
 
 
 def no_match_message(
