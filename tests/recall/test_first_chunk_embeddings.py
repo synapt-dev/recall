@@ -547,3 +547,18 @@ def test_R19_a_build_that_keeps_making_progress_is_not_cut_off_by_the_stall_ceil
     assert time.monotonic() - started > 4.0, "the build was not longer than the ceiling: the row proves nothing"
     assert first._embedding_status == "active", (first._embedding_status, first._embedding_reason)
     assert db.embedded_chunk_count() == 6
+
+
+def test_R20_an_index_whose_chunks_are_saved_only_after_it_is_built_starts_the_first_build(tmp_path):
+    """`synapt build` constructs the index BEFORE it saves the chunks. The constructor then sees a store with
+    no chunks and reports "not built"; once `save` has written them, the first build has to start from there,
+    or the command says it is building the embeddings and finishes without them."""
+    db = RecallDB(tmp_path / "recall.db")  # an EMPTY store: nothing saved yet
+    with patch(_PROVIDER, return_value=_Provider()):
+        index = TranscriptIndex(_chunks(3), use_embeddings=True, cache_dir=tmp_path, db=db)
+        assert index._embedding_status == "not built", index._embedding_status
+        assert getattr(index, "_embedding_build_thread", None) is None
+        index.save(tmp_path)
+    _join(index)
+    assert index._embedding_status == "active", (index._embedding_status, index._embedding_reason)
+    assert db.embedded_chunk_count() == 3

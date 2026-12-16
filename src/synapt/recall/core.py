@@ -1528,6 +1528,7 @@ class TranscriptIndex:
         # a search that loaded an older (or empty) matrix reloads on its next call.
         self._embeddings_generation: int = 0
         self._embeddings_seen_generation: int = 0
+        self._embeddings_requested: bool = bool(use_embeddings)
         self._embeddings_generation_lock = threading.Lock()
         # Another process is filling this store right now: its vectors cover only part of the chunks
         # until it ends, and a search over part of them would rank the embedded chunks ahead of the
@@ -4936,6 +4937,7 @@ class TranscriptIndex:
             self._db.retire_absorbed_query_tails()
             self._db.save_manifest(manifest)
             self._refresh_rowid_map()
+            self._start_first_build_after_save()
             return
 
         # Legacy file-based path
@@ -4951,6 +4953,24 @@ class TranscriptIndex:
 
         manifest["chunks_hash"] = h.hexdigest()[:16]
         atomic_json_write(manifest, directory / "manifest.json")
+
+    def _start_first_build_after_save(self) -> None:
+        """Start the first chunk-embedding build for an index whose chunks were saved only now.
+
+        `synapt build` constructs the index BEFORE it saves the chunks, so the constructor saw a store
+        with no chunks, reported "not built" and started nothing; once `save` has written the chunks
+        and the row map is filled, nothing else would ever start the build, and the command printed
+        that it was building the embeddings and finished without them. Only an index that asked for
+        embeddings, was left "not built", and has chunks and no vectors starts one.
+        """
+        if (
+            self._embeddings_requested
+            and self._embedding_status == "not built"
+            and self._db is not None
+            and self._idx_to_rowid
+            and not self._db.has_embeddings()
+        ):
+            self._start_first_chunk_embedding_build()
 
     @classmethod
     def with_tail(cls, old: TranscriptIndex) -> TranscriptIndex | None:
