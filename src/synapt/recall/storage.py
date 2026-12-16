@@ -42,6 +42,10 @@ logger = logging.getLogger("synapt.recall.storage")
 EMBEDDING_DIM = 384
 _EMBEDDING_FMT = f"{EMBEDDING_DIM}f"
 _EMBEDDING_BYTES = struct.calcsize(_EMBEDDING_FMT)
+# A by-id read puts at most this many ids in one ``IN (...)`` statement. SQLite builds compiled with the historical
+# limit of 999 bound variables refuse a longer list, and the callers of such reads are best-effort, so a refusal
+# would read as "nothing found" rather than as an error.
+_ID_LOOKUP_CHUNK = 500
 
 
 def pack_embedding(embedding: "list[float]") -> bytes:
@@ -3477,18 +3481,21 @@ class RecallDB:
         if not node_ids:
             return {}
         result: dict[str, list[float]] = {}
-        placeholders = ",".join("?" * len(node_ids))
-        rows = self._conn.execute(
-            f"SELECT id, embedding FROM knowledge "
-            f"WHERE embedding IS NOT NULL AND status = 'active' "
-            f"AND id IN ({placeholders})",
-            list(node_ids),
-        ).fetchall()
-        for r in rows:
-            try:
-                result[r[0]] = list(struct.unpack(_EMBEDDING_FMT, r[1]))
-            except struct.error:
-                continue
+        ids = list(node_ids)
+        for start in range(0, len(ids), _ID_LOOKUP_CHUNK):
+            chunk = ids[start:start + _ID_LOOKUP_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            rows = self._conn.execute(
+                f"SELECT id, embedding FROM knowledge "
+                f"WHERE embedding IS NOT NULL AND status = 'active' "
+                f"AND id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                try:
+                    result[r[0]] = list(struct.unpack(_EMBEDDING_FMT, r[1]))
+                except struct.error:
+                    continue
         return result
 
     def save_knowledge_embeddings(self, embeddings: dict[int, list[float]]) -> None:
