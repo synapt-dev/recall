@@ -198,6 +198,7 @@ def test_R8_the_build_child_runs_at_the_named_lower_priority(monkeypatch):
         child.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32" or not hasattr(os, "getpriority"), reason="POSIX nice only")
 def test_R8c_a_child_with_nice_zero_keeps_the_priority_of_its_parent(monkeypatch):
     monkeypatch.setenv("RECALL_EMBED_CHILD_FAKE", "1")
     child = emb.ChildEmbeddings(nice=0)
