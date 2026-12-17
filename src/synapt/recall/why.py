@@ -5,8 +5,9 @@ A join of two things the index already has and nothing more: ``git blame`` for t
 blame commit. No ranking and no classification: within a window the sessions come back newest first, exactly as
 ``recall_files`` returns them, so what is printed is what the index holds and the reader judges the relevance.
 
-An empty window is printed as empty. "No recorded session touched this file near that commit" is an answer; a
-guess that fills the gap would not be.
+An empty window is printed as empty. "No recorded session matched this path near that commit" is an answer; a
+guess that fills the gap would not be. The match is the index's partial-path match (``repair.py`` also matches
+``src/graph/repair.py``), so the printed lines say "match this path", never "touched this file".
 """
 from __future__ import annotations
 
@@ -42,6 +43,8 @@ def _iso(epoch: int, delta_hours: int) -> str:
 def why(index, repo_root: str | Path, target: str, *, window_hours: int = WINDOW_HOURS, max_chunks: int = 3,
         max_tokens: int = 500) -> str:
     """The text of one answer. ``index`` is a loaded TranscriptIndex (or None when no index exists)."""
+    if window_hours < 0:
+        raise ValueError(f"window hours must be 0 or more, got {window_hours}")
     path, start, end = parse_target(target)
     root = Path(repo_root)
     absolute = Path(path)
@@ -65,8 +68,8 @@ def why(index, repo_root: str | Path, target: str, *, window_hours: int = WINDOW
             before=_iso(span.timestamp, window_hours),
         )
         if found:
-            lines.append(f"  recorded sessions that touched this file within {window_hours} h of the commit, newest first:")
+            lines.append(f"  recorded sessions whose touched files match this path, within {window_hours} h of the commit, newest first:")
             lines.extend("  " + row for row in found.splitlines())
         else:
-            lines.append(f"  no recorded session touched this file within {window_hours} h of the commit")
+            lines.append(f"  no recorded session with a touched file matching this path within {window_hours} h of the commit")
     return "\n".join(lines)

@@ -66,7 +66,7 @@ def test_each_blame_commit_shows_only_sessions_inside_its_window(tmp_path):
     _git(repo, "mv", "app.py", "src/app.py")
     _git(repo, "commit", "-q", "-m", "move", date="2026-03-25T12:00:00Z")
     text = why(_index(), repo, "src/app.py:1-3")
-    assert "session-near-first" in text or "why a and b are set" in text
+    assert "why a and b are set" in text
     assert "adding c" in text
     assert "unrelated work" not in text   # another file, same window
     assert "much later edit" not in text  # same file, outside every window
@@ -76,7 +76,7 @@ def test_a_window_with_no_session_is_printed_as_empty_not_filled(tmp_path):
     repo = _repo(tmp_path)
     index = TranscriptIndex([_chunk("s4:t0", "session-far", "2026-04-30T09:00:00Z", ["app.py"], "much later edit")])
     text = why(index, repo, "app.py:1-3")
-    assert text.count("no recorded session touched this file within 48 h of the commit") == 2
+    assert text.count("no recorded session with a touched file matching this path within 48 h of the commit") == 2
     assert "much later edit" not in text
 
 
@@ -117,3 +117,17 @@ def test_the_commit_time_is_printed_in_utc(tmp_path):
     repo = _repo(tmp_path)
     text = why(_index(), repo, "app.py:3")
     assert "2026-03-20 12:00 UTC" in text
+
+def test_the_printed_line_says_match_not_touched_because_lookup_is_a_partial_path_match(tmp_path):
+    repo = _repo(tmp_path)
+    index = TranscriptIndex([_chunk("s7:t0", "session-other-dir", "2026-03-20T13:00:00Z", ["docs/app.py"], "same basename elsewhere")])
+    text = why(index, repo, "app.py:3")
+    assert "same basename elsewhere" in text            # the index's partial match does return it
+    assert "whose touched files match this path" in text
+    assert "touched this file" not in text
+
+
+def test_a_negative_window_is_refused_not_printed(tmp_path):
+    repo = _repo(tmp_path)
+    with pytest.raises(ValueError):
+        why(_index(), repo, "app.py:3", window_hours=-1)
