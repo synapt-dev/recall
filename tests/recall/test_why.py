@@ -106,6 +106,13 @@ def test_the_window_is_a_parameter_not_a_constant(tmp_path):
     assert "ten days after" in why(index, repo, "app.py:3", window_hours=24 * 11)
 
 
+def test_the_window_widens_on_both_sides(tmp_path):
+    repo = _repo(tmp_path)
+    index = TranscriptIndex([_chunk("s6:t0", "session-ten-days-before", "2026-03-10T12:00:00Z", ["app.py"], "ten days before")])
+    assert "ten days before" not in why(index, repo, "app.py:3", window_hours=48)
+    assert "ten days before" in why(index, repo, "app.py:3", window_hours=24 * 11)
+
+
 def test_the_commit_time_is_printed_in_utc(tmp_path):
     repo = _repo(tmp_path)
     text = why(_index(), repo, "app.py:3")
