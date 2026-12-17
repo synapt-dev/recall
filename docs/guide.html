@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Setup Guide — Synapt</title>
-  <meta name="description" content="Set up synapt for Claude Code, Codex CLI, and OpenCode. Install the MCP server, initialize project memory, deploy the dev-loop skill, and connect your team to one local-first operational memory system.">
+  <meta name="description" content="Set up synapt for Claude Code, Codex CLI, and OpenCode. Install the MCP server, initialize project memory, and connect your team to one local-first operational memory system.">
   <meta property="og:title" content="Synapt Setup Guide">
   <meta property="og:description" content="Install synapt, connect Claude Code, Codex CLI, and OpenCode, and initialize project memory in one pass.">
   <meta property="og:url" content="https://synapt.dev/guide.html">
@@ -223,7 +223,7 @@ args = ["server"]
 [mcp_servers.synapt.env]
 # Codex does not pass shell-inherited environment variables to MCP
 # server processes. Set here anything the synapt server must see.</code></pre>
-    <p>Then run <code>synapt init</code>. This also deploys the packaged <code>dev-loop</code> skill into your Codex home.</p>
+    <p>Then run <code>synapt init</code>. It builds the project index and changes nothing outside the project.</p>
 
     <h3>OpenCode</h3>
     <p>Add to <code>~/.config/opencode/opencode.json</code>:</p>
@@ -253,11 +253,11 @@ synapt init</code></pre>
     <ul>
       <li><code>.synapt/recall/</code> &mdash; project index directory</li>
       <li><code>.synapt/recall/index/recall.db</code> &mdash; SQLite FTS5 + metadata database</li>
-      <li>Global hooks for <code>SessionStart</code>, <code>SessionEnd</code>, and <code>PreCompact</code> (Claude Code)</li>
-      <li>Packaged Codex <code>dev-loop</code> skill under <code>${CODEX_HOME:-~/.codex}/skills/dev-loop/</code></li>
     </ul>
 
-    <p>For subsequent sessions, the index rebuilds automatically via the installed hooks.</p>
+    <p>Two flags add the edits outside the project, and each says what it will write before it does: <code>synapt init --register-mcp</code> (runs <code>claude mcp add</code>) and <code>synapt init --install-hooks</code> (writes <code>SessionStart</code>, <code>SessionEnd</code>, and <code>PreCompact</code> hooks into <code>~/.claude/settings.json</code>, each calling the absolute path of this <code>synapt</code>).</p>
+
+    <p>With the hooks installed (<code>--install-hooks</code>), the index rebuilds automatically on later sessions.</p>
 
     <h2 id="tools">4. Available Tools</h2>
 

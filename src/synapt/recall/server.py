@@ -1981,16 +1981,27 @@ def recall_build_status(build_id: str = "") -> str:
     return json.dumps(receipt, indent=2, sort_keys=True)
 
 
-def recall_setup(no_hook: bool = False) -> str:
+def recall_setup(install_hooks: bool = False, no_hook: bool = False) -> str:
     """Initialize synapt recall for the current project.
 
-    Archives transcripts, builds the search index, installs global hooks
-    (SessionStart, SessionEnd, PreCompact), and adds .synapt/ to .gitignore.
+    Archives transcripts, builds the search index, and adds .synapt/ to .gitignore. That is all it does by default:
+    the result says what it left undone, with the command for each. Only the user's own request should set
+    install_hooks, since it edits ~/.claude/settings.json outside the project; MCP registration needs the CLI
+    (synapt setup --register-mcp) and is never done here.
 
     Args:
-        no_hook: If True, skip installing global hooks.
+        install_hooks: If True, also write the three global hooks (SessionStart, SessionEnd, PreCompact) into
+            ~/.claude/settings.json, each calling the absolute path of this synapt.
+        no_hook: Accepted for older callers; hooks are off by default, so it changes nothing.
     """
-    from synapt.recall.cli import _archive_and_build, _ensure_gitignore, _install_global_hooks
+    from synapt.recall.cli import (
+        HookSettingsError,
+        _archive_and_build,
+        _ensure_gitignore,
+        _install_global_hooks,
+        _setup_not_done_lines,
+        _synapt_executable,
+    )
 
     # Two different concerns, two different roots. .gitignore (step 3) must
     # stay tied to the ACTUAL cwd -- it belongs to the git repo standing
@@ -2019,15 +2030,23 @@ def recall_setup(no_hook: bool = False) -> str:
             "No transcripts found yet. Start a session, then run recall_setup again to index."
         )
 
-    # 2. Install global hooks (user-level ~/.claude/settings.json)
-    if not no_hook:
-        installed = _install_global_hooks()
-        if installed:
-            steps.append(f"Installed {installed} global hook(s)")
+    # 2. Install global hooks (user-level ~/.claude/settings.json), only when asked
+    hooks_done = False
+    if install_hooks and not no_hook:
+        exe = _synapt_executable()
+        if exe is None:
+            steps.append("No synapt executable found on PATH, so no hook was written")
         else:
-            steps.append("Global hooks already registered")
-    else:
-        steps.append("Hook installation skipped (no_hook=True)")
+            try:
+                installed = _install_global_hooks(exe)
+            except HookSettingsError as exc:
+                steps.append(f"Hooks NOT written: {exc.path} {exc.reason}; nothing was changed")
+            else:
+                hooks_done = True
+                if installed:
+                    steps.append(f"Installed {installed} global hook(s), each calling {exe}")
+                else:
+                    steps.append("Global hooks already registered")
 
     # 3. Add .synapt/ to .gitignore
     _ensure_gitignore(cwd)
@@ -2039,6 +2058,7 @@ def recall_setup(no_hook: bool = False) -> str:
         total_size = sum(fp.stat().st_size for fp in index_dir.iterdir() if fp.is_file())
         steps.append(f"Index size: {format_size(total_size)}")
 
+    steps.extend(_setup_not_done_lines(False, hooks_done))
     return "Setup complete.\n" + "\n".join(f"  - {s}" for s in steps)
 
 

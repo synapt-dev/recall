@@ -4,6 +4,35 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- **`synapt setup` (and `synapt init`) no longer edits anything outside the
+  project by default.** It builds the project index and adds `.synapt/` to
+  `.gitignore`, and its summary lists what it left undone with the command for
+  each. The three edits it used to make unasked are now opt-in:
+  `--register-mcp` runs `claude mcp add`, and `--install-hooks` writes the
+  session hooks into `~/.claude/settings.json`. `--no-hook` is accepted and does
+  nothing, since hooks are off unless asked. The `recall_setup` tool follows the
+  same defaults: it takes `install_hooks=True` for the hooks and never registers
+  the MCP server.
+- **Installed hook commands call the absolute path of `synapt`** instead of the
+  bare name, so they still run when Claude Code starts without the virtualenv on
+  `PATH`. Re-running `--install-hooks` from another install replaces the entries
+  it wrote earlier rather than adding a second set, and a hook that names the old
+  bare command is rewritten.
+
+### Fixed
+
+- Installing the hooks no longer replaces `~/.claude/settings.json` when that
+  file is not valid JSON (a trailing comma left by a hand edit): it leaves the file
+  byte for byte as it was and says why. It used to treat the file as empty and
+  write back only the hooks, losing every other setting.
+
+### Removed
+
+- `synapt init` no longer copies the `dev-loop` Codex skill into `~/.codex`, and
+  the package no longer ships it.
+
 ## [0.30.0] - 2026-10-23
 
 Minor release. A new command, `synapt recall channel watch`, follows one or

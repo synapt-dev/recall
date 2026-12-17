@@ -22,6 +22,16 @@ from synapt.recall.cli import (
 )
 
 
+def _fake_synapt(tmp_path: Path) -> str:
+    """An executable file standing in for the synapt on PATH; its absolute path is what hook commands must carry."""
+    exe = tmp_path / "bin" / "synapt"
+    if not exe.exists():
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_text("#!/bin/sh\n")
+        exe.chmod(0o755)
+    return str(exe)
+
+
 def _write_codex_transcript(path: Path, cwd: Path) -> None:
     """Write a minimal Codex-format transcript."""
     entries = [
@@ -378,12 +388,15 @@ def test_cmd_setup_orchestrates_all_steps(tmp_path):
          patch("synapt.recall.core.Path.cwd", return_value=project_dir), \
          patch("synapt.recall.cli.Path.cwd", return_value=project_dir), \
          patch("synapt.recall.cli.subprocess.run", mock_run), \
-         patch("synapt.recall.cli.shutil.which", return_value="/usr/bin/claude"):
+         patch("synapt.recall.cli.shutil.which", return_value="/usr/bin/claude"), \
+         patch("synapt.recall.cli._synapt_executable", return_value=_fake_synapt(tmp_path)):
         from synapt.recall.cli import cmd_setup
         import argparse
         args = argparse.Namespace(
             no_embeddings=True,
             no_hook=False,
+            register_mcp=True,
+            install_hooks=True,
             global_scope=False,
             sync=None,
         )
@@ -416,19 +429,19 @@ def test_cmd_setup_orchestrates_all_steps(tmp_path):
         for matcher in event_hooks:
             for h in matcher.get("hooks", []):
                 hook_cmds.append(h.get("command", ""))
-    assert "synapt recall hook session-start" in hook_cmds
-    assert "synapt recall checkpoint --event-json -" in hook_cmds
-    assert "synapt recall hook precompact" in hook_cmds
+    import shlex
+    exe = shlex.quote(_fake_synapt(tmp_path))
+    assert f"{exe} recall hook session-start" in hook_cmds
+    assert f"{exe} recall checkpoint --event-json -" in hook_cmds
+    assert f"{exe} recall hook precompact" in hook_cmds
 
     # Verify .gitignore was updated
     gitignore = project_dir / ".gitignore"
     assert gitignore.exists()
     assert ".synapt/" in gitignore.read_text()
 
-    # Verify Codex skill was deployed
-    skill_path = tmp_path / ".codex" / "skills" / "dev-loop" / "SKILL.md"
-    assert skill_path.exists()
-    assert "Do not use this skill as a passive channel watcher." in skill_path.read_text()
+    # The packaged team skill is gone: setup installs nothing under ~/.codex
+    assert not (tmp_path / ".codex" / "skills").exists()
 
 
 def test_cmd_setup_with_codex_only_transcripts(tmp_path):
@@ -462,11 +475,11 @@ def test_cmd_setup_with_codex_only_transcripts(tmp_path):
     assert (index_dir / "recall.db").exists()
     archive_dir = project_archive_dir(project_dir)
     assert (archive_dir / "rollout-test.jsonl").exists()
-    assert (tmp_path / ".codex" / "skills" / "dev-loop" / "SKILL.md").exists()
+    assert not (tmp_path / ".codex" / "skills").exists()
 
 
 def test_cmd_setup_no_transcripts_still_registers_mcp(tmp_path):
-    """setup with zero transcripts skips indexing but still registers MCP, hooks, gitignore."""
+    """setup with zero transcripts skips indexing; with the flags it still registers MCP and hooks, and writes the gitignore."""
     project_dir = tmp_path / "freshproject"
     project_dir.mkdir()
 
@@ -478,11 +491,14 @@ def test_cmd_setup_no_transcripts_still_registers_mcp(tmp_path):
          patch("synapt.recall.core.Path.cwd", return_value=project_dir), \
          patch("synapt.recall.cli.Path.cwd", return_value=project_dir), \
          patch("synapt.recall.cli.subprocess.run", mock_run), \
-         patch("synapt.recall.cli.shutil.which", return_value="/usr/bin/claude"):
+         patch("synapt.recall.cli.shutil.which", return_value="/usr/bin/claude"), \
+         patch("synapt.recall.cli._synapt_executable", return_value=_fake_synapt(tmp_path)):
         from synapt.recall.cli import cmd_setup
         args = argparse.Namespace(
             no_embeddings=True,
             no_hook=False,
+            register_mcp=True,
+            install_hooks=True,
             global_scope=False,
             sync=None,
         )
@@ -507,16 +523,16 @@ def test_cmd_setup_no_transcripts_still_registers_mcp(tmp_path):
         for matcher in event_hooks:
             for h in matcher.get("hooks", []):
                 hook_cmds.append(h.get("command", ""))
-    assert "synapt recall hook session-start" in hook_cmds
+    import shlex
+    assert f"{shlex.quote(_fake_synapt(tmp_path))} recall hook session-start" in hook_cmds
 
     # .gitignore was still created
     gitignore = project_dir / ".gitignore"
     assert gitignore.exists()
     assert ".synapt/" in gitignore.read_text()
 
-    # Codex skill was still deployed
-    skill_path = tmp_path / ".codex" / "skills" / "dev-loop" / "SKILL.md"
-    assert skill_path.exists()
+    # No packaged skill is installed
+    assert not (tmp_path / ".codex" / "skills").exists()
 
 
 def test_cmd_setup_registers_mcp_with_a_command_that_resolves_on_path(tmp_path):
@@ -545,6 +561,7 @@ def test_cmd_setup_registers_mcp_with_a_command_that_resolves_on_path(tmp_path):
         args = argparse.Namespace(
             no_embeddings=True,
             no_hook=False,
+            register_mcp=True,
             global_scope=False,
             sync=None,
         )
@@ -579,11 +596,11 @@ def test_cmd_setup_registers_mcp_with_a_command_that_resolves_on_path(tmp_path):
 
 
 def test_cmd_setup_narrates_every_announced_step(tmp_path, capsys):
-    """The banner announces total_steps=5 (hooks enabled); every step 1..5 must be narrated.
+    """The banner announces total_steps=4 (both flags on); every step 1..4 must be narrated.
 
-    The .gitignore step ran silently -- the banner said 5 steps, only 4
-    ever printed "[setup] Step N/5: ...", so a user counting along saw
-    the completion summary appear right after "4/5" with no "5/5" anywhere.
+    The .gitignore step ran silently -- the banner said every step, one
+    never printed "[setup] Step N/M: ...", so a user counting along saw
+    the completion summary appear with a step missing.
     """
     project_dir = tmp_path / "freshproject"
     project_dir.mkdir()
@@ -596,19 +613,22 @@ def test_cmd_setup_narrates_every_announced_step(tmp_path, capsys):
          patch("synapt.recall.core.Path.cwd", return_value=project_dir), \
          patch("synapt.recall.cli.Path.cwd", return_value=project_dir), \
          patch("synapt.recall.cli.subprocess.run", mock_run), \
-         patch("synapt.recall.cli.shutil.which", return_value="/usr/bin/claude"):
+         patch("synapt.recall.cli.shutil.which", return_value="/usr/bin/claude"), \
+         patch("synapt.recall.cli._synapt_executable", return_value=_fake_synapt(tmp_path)):
         from synapt.recall.cli import cmd_setup
         args = argparse.Namespace(
             no_embeddings=True,
             no_hook=False,
+            register_mcp=True,
+            install_hooks=True,
             global_scope=False,
             sync=None,
         )
         cmd_setup(args)
 
     out = capsys.readouterr().out
-    for n in range(1, 6):
-        assert f"Step {n}/5:" in out, f"missing narration for step {n}/5 in setup output"
+    for n in range(1, 5):
+        assert f"Step {n}/4:" in out, f"missing narration for step {n}/4 in setup output"
 
 
 def test_ensure_gitignore_creates_file(tmp_path):
@@ -778,8 +798,9 @@ def test_recall_setup_mcp_tool(tmp_path):
 
     with patch("synapt.recall.core.Path.home", return_value=tmp_path), \
          patch("synapt.recall.core.Path.cwd", return_value=project_dir), \
-         patch("synapt.recall.cli.Path.cwd", return_value=project_dir):
-        result = recall_setup(no_hook=False)
+         patch("synapt.recall.cli.Path.cwd", return_value=project_dir), \
+         patch("synapt.recall.cli._synapt_executable", return_value=_fake_synapt(tmp_path)):
+        result = recall_setup(install_hooks=True)
 
     assert "Setup complete" in result
     assert "chunks from" in result
@@ -804,7 +825,7 @@ def test_recall_setup_mcp_tool(tmp_path):
 
 
 def test_recall_setup_no_hook(tmp_path):
-    """recall_setup with no_hook=True skips hook installation."""
+    """recall_setup writes no hook unless asked; no_hook=True (the old argument) changes nothing."""
     from conftest import user_text_entry, assistant_entry, write_jsonl
     from synapt.recall.server import recall_setup
 
@@ -827,11 +848,12 @@ def test_recall_setup_no_hook(tmp_path):
         result = recall_setup(no_hook=True)
 
     assert "Setup complete" in result
-    assert "skipped" in result.lower()
+    assert "Not done: the three global hooks" in result
+    assert not (tmp_path / ".claude" / "settings.json").exists()
 
 
 def test_recall_setup_no_transcripts(tmp_path):
-    """recall_setup still completes hooks and gitignore when no transcripts exist."""
+    """recall_setup still completes the gitignore, and writes no hook, when no transcripts exist."""
     from synapt.recall.server import recall_setup
 
     project_dir = tmp_path / "myproject"
@@ -847,7 +869,7 @@ def test_recall_setup_no_transcripts(tmp_path):
     assert ".gitignore" in result
 
     global_settings = tmp_path / ".claude" / "settings.json"
-    assert global_settings.exists()
+    assert not global_settings.exists()
 
     gitignore = project_dir / ".gitignore"
     assert gitignore.exists()
