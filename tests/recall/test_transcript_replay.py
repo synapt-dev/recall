@@ -97,3 +97,27 @@ def test_an_id_that_is_in_neither_place_is_still_not_found(live, capsys):
         _transcript("cccccccc-0000-0000-0000-000000000000")
     assert exc.value.code == 1
     assert "not found" in capsys.readouterr().err.lower()
+
+
+def test_archive_writes_under_the_recall_root_the_other_verbs_use(live, tmp_path, monkeypatch):
+    """pack and every project_archive_dir(None) caller honour SYNAPT_RECALL_ROOT; `archive` took the cwd as an explicit
+    root, which suppresses that override, and wrote its copy where nothing else looks."""
+    project, live_dir, raw = live
+    root = tmp_path / "recall-root"
+    root.mkdir()
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(root))
+    cli.cmd_archive(argparse.Namespace())
+    assert [p.name for p in core.project_archive_dir(None).glob("*.jsonl")] == [raw.name]
+    assert not (project / ".synapt").exists()
+
+
+def test_a_session_archived_under_the_recall_root_replays_after_the_live_file_moves(live, tmp_path, monkeypatch, capsys):
+    project, live_dir, raw = live
+    root = tmp_path / "recall-root"
+    root.mkdir()
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(root))
+    cli.cmd_archive(argparse.Namespace())
+    raw.unlink()
+    live_dir.rmdir()
+    _transcript()
+    assert "Assistant: reading both" in capsys.readouterr().out

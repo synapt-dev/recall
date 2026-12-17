@@ -2980,7 +2980,9 @@ def cmd_archive(args: argparse.Namespace) -> None:
 
     total_copied: list[str] = []
     for transcript_dir in transcript_all:
-        copied = archive_transcripts(project, transcript_dir)
+        # None, not the cwd: an explicit root suppresses SYNAPT_RECALL_ROOT, and pack and every other verb
+        # resolve the archive through it.
+        copied = archive_transcripts(None, transcript_dir)
         if copied:
             total_copied.extend(copied)
             print(f"Archived {len(copied)} transcript(s) from {transcript_dir}", file=sys.stderr)
@@ -3086,7 +3088,7 @@ def cmd_transcript(args: argparse.Namespace) -> None:
             target = transcript_dir / f"{args.session_id}.jsonl"
         if target is None or not target.exists():
             # Also check archive
-            archive = project_archive_dir(project)
+            archive = project_archive_dir(None)
             target = archive / f"{args.session_id}.jsonl"
             if target.exists():
                 print(f"Live session file not found; reading the archived copy {target}", file=sys.stderr)
@@ -3104,7 +3106,7 @@ def cmd_transcript(args: argparse.Namespace) -> None:
 
     # --save: archive it locally
     if args.save:
-        copied = archive_transcripts(project, transcript_dir)
+        copied = archive_transcripts(None, transcript_dir)
         if copied:
             print(f"Archived {len(copied)} transcript(s) to .synapt/recall/transcripts/", file=sys.stderr)
         else:
@@ -3161,7 +3163,7 @@ def cmd_transcript(args: argparse.Namespace) -> None:
 
 def _list_available_sessions(transcript_dir: Path | None, project: Path) -> None:
     """List available transcript sessions."""
-    archive = project_archive_dir(project)
+    archive = project_archive_dir(None)
 
     # Gather all unique session IDs from both source and archive
     sessions: dict[str, tuple[float, int, str]] = {}  # id -> (mtime, size, location)
