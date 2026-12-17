@@ -48,11 +48,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import importlib.resources
 import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -264,32 +264,6 @@ def _ensure_gitignore(project_dir: Path) -> None:
         gitignore_path.write_text(content, encoding="utf-8")
     else:
         gitignore_path.write_text(f"{new_entry}\n", encoding="utf-8")
-
-
-def _codex_home() -> Path:
-    override = os.environ.get("CODEX_HOME")
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".codex"
-
-
-def _install_codex_skill(skill_name: str = "dev-loop") -> Path | None:
-    """Install a packaged Codex skill into the user's Codex home."""
-    try:
-        skill_text = (
-            importlib.resources.files("synapt.resources")
-            .joinpath("skills", skill_name, "SKILL.md")
-            .read_text(encoding="utf-8")
-        )
-    except (FileNotFoundError, ModuleNotFoundError):
-        logger.warning("Packaged skill %s not found; skipping Codex skill install", skill_name)
-        return None
-
-    dest = _codex_home() / "skills" / skill_name / "SKILL.md"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if not dest.exists() or dest.read_text(encoding="utf-8") != skill_text:
-        dest.write_text(skill_text, encoding="utf-8")
-    return dest
 
 
 def _build_lock_busy_message(data_dir: Path, name: str = "build.lock") -> str:
@@ -3847,8 +3821,53 @@ _GLOBAL_HOOKS: dict[str, dict[str, str | int]] = {
 }
 
 
-def _install_global_hooks() -> int:
+class HookSettingsError(Exception):
+    """~/.claude/settings.json exists but cannot be merged into without losing the user's other settings."""
+
+    def __init__(self, path: Path, reason: str):
+        super().__init__(f"{path} {reason}")
+        self.path = path
+        self.reason = reason
+
+
+def _hook_tail(command: str) -> str:
+    """A hook command without its executable word, when that word is synapt (bare or an absolute path).
+
+    Matching hooks by this tail is what makes a hook written with one synapt path the SAME hook as one written
+    with another, so re-installing from a different venv replaces the entry instead of adding a second.
+    """
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return command
+    if words and os.path.basename(words[0]) == "synapt":
+        return " ".join(words[1:])
+    return command
+
+
+def _hook_command(template: str, executable: str | None) -> str:
+    """A hook command from its bare template, with the executable word replaced by an absolute path when given."""
+    if executable is None:
+        return template
+    return f"{shlex.quote(executable)} {_hook_tail(template)}"
+
+
+def _synapt_executable() -> str | None:
+    """The absolute path of the synapt on PATH, or None when there is no such executable file."""
+    found = shutil.which("synapt")
+    if not found:
+        return None
+    path = Path(found).absolute()
+    return str(path) if path.is_file() else None
+
+
+def _install_global_hooks(executable: str | None = None) -> int:
     """Register synapt hooks in ~/.claude/settings.json.
+
+    ``executable`` is the absolute path of synapt the hook commands call (None keeps the bare name, which only
+    resolves when Claude Code starts with synapt on PATH). A hook already present under another synapt path is
+    rewritten to this one, never doubled. Raises HookSettingsError, and writes nothing, when the file exists and
+    is not a JSON object: the old behaviour treated it as empty and replaced it, losing every other setting.
 
     Returns number of hooks newly installed (0 if all already present).
     """
@@ -3857,8 +3876,14 @@ def _install_global_hooks() -> int:
     if settings_path.exists():
         try:
             settings = json.loads(settings_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            pass
+        except json.JSONDecodeError:
+            raise HookSettingsError(settings_path, "does not parse as JSON") from None
+        except OSError as exc:
+            raise HookSettingsError(settings_path, f"cannot be read ({exc.__class__.__name__})") from None
+        if not isinstance(settings, dict):
+            raise HookSettingsError(settings_path, "is not a JSON object")
+        if not isinstance(settings.get("hooks", {}), dict):
+            raise HookSettingsError(settings_path, 'has a "hooks" entry that is not a JSON object')
 
     hooks = settings.setdefault("hooks", {})
     installed = 0
@@ -3890,7 +3915,8 @@ def _install_global_hooks() -> int:
             m["hooks"] = filtered
 
     for event, hook_cfg in _GLOBAL_HOOKS.items():
-        command = hook_cfg["command"]
+        command = _hook_command(str(hook_cfg["command"]), executable)
+        tail = _hook_tail(command)
         timeout = hook_cfg.get("timeout", 60)
         desired_matcher = str(hook_cfg.get("matcher", ""))
         matchers = hooks.setdefault(event, [])
@@ -3907,22 +3933,24 @@ def _install_global_hooks() -> int:
             inner = matcher.get("hooks", [])
             filtered = [
                 hook for hook in inner
-                if not (isinstance(hook, dict) and hook.get("command") == command)
+                if not (isinstance(hook, dict) and _hook_tail(str(hook.get("command", ""))) == tail)
             ]
             if len(filtered) < len(inner):
                 migrated += len(inner) - len(filtered)
             matcher["hooks"] = filtered
 
         # Check if our command is already registered under the right matcher.
-        already = any(
-            isinstance(m, dict)
-            and str(m.get("matcher") or "") == desired_matcher
-            and any(
-                isinstance(h, dict) and h.get("command") == command
-                for h in m.get("hooks", [])
-            )
-            for m in matchers
-        )
+        already = False
+        for m in matchers:
+            if not (isinstance(m, dict) and str(m.get("matcher") or "") == desired_matcher):
+                continue
+            for h in m.get("hooks", []):
+                if not (isinstance(h, dict) and _hook_tail(str(h.get("command", ""))) == tail):
+                    continue
+                already = True
+                if executable is not None and h.get("command") != command:
+                    h["command"] = command
+                    migrated += 1
         if already:
             continue
 
@@ -4909,8 +4937,28 @@ def cmd_install_hook(args: argparse.Namespace) -> None:
     print("\nThe synapt index will auto-rebuild on context compaction.")
 
 
+def _setup_not_done_lines(mcp_done: bool, hooks_done: bool) -> list[str]:
+    """What a setup left alone, each with the exact command that does it.
+
+    Setup is local by default: it builds the project index and gitignores .synapt/. The two edits outside the project
+    each need their own flag, and this is the one place that says so, for the CLI summary and for recall_setup alike.
+    """
+    lines = []
+    if not mcp_done:
+        lines.append(
+            "Not done: MCP registration with Claude Code (edits Claude Code's MCP config). "
+            "To do it, run in a terminal: synapt setup --register-mcp"
+        )
+    if not hooks_done:
+        lines.append(
+            "Not done: the three global hooks in ~/.claude/settings.json. "
+            "To do it, run in a terminal: synapt setup --install-hooks (or call recall_setup(install_hooks=True))"
+        )
+    return lines
+
+
 def cmd_setup(args: argparse.Namespace) -> None:
-    """One-command setup: build index, register MCP server, install hook."""
+    """Build the project index and gitignore .synapt/. --register-mcp and --install-hooks add the two edits outside it."""
     from synapt.recall.archive import (
         load_sync_config,
         save_sync_config,
@@ -4930,8 +4978,12 @@ def cmd_setup(args: argparse.Namespace) -> None:
         print(f"  rm -rf {legacy}")
         print()
 
-    total_steps = 5 if not args.no_hook else 4
+    register_mcp = bool(getattr(args, "register_mcp", False))
+    install_hooks = bool(getattr(args, "install_hooks", False))
+    total_steps = 2 + int(register_mcp) + int(install_hooks)
     step = 1
+    mcp_done = False
+    hooks_done = False
 
     # --- 0. Configure sync (if requested) ---
     sync_repo = None
@@ -5019,56 +5071,59 @@ def cmd_setup(args: argparse.Namespace) -> None:
             print(f"  No chunks parsed from transcripts. Index not built.")
     print()
 
-    # --- 2. Register MCP server ---
-    print(f"[setup] Step {step}/{total_steps}: Registering MCP server ...")
-    step += 1
     scope = "user" if args.global_scope else "project"
 
-    if not shutil.which("claude"):
-        print("  Warning: 'claude' CLI not found in PATH. Skipping MCP registration.", file=sys.stderr)
-        print("  Register manually: claude mcp add -s user -t stdio synapt synapt server", file=sys.stderr)
-    else:
-        try:
-            result = subprocess.run(
-                ["claude", "mcp", "add", "-s", scope, "-t", "stdio",
-                 "synapt", "synapt", "server"],
-                capture_output=True, text=True, timeout=15,
-            )
-            if result.returncode == 0:
-                print(f"  Registered MCP server (scope: {scope})")
-            else:
-                stderr = result.stderr.strip()
-                if "already exists" in stderr.lower():
-                    print(f"  MCP server already registered (scope: {scope})")
+    # --- 2. Register MCP server (only with --register-mcp) ---
+    if register_mcp:
+        print(f"[setup] Step {step}/{total_steps}: Registering MCP server ...")
+        step += 1
+        cmd = ["claude", "mcp", "add", "-s", scope, "-t", "stdio", "synapt", "synapt", "server"]
+        print(f"  Running: {' '.join(cmd)}  (edits Claude Code's MCP config, scope: {scope})")
+        if not shutil.which("claude"):
+            print("  Warning: 'claude' CLI not found in PATH. Skipping MCP registration.", file=sys.stderr)
+            print("  Register manually: claude mcp add -s user -t stdio synapt synapt server", file=sys.stderr)
+        else:
+            try:
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=15,
+                )
+                if result.returncode == 0:
+                    mcp_done = True
+                    print(f"  Registered MCP server (scope: {scope})")
                 else:
-                    print(f"  MCP registration returned: {stderr or result.stdout.strip()}")
-        except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-            print(f"  Warning: MCP registration failed: {e}", file=sys.stderr)
-    print()
+                    stderr = result.stderr.strip()
+                    if "already exists" in stderr.lower():
+                        mcp_done = True
+                        print(f"  MCP server already registered (scope: {scope})")
+                    else:
+                        print(f"  MCP registration returned: {stderr or result.stdout.strip()}")
+            except (subprocess.TimeoutExpired, FileNotFoundError) as e:
+                print(f"  Warning: MCP registration failed: {e}", file=sys.stderr)
+        print()
 
-    # --- 3. Install hooks ---
-    if not args.no_hook:
+    # --- 3. Install hooks (only with --install-hooks) ---
+    if install_hooks:
         print(f"[setup] Step {step}/{total_steps}: Installing hooks ...")
         step += 1
-        installed = _install_global_hooks()
-        if installed:
-            print(f"  Registered {installed} global hook(s) in ~/.claude/settings.json")
+        exe = _synapt_executable()
+        if exe is None:
+            print("  Warning: no synapt executable found on PATH, so no hook was written.", file=sys.stderr)
+            print("  Hook commands must name an absolute path; install synapt, then run: synapt setup --install-hooks",
+                  file=sys.stderr)
         else:
-            print(f"  Global hooks already registered")
-    else:
-        print(f"[setup] Step {step}/{total_steps}: Skipping hooks (--no-hook)")
-        step += 1
-    print()
-
-    # --- 4. Install Codex skill ---
-    print(f"[setup] Step {step}/{total_steps}: Installing Codex skill ...")
-    step += 1
-    skill_path = _install_codex_skill()
-    if skill_path is not None:
-        print(f"  Installed dev-loop skill at {skill_path}")
-    else:
-        print("  No packaged Codex skill found")
-    print()
+            print(f"  Writing 3 hooks to ~/.claude/settings.json; each calls {exe}")
+            try:
+                installed = _install_global_hooks(exe)
+            except HookSettingsError as exc:
+                print(f"  Not written: {exc.path} {exc.reason}. Nothing was changed.", file=sys.stderr)
+                print("  Fix or move that file, then run: synapt setup --install-hooks", file=sys.stderr)
+            else:
+                hooks_done = True
+                if installed:
+                    print(f"  Registered {installed} global hook(s) in ~/.claude/settings.json")
+                else:
+                    print("  Global hooks already registered")
+        print()
 
     # --- 5. Ensure .gitignore ---
     print(f"[setup] Step {step}/{total_steps}: Ensuring .gitignore ...")
@@ -5100,15 +5155,15 @@ def cmd_setup(args: argparse.Namespace) -> None:
         print(f"  Sessions: {stats['session_count']}")
     else:
         print(f"  Index:    not yet built (no transcripts)")
-    print(f"  MCP:      registered (scope: {scope})")
-    if not args.no_hook:
-        print(f"  Hook:     installed")
-    if skill_path is not None:
-        print(f"  Codex:    skill deployed ({skill_path})")
+    print(f"  MCP:      {'registered (scope: ' + scope + ')' if mcp_done else 'not registered'}")
+    print(f"  Hooks:    {'installed' if hooks_done else 'not installed'}")
     if sync_repo:
         print(f"  Sync:     {sync_repo}")
     print()
-    print("  Restart Claude Code to activate MCP tools.")
+    for line in _setup_not_done_lines(mcp_done, hooks_done):
+        print(f"  {line}")
+    if mcp_done:
+        print("  Restart Claude Code to activate MCP tools.")
     print("=" * 50)
 
 
@@ -5860,10 +5915,15 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # Setup
-    setup_parser = subparsers.add_parser("setup", help="One-command setup: build index, register MCP, install hook")
-    setup_parser.add_argument("--global", dest="global_scope", action="store_true", help="Register MCP server globally (default: project-scoped)")
+    setup_parser = subparsers.add_parser(
+        "setup",
+        help="Build the project index and gitignore .synapt/; --register-mcp and --install-hooks add the edits outside the project",
+    )
+    setup_parser.add_argument("--global", dest="global_scope", action="store_true", help="With --register-mcp, register the MCP server globally (default: project-scoped)")
+    setup_parser.add_argument("--register-mcp", action="store_true", help="Also register the MCP server with Claude Code (runs `claude mcp add`, which edits Claude Code's MCP config)")
+    setup_parser.add_argument("--install-hooks", action="store_true", help="Also write synapt's three hooks into ~/.claude/settings.json, each calling the absolute path of this synapt")
     setup_parser.add_argument("--no-embeddings", action="store_true", help="Skip embeddings (BM25-only, faster build)")
-    setup_parser.add_argument("--no-hook", action="store_true", help="Skip global hook installation")
+    setup_parser.add_argument("--no-hook", action="store_true", help=argparse.SUPPRESS)  # hooks are off by default; kept so old scripts do not error
     setup_parser.add_argument("--sync", default=None, help="Configure HF sync (e.g., hf:user/repo or user/repo)")
 
     # Build

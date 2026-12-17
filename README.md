@@ -60,8 +60,8 @@ No uv? `pipx install "synapt[all]"` works the same way. A plain `pip install` ou
 That gives you:
 - a project-local `.synapt/` memory store
 - indexed Claude Code and Codex transcripts
-- Claude hooks for automatic archive/build flow
-- the published Codex `dev-loop` skill installed into `${CODEX_HOME:-~/.codex}/skills/dev-loop/`
+
+`synapt init` changes nothing outside the project. To also write the Claude hooks for automatic archive and build, run `synapt init --install-hooks`; the `claude mcp add` line above is the MCP registration, and `synapt init --register-mcp` runs it for you.
 
 ### If you are an AI agent setting this up
 
@@ -423,7 +423,7 @@ claude mcp add synapt -- synapt server
 synapt init
 ```
 
-`synapt init` installs session hooks for automatic transcript archiving.
+`synapt init --install-hooks` writes the session hooks for automatic transcript archiving into `~/.claude/settings.json` (plain `synapt init` does not touch your Claude settings).
 
 The repository's `claude-plugin/` package also owns a bounded `SessionStart`
 hook. Install it from this repository's marketplace:
@@ -472,8 +472,6 @@ Then initialize the project:
 ```bash
 synapt init
 ```
-
-`synapt init` installs the `dev-loop` skill automatically, giving Codex recall search, channel coordination, and journal access.
 
 The repository's `codex-plugin/` package owns the equivalent bounded
 `SessionStart` hook and the bounded `SessionEnd` recovery checkpoint. A
@@ -540,11 +538,19 @@ synapt init
 It will:
 1. archive project-relevant Claude Code and Codex transcripts
 2. build the `.synapt/recall/index/recall.db` search index
-3. register the Synapt MCP server in Claude Code when the `claude` CLI is available
-4. install Claude hooks for bounded `SessionStart`, bounded `SessionEnd`
-   checkpoint capture, and `PreCompact`
-5. deploy the packaged Codex `dev-loop` skill
-6. add `.synapt/` to `.gitignore`
+3. add `.synapt/` to `.gitignore`
+
+It writes nothing outside the project, and it prints what it left undone with the
+command for each. Two flags add the edits outside it, and each says what it will
+write before it does:
+
+- `--register-mcp` registers the Synapt MCP server in Claude Code (runs
+  `claude mcp add`, which edits Claude Code's MCP config; `--global` makes it
+  user-wide)
+- `--install-hooks` writes bounded `SessionStart`, bounded `SessionEnd`
+  checkpoint capture, and `PreCompact` hooks into `~/.claude/settings.json`,
+  each calling the absolute path of the `synapt` it was run from. A settings
+  file that is not valid JSON is left untouched.
 
 `synapt recall setup` remains available as the explicit recall-scoped equivalent.
 
