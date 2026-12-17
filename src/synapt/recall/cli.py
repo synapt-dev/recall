@@ -1973,6 +1973,27 @@ def cmd_code(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_why(args: argparse.Namespace) -> None:
+    """Who last wrote FILE:LINE, and which recorded sessions touched the file around then."""
+    from synapt.recall import code_git
+    from synapt.recall.sharding import is_sharded
+    from synapt.recall.why import why
+
+    try:
+        root = args.repo_root or code_git._run_git(".", ["rev-parse", "--show-toplevel"]).strip()
+        index_dir = _resolve_index_dir(args)
+        has_index = (
+            (index_dir / "recall.db").exists()
+            or (index_dir / "chunks.jsonl").exists()
+            or is_sharded(index_dir)
+        )
+        index = TranscriptIndex.load(index_dir, use_embeddings=False) if has_index else None
+        print(why(index, root, args.target, window_hours=args.window_hours, max_chunks=args.max_chunks))
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
 def cmd_search(args: argparse.Namespace) -> None:
     """Search the transcript index."""
     import time
@@ -5975,6 +5996,14 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     split_parser.add_argument("--dry-run", action="store_true", help="Show split plan without writing")
 
     # Search
+    why_parser = subparsers.add_parser(
+        "why", help="Who last wrote FILE:LINE, and which recorded sessions touched the file around then")
+    why_parser.add_argument("target", help="FILE:LINE or FILE:START-END")
+    why_parser.add_argument("--repo-root", default=None, help="Repository root (default: the git root of the current directory)")
+    why_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
+    why_parser.add_argument("--window-hours", type=int, default=48, help="Hours either side of a blame commit (default: 48)")
+    why_parser.add_argument("--max-chunks", type=int, default=3, help="Sessions shown per blame commit (default: 3)")
+
     search_parser = subparsers.add_parser("search", help="Search transcript index")
     search_parser.add_argument("query", help="Search query")
     search_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
@@ -6373,6 +6402,8 @@ def main():
         cmd_split(args)
     elif args.command == "code":
         cmd_code(args)
+    elif args.command == "why":
+        cmd_why(args)
     elif args.command == "search":
         cmd_search(args)
     elif args.command == "benchmark":
