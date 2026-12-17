@@ -151,16 +151,20 @@ def test_a_cluster_hit_answers_without_the_chunk_retry(tmp_path) -> None:
     assert not spy.called, "a concise answer must not be followed by a second, chunk-level search"
 
 
-# Row 5: in production _get_index returns two DIFFERENT objects, a keyword one and an
-# embeddings-enabled one. The retry must land on the keyword one, so the query is never embedded a second time.
-def test_the_retry_lands_on_the_keyword_index_not_the_semantic_one(tmp_path) -> None:
+# Row 5: in production _get_index returns two DIFFERENT objects, a keyword one and an embeddings-enabled one, and loading the
+# second CLOSES the first one's database. The retry must therefore land on the semantic index (the one still open), which embeds
+# the query once more; a retry on the keyword index raises on its closed connection (row 6 drives the real cache).
+def test_the_retry_lands_on_the_open_semantic_index_after_the_keyword_one_is_closed(tmp_path) -> None:
     (tmp_path / "kw").mkdir()
     (tmp_path / "sem").mkdir()
     kw = _index(tmp_path / "kw")
     sem = _index(tmp_path / "sem")
 
     def get_index(use_embeddings=False):
-        return sem if use_embeddings else kw
+        if use_embeddings:
+            kw._db.close()  # what the real cache does before it loads the embeddings-enabled index
+            return sem
+        return kw
 
     def depths(spy):
         return [c.kwargs.get("depth") for c in spy.call_args_list]
@@ -172,7 +176,40 @@ def test_the_retry_lands_on_the_keyword_index_not_the_semantic_one(tmp_path) -> 
         patch("synapt.recall.server.project_index_dir", return_value=None),
         patch("synapt.recall.server._query_freshness_line", return_value="Freshness: NOT_BOUND test"),
     ):
-        recall_quick(ABSENT)
+        result = recall_quick(PHRASE)
 
-    assert depths(kw_spy) == ["concise", "full"], depths(kw_spy)
-    assert depths(sem_spy) == ["concise"], depths(sem_spy)
+    assert "Search failed" not in result, result
+    assert "zebrafish" in result, result
+    assert depths(kw_spy) == ["concise"], depths(kw_spy)
+    assert depths(sem_spy) == ["concise", "full"], depths(sem_spy)
+
+
+# Row 6 (red on dev): the REAL _get_index. Row 5 hands the function two separate open objects, but the real cache CLOSES the
+# keyword index's database when it loads the embeddings-enabled one, so a retry on the old object raised "Cannot operate on a
+# closed database" and recall_quick returned "Search failed" for a fresh process with no embeddings loaded yet.
+def test_the_retry_survives_the_real_cache_swap_to_the_semantic_index(tmp_path) -> None:
+    from synapt.recall import server
+
+    index_dir = tmp_path / "index"
+    index_dir.mkdir()
+    db = RecallDB(index_dir / "recall.db")
+    db.save_chunks(_chunks())
+    db.close()
+    saved = (server._cached_index, server._cached_dir, server._cached_mtime, server._cached_has_embeddings)
+    server._cached_index, server._cached_dir, server._cached_mtime = None, None, ()
+    server._cached_has_embeddings = False
+    try:
+        with (
+            patch("synapt.recall.server.project_index_dir", return_value=index_dir),
+            patch("synapt.recall.server._query_freshness_line", return_value="Freshness: NOT_BOUND test"),
+            patch("synapt.recall.embeddings.get_embedding_provider", return_value=None),
+        ):
+            result = recall_quick(PHRASE)
+    finally:
+        old = server._cached_index
+        if old is not None and getattr(old, "_db", None) is not None:
+            old._db.close()
+        server._cached_index, server._cached_dir, server._cached_mtime, server._cached_has_embeddings = saved
+
+    assert "Search failed" not in result, result
+    assert "zebrafish" in result, result

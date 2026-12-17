@@ -1055,7 +1055,6 @@ def _recall_quick_impl(
         # fact in vector space). Retry once through an embeddings-enabled
         # index. If that also finds nothing, the miss is reported from THAT
         # index, so "semantic search was also used" reflects what ran.
-        kw_index = index
         sem_index = (
             _get_index(use_embeddings=True) if semantic_fallback else None
         )
@@ -1079,8 +1078,11 @@ def _recall_quick_impl(
         # Retry once at full depth (raw chunk keyword search) before saying
         # nothing matched. The fast path (semantic_fallback off: the
         # grep-intercept hook's 500 ms budget) skips the retry and says so.
-        # The retry runs on the keyword index, so it never embeds the query a
-        # second time; the miss line still reports the semantic pass from `index`.
+        # The retry runs on `index`, the one index that is still open: loading
+        # the embeddings-enabled index above closes the cached keyword index's
+        # database (_get_index), so a retry on that old object raised "Cannot
+        # operate on a closed database". When the semantic index was loaded the
+        # retry embeds the query once more; the miss line reads the same index.
         chunks_searched = depth == "full"
         pre = index._last_diagnostics
         if (
@@ -1089,7 +1091,7 @@ def _recall_quick_impl(
         ):
             chunks_searched = True  # an index with no chunks has nothing more to search
         if not chunks_searched and semantic_fallback:
-            result = kw_index.lookup(
+            result = index.lookup(
                 query,
                 max_chunks=5,
                 max_tokens=quick_budget,
