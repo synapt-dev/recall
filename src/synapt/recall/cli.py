@@ -2980,7 +2980,9 @@ def cmd_archive(args: argparse.Namespace) -> None:
 
     total_copied: list[str] = []
     for transcript_dir in transcript_all:
-        copied = archive_transcripts(project, transcript_dir)
+        # None, not the cwd: an explicit root suppresses SYNAPT_RECALL_ROOT, and pack and every other verb
+        # resolve the archive through it.
+        copied = archive_transcripts(None, transcript_dir)
         if copied:
             total_copied.extend(copied)
             print(f"Archived {len(copied)} transcript(s) from {transcript_dir}", file=sys.stderr)
@@ -3073,17 +3075,23 @@ def cmd_transcript(args: argparse.Namespace) -> None:
     project = Path.cwd().resolve()
     transcript_dir = project_transcript_dir(project)
 
-    if not transcript_dir:
+    # A missing live directory does not end a replay by id: the archived copy is still there
+    # Only the paths that need the live directory refuse without it.
+    if not transcript_dir and (not args.session_id or args.save or args.list):
         print("No transcript directory found for this project.", file=sys.stderr)
         sys.exit(1)
 
     # Find the transcript file
     if args.session_id:
-        target = _find_live_transcript(project, args.session_id) or transcript_dir / f"{args.session_id}.jsonl"
-        if not target.exists():
+        target = _find_live_transcript(project, args.session_id)
+        if target is None and transcript_dir:
+            target = transcript_dir / f"{args.session_id}.jsonl"
+        if target is None or not target.exists():
             # Also check archive
-            archive = project_archive_dir(project)
+            archive = project_archive_dir(None)
             target = archive / f"{args.session_id}.jsonl"
+            if target.exists():
+                print(f"Live session file not found; reading the archived copy {target}", file=sys.stderr)
         if not target.exists():
             print(f"Session not found: {args.session_id}", file=sys.stderr)
             # List available sessions
@@ -3098,7 +3106,7 @@ def cmd_transcript(args: argparse.Namespace) -> None:
 
     # --save: archive it locally
     if args.save:
-        copied = archive_transcripts(project, transcript_dir)
+        copied = archive_transcripts(None, transcript_dir)
         if copied:
             print(f"Archived {len(copied)} transcript(s) to .synapt/recall/transcripts/", file=sys.stderr)
         else:
@@ -3142,7 +3150,7 @@ def cmd_transcript(args: argparse.Namespace) -> None:
                 print(f"User: {user_text[:2000]}")
 
             elif entry.get("type") == "assistant":
-                text, tools, _files = _extract_assistant_content(entry)
+                text, tools, _files, _tool_uses = _extract_assistant_content(entry)
                 if text or tools:
                     if text:
                         print(f"Assistant: {text[:2000]}")
@@ -3153,15 +3161,15 @@ def cmd_transcript(args: argparse.Namespace) -> None:
     print(f"Total turns: {turn_count}")
 
 
-def _list_available_sessions(transcript_dir: Path, project: Path) -> None:
+def _list_available_sessions(transcript_dir: Path | None, project: Path) -> None:
     """List available transcript sessions."""
-    archive = project_archive_dir(project)
+    archive = project_archive_dir(None)
 
     # Gather all unique session IDs from both source and archive
     sessions: dict[str, tuple[float, int, str]] = {}  # id -> (mtime, size, location)
 
     for d, label in [(transcript_dir, "live"), (archive, "archived")]:
-        if not d.exists():
+        if d is None or not d.exists():
             continue
         for f in d.glob("*.jsonl"):
             sid = f.stem
