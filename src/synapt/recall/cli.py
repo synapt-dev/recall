@@ -5369,7 +5369,7 @@ def cmd_maintain(args: argparse.Namespace) -> None:
     min_chunks = 5
     index_dir = project_data_dir(None) / "index"
     if not index_dir.exists():
-        print(f"No recall index at {index_dir}; run `synapt build` first.")
+        print(f"No recall index at {index_dir}; run `synapt recall build` first.")
         return
 
     from synapt.recall.sharding import is_sharded
