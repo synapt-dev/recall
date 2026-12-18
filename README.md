@@ -386,22 +386,6 @@ crew = Crew(
 crew.kickoff()
 ```
 
-### Google ADK
-
-`SynaptMemoryService` implements ADK's `BaseMemoryService` with tenant-scoped search and persistence.
-
-```bash
-pip install synapt[google-adk]
-```
-
-```python
-from synapt.integrations.google_adk import SynaptMemoryService
-
-memory = SynaptMemoryService()
-# search_memory scopes results by app_name and user_id
-# add_memory persists with tenant tags for isolation
-```
-
 ### Claude Code (native memory backend)
 
 Replace Claude Code's built-in memory with recall-backed persistent memory in one line:
@@ -525,7 +509,7 @@ or report the caller's identity from it.
 
 ### Running several agents on a 16 GB machine
 
-An automatic index build (a compaction's rebuild, or an explicit `synapt recall catchup`) skips itself when free plus inactive memory is under 6 GB, and a session start's catchup does not build at all, so a machine with several agents open can go days without a fresh index. When that happens `synapt resume` and the session-start banner say so in one line, for example "index last built 2026-09-26; automatic build deferred 3 times (memory floor); run synapt build"; close a few agents and run `synapt build` yourself, or set `SYNAPT_BUILD_MIN_FREE_GB` to a lower floor if you accept the memory cost.
+An automatic index build (a compaction's rebuild, or an explicit `synapt recall catchup`) skips itself when free plus inactive memory is under 6 GB, and a session start's catchup does not build at all, so a machine with several agents open can go days without a fresh index. When that happens `synapt resume` and the session-start banner say so in one line, for example "index last built 2026-09-26; automatic build deferred 3 times (memory floor); run synapt recall build --no-embeddings"; close a few agents and run `synapt recall build` yourself, or set `SYNAPT_BUILD_MIN_FREE_GB` to a lower floor if you accept the memory cost.
 
 ## What `synapt init` does
 
@@ -647,7 +631,7 @@ CodeMemo evaluates coding-memory tasks across factual recall, debugging context,
 
 | System | Overall |
 |--------|---------|
-| **synapt v0.6.2** | **90.51** |
+| **synapt v0.5.2** (local 3B) | **90.51** |
 | Mem0 | 76.00 |
 
 Source:

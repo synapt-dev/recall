@@ -2189,7 +2189,7 @@ def recall_stats() -> str:
                 else:
                     lines.append(
                         f"Embeddings: not built (0 of {total_chunks} chunks); search is keyword-only. "
-                        "Run `synapt build` (it waits until done) to build them."
+                        "Run `synapt recall build` (it waits until done) to build them."
                     )
             else:
                 provider_name = stats.get("embedding_provider")

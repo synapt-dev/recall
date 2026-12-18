@@ -3,46 +3,46 @@
 
 Usage:
     # One-time setup: build index, register MCP, install hook
-    synapt setup
+    synapt recall setup
 
     # Setup with HuggingFace sync
-    synapt setup --sync hf:user/dataset-name
+    synapt recall setup --sync hf:user/dataset-name
 
     # Build index for current project
-    synapt build
+    synapt recall build
 
     # Build with explicit source
-    synapt build --source ~/.claude/projects/-Users-me-Development-myproject
+    synapt recall build --source ~/.claude/projects/-Users-me-Development-myproject
 
     # Build from ChatGPT export
-    synapt build --chatgpt-archive ~/Downloads/chatgpt-export.zip
+    synapt recall build --chatgpt-archive ~/Downloads/chatgpt-export.zip
 
     # Build from HuggingFace
-    HF_TOKEN=... synapt build --hf user/dataset-name
+    HF_TOKEN=... synapt recall build --hf user/dataset-name
 
     # Search current project's index
-    synapt search "quality curve" --max-chunks 5
+    synapt recall search "quality curve" --max-chunks 5
 
     # Progressive search (most recent sessions first)
-    synapt search "harness bug" --max-sessions 3
+    synapt recall search "harness bug" --max-sessions 3
 
     # Search with date filtering
-    synapt search "what errors" --after 2026-02-28 --before 2026-03-01
+    synapt recall search "what errors" --after 2026-02-28 --before 2026-03-01
 
     # Index stats
-    synapt stats
+    synapt recall stats
 
     # Sync transcripts to/from HuggingFace
-    synapt sync push
-    synapt sync pull
-    synapt sync both
+    synapt recall sync push
+    synapt recall sync pull
+    synapt recall sync both
 
     # Install global hooks (SessionStart, SessionEnd, PreCompact)
-    synapt install-hook
+    synapt recall install-hook
 
     # Hook-triggered rebuild (called by PreCompact hook)
-    synapt rebuild
-    synapt rebuild --sync
+    synapt recall rebuild
+    synapt recall rebuild --sync
 """
 
 from __future__ import annotations
@@ -2009,7 +2009,7 @@ def cmd_search(args: argparse.Namespace) -> None:
         and not is_sharded(index_dir)
     ):
         print(f"Error: no index found at {index_dir}", file=sys.stderr)
-        print("Run 'synapt build' or 'synapt setup' first.", file=sys.stderr)
+        print("Run 'synapt recall build' or 'synapt recall setup' first.", file=sys.stderr)
         sys.exit(1)
 
     # Resolve max_tokens: CLI flag → config → default (500 for CLI)
@@ -2544,7 +2544,7 @@ def cmd_sessions(args: argparse.Namespace) -> None:
         and not is_sharded(index_dir)
     ):
         print(f"Error: no index found at {index_dir}", file=sys.stderr)
-        print("Run 'synapt build' or 'synapt setup' first.", file=sys.stderr)
+        print("Run 'synapt recall build' or 'synapt recall setup' first.", file=sys.stderr)
         sys.exit(1)
 
     from synapt.recall.resume import load_resume_index
@@ -4976,12 +4976,12 @@ def _setup_not_done_lines(mcp_done: bool, hooks_done: bool) -> list[str]:
     if not mcp_done:
         lines.append(
             "Not done: MCP registration with Claude Code (edits Claude Code's MCP config). "
-            "To do it, run in a terminal: synapt setup --register-mcp"
+            "To do it, run in a terminal: synapt recall setup --register-mcp"
         )
     if not hooks_done:
         lines.append(
             "Not done: the three global hooks in ~/.claude/settings.json. "
-            "To do it, run in a terminal: synapt setup --install-hooks (or call recall_setup(install_hooks=True))"
+            "To do it, run in a terminal: synapt recall setup --install-hooks (or call recall_setup(install_hooks=True))"
         )
     return lines
 
@@ -5137,7 +5137,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         exe = _synapt_executable()
         if exe is None:
             print("  Warning: no synapt executable found on PATH, so no hook was written.", file=sys.stderr)
-            print("  Hook commands must name an absolute path; install synapt, then run: synapt setup --install-hooks",
+            print("  Hook commands must name an absolute path; install synapt, then run: synapt recall setup --install-hooks",
                   file=sys.stderr)
         else:
             print(f"  Writing 3 hooks to ~/.claude/settings.json; each calls {exe}")
@@ -5145,7 +5145,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
                 installed = _install_global_hooks(exe)
             except HookSettingsError as exc:
                 print(f"  Not written: {exc.path} {exc.reason}. Nothing was changed.", file=sys.stderr)
-                print("  Fix or move that file, then run: synapt setup --install-hooks", file=sys.stderr)
+                print("  Fix or move that file, then run: synapt recall setup --install-hooks", file=sys.stderr)
             else:
                 hooks_done = True
                 if installed:
@@ -5211,7 +5211,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
     repo_id = args.repo or sync.get("repo_id")
     if not repo_id:
         print("Error: no sync target configured.", file=sys.stderr)
-        print("Run 'synapt setup --sync hf:user/repo' first,", file=sys.stderr)
+        print("Run 'synapt recall setup --sync hf:user/repo' first,", file=sys.stderr)
         print("or specify --repo user/repo.", file=sys.stderr)
         sys.exit(1)
 
@@ -5369,7 +5369,7 @@ def cmd_maintain(args: argparse.Namespace) -> None:
     min_chunks = 5
     index_dir = project_data_dir(None) / "index"
     if not index_dir.exists():
-        print(f"No recall index at {index_dir}; run `synapt build` first.")
+        print(f"No recall index at {index_dir}; run `synapt recall build` first.")
         return
 
     from synapt.recall.sharding import is_sharded

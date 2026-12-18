@@ -79,7 +79,7 @@ def test_R11_stats_say_not_built_and_name_the_command_on_a_keyword_only_store(tm
     # loaded WITHOUT embeddings, the way recall_stats loads it: its own flag says "not requested"
     index = TranscriptIndex(chunks, use_embeddings=False, cache_dir=tmp_path, db=db)
     line = _embeddings_line(_stats_for(tmp_path, monkeypatch, index))
-    assert "not built" in line and "0 of 3" in line and "synapt build" in line, line
+    assert "not built" in line and "0 of 3" in line and "synapt recall build" in line, line
 
 
 def test_R11b_stats_count_the_vectors_on_disk(tmp_path, monkeypatch):

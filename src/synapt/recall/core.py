@@ -1344,7 +1344,7 @@ def backfill_knowledge_embeddings(db, provider, limit: int | None = None) -> int
 
 NOT_BUILT_REASON = (
     "Chunk embeddings are not built for this store; search is keyword-only. "
-    "Run `synapt build` (it waits until the embeddings are done) to build them."
+    "Run `synapt recall build` (it waits until the embeddings are done) to build them."
 )
 
 # Chunks embedded per provider call. One name, so the build and its progress
