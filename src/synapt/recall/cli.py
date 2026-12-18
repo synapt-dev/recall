@@ -3,46 +3,46 @@
 
 Usage:
     # One-time setup: build index, register MCP, install hook
-    synapt setup
+    synapt recall setup
 
     # Setup with HuggingFace sync
-    synapt setup --sync hf:user/dataset-name
+    synapt recall setup --sync hf:user/dataset-name
 
     # Build index for current project
-    synapt build
+    synapt recall build
 
     # Build with explicit source
-    synapt build --source ~/.claude/projects/-Users-me-Development-myproject
+    synapt recall build --source ~/.claude/projects/-Users-me-Development-myproject
 
     # Build from ChatGPT export
-    synapt build --chatgpt-archive ~/Downloads/chatgpt-export.zip
+    synapt recall build --chatgpt-archive ~/Downloads/chatgpt-export.zip
 
     # Build from HuggingFace
-    HF_TOKEN=... synapt build --hf user/dataset-name
+    HF_TOKEN=... synapt recall build --hf user/dataset-name
 
     # Search current project's index
-    synapt search "quality curve" --max-chunks 5
+    synapt recall search "quality curve" --max-chunks 5
 
     # Progressive search (most recent sessions first)
-    synapt search "harness bug" --max-sessions 3
+    synapt recall search "harness bug" --max-sessions 3
 
     # Search with date filtering
-    synapt search "what errors" --after 2026-02-28 --before 2026-03-01
+    synapt recall search "what errors" --after 2026-02-28 --before 2026-03-01
 
     # Index stats
-    synapt stats
+    synapt recall stats
 
     # Sync transcripts to/from HuggingFace
-    synapt sync push
-    synapt sync pull
-    synapt sync both
+    synapt recall sync push
+    synapt recall sync pull
+    synapt recall sync both
 
     # Install global hooks (SessionStart, SessionEnd, PreCompact)
-    synapt install-hook
+    synapt recall install-hook
 
     # Hook-triggered rebuild (called by PreCompact hook)
-    synapt rebuild
-    synapt rebuild --sync
+    synapt recall rebuild
+    synapt recall rebuild --sync
 """
 
 from __future__ import annotations
@@ -2009,7 +2009,7 @@ def cmd_search(args: argparse.Namespace) -> None:
         and not is_sharded(index_dir)
     ):
         print(f"Error: no index found at {index_dir}", file=sys.stderr)
-        print("Run 'synapt build' or 'synapt setup' first.", file=sys.stderr)
+        print("Run 'synapt recall build' or 'synapt recall setup' first.", file=sys.stderr)
         sys.exit(1)
 
     # Resolve max_tokens: CLI flag → config → default (500 for CLI)
@@ -2544,7 +2544,7 @@ def cmd_sessions(args: argparse.Namespace) -> None:
         and not is_sharded(index_dir)
     ):
         print(f"Error: no index found at {index_dir}", file=sys.stderr)
-        print("Run 'synapt build' or 'synapt setup' first.", file=sys.stderr)
+        print("Run 'synapt recall build' or 'synapt recall setup' first.", file=sys.stderr)
         sys.exit(1)
 
     from synapt.recall.resume import load_resume_index
