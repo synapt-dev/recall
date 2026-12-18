@@ -4976,12 +4976,12 @@ def _setup_not_done_lines(mcp_done: bool, hooks_done: bool) -> list[str]:
     if not mcp_done:
         lines.append(
             "Not done: MCP registration with Claude Code (edits Claude Code's MCP config). "
-            "To do it, run in a terminal: synapt setup --register-mcp"
+            "To do it, run in a terminal: synapt recall setup --register-mcp"
         )
     if not hooks_done:
         lines.append(
             "Not done: the three global hooks in ~/.claude/settings.json. "
-            "To do it, run in a terminal: synapt setup --install-hooks (or call recall_setup(install_hooks=True))"
+            "To do it, run in a terminal: synapt recall setup --install-hooks (or call recall_setup(install_hooks=True))"
         )
     return lines
 
@@ -5137,7 +5137,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         exe = _synapt_executable()
         if exe is None:
             print("  Warning: no synapt executable found on PATH, so no hook was written.", file=sys.stderr)
-            print("  Hook commands must name an absolute path; install synapt, then run: synapt setup --install-hooks",
+            print("  Hook commands must name an absolute path; install synapt, then run: synapt recall setup --install-hooks",
                   file=sys.stderr)
         else:
             print(f"  Writing 3 hooks to ~/.claude/settings.json; each calls {exe}")
@@ -5145,7 +5145,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
                 installed = _install_global_hooks(exe)
             except HookSettingsError as exc:
                 print(f"  Not written: {exc.path} {exc.reason}. Nothing was changed.", file=sys.stderr)
-                print("  Fix or move that file, then run: synapt setup --install-hooks", file=sys.stderr)
+                print("  Fix or move that file, then run: synapt recall setup --install-hooks", file=sys.stderr)
             else:
                 hooks_done = True
                 if installed:
@@ -5211,7 +5211,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
     repo_id = args.repo or sync.get("repo_id")
     if not repo_id:
         print("Error: no sync target configured.", file=sys.stderr)
-        print("Run 'synapt setup --sync hf:user/repo' first,", file=sys.stderr)
+        print("Run 'synapt recall setup --sync hf:user/repo' first,", file=sys.stderr)
         print("or specify --repo user/repo.", file=sys.stderr)
         sys.exit(1)
 

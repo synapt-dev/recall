@@ -84,7 +84,7 @@ def test_default_setup_writes_nothing_outside_the_project(tmp_path, capsys) -> N
     assert setup.claude_calls() == [], "setup launched the claude program without --register-mcp"
     assert (setup.project / ".gitignore").exists()  # inside the project: still done
     out = capsys.readouterr().out
-    assert "synapt setup --register-mcp" in out and "synapt setup --install-hooks" in out
+    assert "synapt recall setup --register-mcp" in out and "synapt recall setup --install-hooks" in out
     assert "not registered" in out and "not installed" in out
 
 
@@ -208,7 +208,7 @@ def test_no_synapt_on_path_means_no_hook_write(tmp_path, capsys) -> None:
 
     assert not _settings(setup.home).exists()
     err = capsys.readouterr().err
-    assert "no synapt executable found" in err and "synapt setup --install-hooks" in err
+    assert "no synapt executable found" in err and "synapt recall setup --install-hooks" in err
 
 
 def test_a_broken_settings_file_stops_setup_without_a_write(tmp_path, capsys) -> None:
