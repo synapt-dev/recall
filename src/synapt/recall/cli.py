@@ -5076,6 +5076,14 @@ def cmd_setup(args: argparse.Namespace) -> None:
     if not has_transcripts:
         print(f"  No transcripts found yet. Skipping index build.")
         print(f"  Start a Claude Code or Codex session, then run 'synapt init' again to index.")
+        # An empty index, so a first search answers "No results found." instead of "no index found".
+        from synapt.recall.sharding import is_sharded
+        from synapt.recall.storage import RecallDB
+        index_dir = project_index_dir(project)
+        if not is_sharded(index_dir) and not (index_dir / "recall.db").exists():
+            index_dir.mkdir(parents=True, exist_ok=True)
+            RecallDB(index_dir / "recall.db").close()
+            print(f"  Created an empty index at {index_dir}; it fills as you save facts and work.")
     else:
         use_emb = not args.no_embeddings
         if use_emb and not _store_has_embeddings(project):
@@ -5182,6 +5190,8 @@ def cmd_setup(args: argparse.Namespace) -> None:
         print(f"  Index:    {index_dir} ({format_size(total_size)})")
         print(f"  Chunks:   {stats['chunk_count']}")
         print(f"  Sessions: {stats['session_count']}")
+    elif not has_transcripts and (index_dir / "recall.db").exists():
+        print(f"  Index:    {index_dir} (empty; no transcripts yet)")
     else:
         print(f"  Index:    not yet built (no transcripts)")
     print(f"  MCP:      {'registered (scope: ' + scope + ')' if mcp_done else 'not registered'}")
