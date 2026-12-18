@@ -96,7 +96,7 @@ def test_R2_the_state_is_readable_while_the_build_runs(tmp_path):
 def test_R3_no_provider_says_not_built_and_names_the_command(tmp_path):
     db, index = _open(tmp_path, _chunks(3), None)
     assert index._embedding_status == "not built", index._embedding_status
-    assert "synapt build" in index._embedding_reason, index._embedding_reason
+    assert "synapt recall build" in index._embedding_reason, index._embedding_reason
     assert not db.has_embeddings()
 
 
