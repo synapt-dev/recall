@@ -332,3 +332,55 @@ def test_the_build_jobs_cache_drop_runs_on_the_owner_thread(monkeypatch, tmp_pat
     t.join()
     assert receipt["state"] == "completed", receipt
     assert seen and seen[0].startswith("recall-index"), seen
+
+
+def test_a_timeout_raised_inside_the_lookup_is_an_error_not_the_budget_label(store, monkeypatch):
+    """A TimeoutError the lookup itself raises (a socket, a lock, a provider call) is a failure to report. On Python
+    3.11 and later asyncio.TimeoutError is the builtin TimeoutError, so a handler that catches it for the budget also
+    catches this one and tells the caller the budget ran out, with no results and an invitation to ask again."""
+    monkeypatch.setenv("RECALL_QUICK_BUDGET_S", "5")
+
+    def impl(query, semantic_fallback=True, detect_contradictions=True):
+        raise TimeoutError("socket timed out inside the lookup")
+
+    monkeypatch.setattr(srv, "_recall_quick_impl", impl)
+    mcp = _server()
+
+    async def go():
+        t0 = time.monotonic()
+        try:
+            out = _text(await mcp.call_tool("recall_quick", {"query": "x"}))
+            raised = None
+        except Exception as exc:  # noqa: BLE001 - FastMCP wraps the tool's own error
+            out, raised = "", str(exc)
+        await asyncio.sleep(0)  # the done callback that clears the running marker runs on the next loop turn
+        return time.monotonic() - t0, out, raised
+
+    wall, out, raised = asyncio.run(go())
+    assert raised is not None, f"no error came back; the caller was told: {out!r}"
+    assert "socket timed out inside the lookup" in raised, raised
+    assert "PARTIAL" not in raised and "PARTIAL" not in out, (out, raised)
+    assert wall < 1.0, wall  # an error is immediate, not a wait for the budget
+    assert srv._quick_running_since is None  # and the next call is not turned away as 'a lookup is still running'
+
+
+def test_a_slow_lookup_with_no_index_load_still_gets_the_partial_label(store, monkeypatch):
+    """The control for the row above: a lookup that is merely slow, and raises nothing, is the budget's case."""
+    monkeypatch.setenv("RECALL_QUICK_BUDGET_S", "0.3")
+
+    def impl(query, semantic_fallback=True, detect_contradictions=True):
+        time.sleep(1.2)
+        return "late answer"
+
+    monkeypatch.setattr(srv, "_recall_quick_impl", impl)
+    mcp = _server()
+
+    async def go():
+        t0 = time.monotonic()
+        out = _text(await mcp.call_tool("recall_quick", {"query": "x"}))
+        return time.monotonic() - t0, out
+
+    wall, text = asyncio.run(go())
+    assert wall < 0.3 + 0.5, wall
+    assert text.startswith("PARTIAL:"), text
+    assert "a lookup is still running" in text, text

@@ -579,6 +579,11 @@ def _budgeted_quick(fn):
         try:
             return await asyncio.wait_for(asyncio.shield(task), budget)
         except asyncio.TimeoutError:
+            if task.done():
+                # The budget ran out only while the lookup was still going. A finished task means this
+                # TimeoutError is the lookup's own (a socket, a lock, a provider call; on Python 3.11 and later
+                # asyncio.TimeoutError is the builtin), so hand its outcome to the caller as the error it is.
+                return task.result()
             return _partial_label(budget)
 
     return run
