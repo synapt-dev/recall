@@ -504,9 +504,9 @@ def test_cmd_setup_no_transcripts_still_registers_mcp(tmp_path):
         )
         cmd_setup(args)
 
-    # No index should exist (nothing to index)
+    # Nothing to index, so the index is created empty (a first search answers instead of failing)
     index_dir = project_index_dir(project_dir)
-    assert not (index_dir / "recall.db").exists()
+    assert (index_dir / "recall.db").exists()
 
     # MCP registration was still called
     mcp_calls = [c for c in mock_run.call_args_list if "claude" in c[0][0]]
