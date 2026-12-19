@@ -13,6 +13,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 def _env(tmp_path: Path) -> dict[str, str]:
     """An empty HOME, and PYTHONPATH on the tree this test imported, so the child runs the same code as the test."""
@@ -20,14 +22,18 @@ def _env(tmp_path: Path) -> dict[str, str]:
     tree = Path(synapt.recall.__file__).resolve().parents[2]
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
-    return {
+    env = {
         "PYTHONPATH": str(tree),
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(home),
+        "USERPROFILE": str(home),  # Windows reads the home directory from here, not HOME
         "CLAUDE_CONFIG_DIR": str(home / ".claude"),
         "CODEX_HOME": str(home / ".codex"),
         "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     }
+    if "SYSTEMROOT" in os.environ:  # Windows Python cannot start without it
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    return env
 
 
 def _synapt(project: Path, env: dict[str, str], *argv: str) -> subprocess.CompletedProcess:
@@ -84,6 +90,7 @@ def test_control_init_leaves_a_sharded_index_alone(tmp_path):
     assert "Created an empty index" not in ran.stdout, ran.stdout
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="chmod does not make a directory read-only on Windows")
 def test_init_where_the_index_cannot_be_written_still_finishes(tmp_path):
     """A .synapt dir the user cannot write must not turn init's quiet skip into a traceback."""
     project, env = _fresh(tmp_path), _env(tmp_path)
@@ -98,6 +105,19 @@ def test_init_where_the_index_cannot_be_written_still_finishes(tmp_path):
     assert "Traceback" not in ran.stderr, ran.stderr
     assert "Could not create an empty index" in ran.stdout, ran.stdout
     assert "MCP:" in ran.stdout, ran.stdout  # the summary still prints
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="creating a symlink needs extra rights on Windows")
+def test_init_where_the_database_cannot_be_opened_still_finishes(tmp_path):
+    """recall.db a dangling symlink in an existing index dir: the sqlite3.Error arm, not the OSError one."""
+    project, env = _fresh(tmp_path), _env(tmp_path)
+    index = _index(project)
+    index.mkdir(parents=True)
+    (index / "recall.db").symlink_to(tmp_path / "missing" / "recall.db")
+    ran = _synapt(project, env, "init")
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert "Traceback" not in ran.stderr, ran.stderr
+    assert "Could not create an empty index" in ran.stdout, ran.stdout
 
 
 def test_control_init_keeps_an_index_that_already_exists(tmp_path):
