@@ -14,6 +14,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 PYPROJECT="$REPO_ROOT/pyproject.toml"
 INIT_PY="$REPO_ROOT/src/synapt/recall/__init__.py"
+SERVER_JSON="$REPO_ROOT/server.json"
 
 # --- Read current version ---
 CURRENT=$(grep '^version = ' "$PYPROJECT" | head -1 | sed 's/version = "\(.*\)"/\1/')
@@ -65,15 +66,32 @@ echo "  ✓ pyproject.toml"
 sed -i '' "s/__version__ = \"$CURRENT\"/__version__ = \"$NEW\"/" "$INIT_PY"
 echo "  ✓ src/synapt/recall/__init__.py"
 
+# server.json (the MCP registry entry: top-level version and packages[0].version). It holds no copy of the
+# old version we can sed on, so both fields are set by value.
+python3 -I - "$SERVER_JSON" "$NEW" <<'PY'
+import json, sys
+path, new = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as fh:
+    data = json.load(fh)
+data["version"] = new
+data["packages"][0]["version"] = new
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2, ensure_ascii=False)
+    fh.write("\n")
+PY
+echo "  ✓ server.json"
+
 # --- Verify ---
 VERIFY_PYPROJECT=$(grep '^version = ' "$PYPROJECT" | head -1 | sed 's/version = "\(.*\)"/\1/')
 VERIFY_INIT=$(grep '__version__' "$INIT_PY" | sed 's/__version__ = "\(.*\)"/\1/' | tr -d ' ')
+VERIFY_SERVER=$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["version"] if d["version"] == d["packages"][0]["version"] else "mismatch")' "$SERVER_JSON")
 
-if [ "$VERIFY_PYPROJECT" != "$NEW" ] || [ "$VERIFY_INIT" != "$NEW" ]; then
+if [ "$VERIFY_PYPROJECT" != "$NEW" ] || [ "$VERIFY_INIT" != "$NEW" ] || [ "$VERIFY_SERVER" != "$NEW" ]; then
     echo ""
     echo "Error: verification failed!" >&2
     echo "  pyproject.toml: $VERIFY_PYPROJECT" >&2
     echo "  __init__.py:    $VERIFY_INIT" >&2
+    echo "  server.json:    $VERIFY_SERVER" >&2
     exit 1
 fi
 
@@ -81,7 +99,7 @@ echo ""
 echo "Version bumped to $NEW"
 echo ""
 echo "Next steps:"
-echo "  gr add pyproject.toml src/synapt/recall/__init__.py"
+echo "  gr add pyproject.toml src/synapt/recall/__init__.py server.json"
 echo "  gr commit -m \"chore: bump version to $NEW\""
 echo "  git tag v$NEW"
 echo "  gr push -u && git push --tags"
