@@ -84,6 +84,22 @@ def test_control_init_leaves_a_sharded_index_alone(tmp_path):
     assert "Created an empty index" not in ran.stdout, ran.stdout
 
 
+def test_init_where_the_index_cannot_be_written_still_finishes(tmp_path):
+    """A .synapt dir the user cannot write must not turn init's quiet skip into a traceback."""
+    project, env = _fresh(tmp_path), _env(tmp_path)
+    synapt_dir = project / ".synapt"
+    synapt_dir.mkdir()
+    synapt_dir.chmod(0o555)
+    try:
+        ran = _synapt(project, env, "init")
+    finally:
+        synapt_dir.chmod(0o755)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert "Traceback" not in ran.stderr, ran.stderr
+    assert "Could not create an empty index" in ran.stdout, ran.stdout
+    assert "MCP:" in ran.stdout, ran.stdout  # the summary still prints
+
+
 def test_control_init_keeps_an_index_that_already_exists(tmp_path):
     project, env = _fresh(tmp_path), _env(tmp_path)
     assert _synapt(project, env, "init").returncode == 0

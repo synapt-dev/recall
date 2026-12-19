@@ -5081,9 +5081,13 @@ def cmd_setup(args: argparse.Namespace) -> None:
         from synapt.recall.storage import RecallDB
         index_dir = project_index_dir(project)
         if not is_sharded(index_dir) and not (index_dir / "recall.db").exists():
-            index_dir.mkdir(parents=True, exist_ok=True)
-            RecallDB(index_dir / "recall.db").close()
-            print(f"  Created an empty index at {index_dir}; it fills as you save facts and work.")
+            try:
+                index_dir.mkdir(parents=True, exist_ok=True)
+                RecallDB(index_dir / "recall.db").close()
+                print(f"  Created an empty index at {index_dir}; it fills as you save facts and work.")
+            except (OSError, sqlite3.Error) as e:
+                print(f"  Could not create an empty index at {index_dir} ({e}); "
+                      f"run 'synapt recall build' once there are transcripts.")
     else:
         use_emb = not args.no_embeddings
         if use_emb and not _store_has_embeddings(project):
