@@ -1903,7 +1903,7 @@ class TranscriptIndex:
 
         Populates ``_emb_matrix`` / ``_emb_rowids`` from the DB using
         numpy-backed bulk loading, avoiding millions of Python float
-        objects.  Also populates the legacy ``_all_embeddings`` dict
+        objects.  The legacy ``_all_embeddings`` dict is filled only on the no-numpy path
         for any code paths that still reference it, and loads knowledge
         embeddings.
 
@@ -1926,17 +1926,22 @@ class TranscriptIndex:
             matrix, rowids = self._db.get_all_embeddings_numpy()
             self._emb_matrix = matrix
             self._emb_rowids = rowids
-            # Build legacy dict from numpy for backward-compat paths
-            self._all_embeddings = {
-                rowids[i]: matrix[i].tolist()
-                for i in range(len(rowids))
-            } if len(rowids) > 0 else {}
+            # The matrix is the only copy: a dict of Python float lists built from it held about nine times
+            # the matrix's memory (969 MB beside 104 MB at 65k chunks). The dict stays for the no-numpy path.
+            self._all_embeddings = {}
         except Exception:
             # Fallback to the dict loader if numpy is unavailable
             self._all_embeddings = self._db.get_all_embeddings()
             self._emb_matrix = None
             self._emb_rowids = []
         self._knowledge_embeddings = self._db.get_knowledge_embeddings()
+
+    def _has_chunk_embeddings(self) -> bool:
+        """Chunk embeddings are loaded: the numpy matrix with at least one row, or (no numpy, or injected by a
+        test) the legacy dict."""
+        if self._emb_matrix is not None and len(self._emb_rowids) > 0:
+            return True
+        return bool(self._all_embeddings)
 
     def _rerank_candidates(
         self,
@@ -1982,7 +1987,7 @@ class TranscriptIndex:
             return 0
         with phase("cross-session links: load embeddings"):
             self._ensure_embeddings_loaded()
-        if not self._db or not self._all_embeddings:
+        if not self._db or not self._has_chunk_embeddings():
             return 0
         import numpy as np
 
@@ -2958,7 +2963,7 @@ class TranscriptIndex:
         # Unlike the old additive boost (score + sim * 3.0), RRF can surface
         # results that BM25 missed entirely — critical for paraphrased queries.
         self._ensure_embeddings_loaded()
-        if self._embed_provider and self._all_embeddings:
+        if self._embed_provider and self._has_chunk_embeddings():
             try:
                 from synapt.recall.hybrid import (
                     embedding_search, embedding_search_numpy,
@@ -3024,7 +3029,7 @@ class TranscriptIndex:
         # tells an agent to install what it already has (measured: the line told an agent to install what it already has).
         has_emb = bool(
             self._embed_provider
-            and (self._all_embeddings or self._knowledge_embeddings)
+            and (self._has_chunk_embeddings() or self._knowledge_embeddings)
         )
         top = self._apply_threshold_with_diagnostics(
             top, threshold_ratio, "fts_global",
@@ -3473,7 +3478,7 @@ class TranscriptIndex:
         # recall, surfacing paraphrased matches from any session even when
         # max_sessions limits the BM25 search window.
         self._ensure_embeddings_loaded()
-        if self._embed_provider and self._all_embeddings:
+        if self._embed_provider and self._has_chunk_embeddings():
             try:
                 from synapt.recall.hybrid import (
                     embedding_search, embedding_search_numpy,
