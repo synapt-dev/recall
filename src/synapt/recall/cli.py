@@ -1601,7 +1601,7 @@ def _archive_and_build_locked(
         logger.debug("Knowledge dedup failed: %s", exc)
 
     # Build cross-session links (pre-computed nearest neighbors across sessions)
-    if use_embeddings and final_index._all_embeddings:
+    if use_embeddings and final_index._has_chunk_embeddings():
         try:
             n_links = final_index.build_cross_session_links()
             if n_links:

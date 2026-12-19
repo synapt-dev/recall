@@ -64,6 +64,14 @@ def _open(tmp_path, chunks, provider, use_embeddings=True):
     return db, index
 
 
+def _loaded(index):
+    """The chunk vectors the index has loaded, {rowid: vector}: the numpy matrix when it loaded, else the dict
+    (the no-numpy path). The index no longer keeps both."""
+    if index._emb_matrix is not None:
+        return {r: index._emb_matrix[i].tolist() for i, r in enumerate(index._emb_rowids)}
+    return dict(index._all_embeddings)
+
+
 def _join(index, secs=15):
     thread = getattr(index, "_embedding_build_thread", None)
     assert thread is not None, "no chunk-embedding build was started"
@@ -141,12 +149,12 @@ def test_R7_a_search_that_ran_before_the_build_ended_sees_the_vectors_after_it(t
     assert started.wait(15)
     with patch(_PROVIDER, return_value=_Provider()):
         index.lookup("deployment pipeline", max_chunks=3, max_tokens=500)  # a search DURING the build
-    assert not index._all_embeddings, "nothing is built yet, so nothing is loaded"
+    assert not _loaded(index), "nothing is built yet, so nothing is loaded"
     gate.set()
     _join(index)
     with patch(_PROVIDER, return_value=_Provider()):
         index.lookup("answer about the pipeline", max_chunks=3, max_tokens=500)  # a different query, same index: the query cache would otherwise answer
-    assert len(index._all_embeddings) == 3, len(index._all_embeddings)
+    assert len(_loaded(index)) == 3, len(_loaded(index))
 
 
 def test_R7b_the_same_handoff_through_the_stale_hash_build_that_exists_today(tmp_path):
@@ -159,13 +167,13 @@ def test_R7b_the_same_handoff_through_the_stale_hash_build_that_exists_today(tmp
         index = TranscriptIndex(chunks, use_embeddings=True, cache_dir=tmp_path, db=db)
         assert started.wait(15), "the stale-hash rebuild never started"
         index.lookup("deployment pipeline", max_chunks=3, max_tokens=500)  # loads the OLD matrix
-    old = [v[0] for v in index._all_embeddings.values()]
+    old = [v[0] for v in _loaded(index).values()]
     assert old == [0.5, 0.5, 0.5], old
     gate.set()
     _join(index)
     with patch(_PROVIDER, return_value=_Provider()):
         index.lookup("answer about the pipeline", max_chunks=3, max_tokens=500)
-    new = [v[0] for v in index._all_embeddings.values()]
+    new = [v[0] for v in _loaded(index).values()]
     assert 0.5 not in new, new
 
 
@@ -322,12 +330,12 @@ def test_R7c_the_same_query_asked_during_the_build_and_after_it_is_answered_afre
     assert started.wait(15)
     with patch(_PROVIDER, return_value=_Provider()):
         index.lookup("deployment pipeline", max_chunks=3, max_tokens=500)  # asked DURING the build: keyword-only
-    assert not index._all_embeddings
+    assert not _loaded(index)
     gate.set()
     _join(index)
     with patch(_PROVIDER, return_value=_Provider()):
         index.lookup("deployment pipeline", max_chunks=3, max_tokens=500)  # the SAME question, after the build
-    assert len(index._all_embeddings) == 3, "the repeat was answered from the cache, so the vectors never loaded"
+    assert len(_loaded(index)) == 3, "the repeat was answered from the cache, so the vectors never loaded"
 
 
 def _idle_server_state(monkeypatch, cached):
