@@ -189,8 +189,9 @@ _reload_requested: bool = False
 
 def _note_own_write() -> None:
     """This server wrote new content to its store (a save, a build, a journal entry): the next read reloads."""
-    global _reload_requested
+    global _reload_requested, _write_generation
     _reload_requested = True
+    _write_generation += 1  # a late recall_quick answer from before this write is no longer served
 
 
 def _index_cache_stamp(index_dir: Path) -> tuple[tuple[str, int, int], ...]:
@@ -467,8 +468,24 @@ _index_executor_obj = None
 _index_executor_lock = threading.Lock()
 _index_loading_since: float | None = None   # set around TranscriptIndex.load, read by the budget's label
 _quick_running_since: float | None = None   # set while a recall_quick is on the owner thread
+# question key -> (answer, finished at), for lookups that finished after their caller had the PARTIAL label
+_quick_late: dict = {}
+QUICK_LATE_MAX = 8
+_write_generation = 0  # bumped by _note_own_write; a kept answer is served only within its own generation
 
 DEFAULT_QUICK_BUDGET_S = 2.0
+DEFAULT_QUICK_LATE_KEEP_S = 120.0
+
+
+def _quick_late_keep_seconds() -> float:
+    """``RECALL_QUICK_LATE_KEEP_S``, default 120 s: how long a late answer waits for its question to come back."""
+    raw = os.environ.get("RECALL_QUICK_LATE_KEEP_S", "").strip()
+    if not raw:
+        return DEFAULT_QUICK_LATE_KEEP_S
+    value = float(raw)
+    if not value >= 0 or value == float("inf"):
+        raise ValueError(f"RECALL_QUICK_LATE_KEEP_S must be a non-negative finite number, got {raw!r}")
+    return value
 
 
 def _index_executor():
@@ -557,23 +574,69 @@ def _marks_write(fn, *, read_actions: frozenset = frozenset(), read_flag: str | 
 
 def _budgeted_quick(fn):
     """recall_quick under a call budget: past it, a labelled PARTIAL answer instead of a hang; a second call while
-    one is still running gets that label at once instead of queueing behind it."""
+    one is still running gets that label at once instead of queueing behind it. A lookup that finishes after its
+    caller had the label keeps its answer for the next call asking the same question (up to
+    ``QUICK_LATE_MAX`` questions, each for ``RECALL_QUICK_LATE_KEEP_S``), so a question slower than the budget is answered on its second asking."""
     import asyncio
+    import inspect
 
     owned = _on_index_thread(fn)
+    signature = inspect.signature(fn)
+
+    def _key(args, kwargs):
+        # The same question asked again, whatever the caller left at its default; `fresh` asks for a new
+        # lookup, so it is not part of the question.
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        return tuple(sorted((k, repr(v)) for k, v in bound.arguments.items() if k != "fresh"))
 
     @functools.wraps(fn)
     async def run(*args, **kwargs):
         global _quick_running_since
         budget = _quick_budget_seconds()
+        key = _key(args, kwargs)
+        wants_fresh = bool(signature.bind(*args, **kwargs).arguments.get("fresh", False))
+        now = time.monotonic()
+        keep = _quick_late_keep_seconds()
+        for stale in [k for k, (_a, at, _g) in _quick_late.items() if now - at > keep]:
+            del _quick_late[stale]
+        late = None if wants_fresh else _quick_late.pop(key, None)
+        if late is not None and late[2] != _write_generation:
+            late = None  # this server wrote since that lookup began: run a new one
+        if late is not None:
+            return (
+                f"(Answer from a lookup of this same question that finished {now - late[1]:.0f} s ago, after an "
+                f"earlier call's {budget:g} s budget had passed.)\n" + late[0]
+            )
         if _quick_running_since is not None:
             return _partial_label(budget)
-        _quick_running_since = time.monotonic()
+        started = _quick_running_since = time.monotonic()
+        generation = _write_generation  # read when the lookup starts: a write during it voids its answer
+        caller_left = False
         task = asyncio.ensure_future(owned(*args, **kwargs))
 
-        def _done(_t) -> None:
+        def _done(t) -> None:
             global _quick_running_since
             _quick_running_since = None
+            took = time.monotonic() - started
+            failure = None if t.cancelled() else t.exception()  # reading it also marks it retrieved
+            keeps = caller_left and not t.cancelled() and failure is None and generation == _write_generation
+            if failure is not None and caller_left:
+                # The caller already holds the PARTIAL label, so nobody else will ever see this error.
+                logging.getLogger("synapt.recall").warning(
+                    "recall_quick lookup took %.1f s (budget %g s) and then failed: %r", took, budget, failure,
+                    exc_info=failure,
+                )
+            elif took > budget:
+                logging.getLogger("synapt.recall").warning(
+                    "recall_quick lookup took %.1f s (budget %g s)%s", took, budget,
+                    "; its answer is kept for the next identical call" if keeps else "",
+                )
+            if keeps:
+                _quick_late.pop(key, None)
+                _quick_late[key] = (t.result(), time.monotonic(), generation)
+                while len(_quick_late) > QUICK_LATE_MAX:
+                    del _quick_late[next(iter(_quick_late))]  # the oldest goes first
 
         task.add_done_callback(_done)
         try:
@@ -584,6 +647,7 @@ def _budgeted_quick(fn):
                 # TimeoutError is the lookup's own (a socket, a lock, a provider call; on Python 3.11 and later
                 # asyncio.TimeoutError is the builtin), so hand its outcome to the caller as the error it is.
                 return task.result()
+            caller_left = True
             return _partial_label(budget)
 
     return run
