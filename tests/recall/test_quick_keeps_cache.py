@@ -21,6 +21,13 @@ from synapt.recall.query_freshness import refresh_current_session
 
 from tests.recall.test_query_freshness import _policy, _source, _write_turn
 
+
+@pytest.fixture(autouse=True)
+def _reload_on_every_outside_write(monkeypatch):
+    """These rows test that a foreign commit or checkpoint is DETECTED, so they turn off the 300 s reuse rule
+    (RECALL_RELOAD_MIN_AGE_S=0); the rule has its own rows in test_quick_budget.py."""
+    monkeypatch.setenv("RECALL_RELOAD_MIN_AGE_S", "0")
+
 QUERY = "lanternfish harbour"
 
 

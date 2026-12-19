@@ -153,6 +153,44 @@ _cached_token: tuple | None = None
 # Set while our own caller-tail refresh writes over a cache that matched the store just before it:
 # a read in that window keeps the cached index instead of reloading over our half-taken write.
 _own_refresh_in_flight: bool = False
+# FRESHNESS RULE (reversible): a loaded index is reused while it is younger than
+# RELOAD_MIN_AGE_S, whatever OTHER seats write to the shared store. Why: every seat writes that store all day, and
+# each write used to make every server reload the whole index (about 1 GB) on its next call, 183-210 s under swap;
+# a lookup of the team record minutes old is right far more often than a three-minute wait for the newest line.
+# It reloads at once only when THIS server wrote (its own save, build or journal: _note_own_write) or the caller
+# asks for fresh results (recall_quick fresh=True).
+RELOAD_MIN_AGE_S = 300.0
+# Every registered tool is one of these two, and a test holds the lists equal to what register_tools registers,
+# so a new tool cannot be added without deciding whether it writes the index.
+TOOLS_THAT_WRITE_THE_INDEX = frozenset({
+    "recall_build", "recall_save", "recall_journal", "recall_correct", "recall_contradict", "recall_import",
+    "recall_sync_memory", "recall_enrich", "recall_consolidate", "recall_setup",
+})
+TOOLS_THAT_ONLY_READ_THE_INDEX = frozenset({
+    "recall_search", "recall_quick", "recall_files", "recall_code", "recall_sessions", "recall_resume",
+    "recall_build_status", "recall_export", "recall_stats", "recall_remind", "recall_context", "recall_timeline",
+    "recall_channel", "speak_to_agent", "recall_reload",
+})
+
+
+def _reload_min_age_seconds() -> float:
+    """``RECALL_RELOAD_MIN_AGE_S`` (0 restores reload-on-every-outside-write), default RELOAD_MIN_AGE_S; a value
+    that is not a finite number >= 0 is refused (ValueError)."""
+    raw = os.environ.get("RECALL_RELOAD_MIN_AGE_S", "").strip()
+    if not raw:
+        return RELOAD_MIN_AGE_S
+    value = float(raw)
+    if not value >= 0 or value == float("inf"):
+        raise ValueError(f"RECALL_RELOAD_MIN_AGE_S must be a finite number >= 0, got {raw!r}")
+    return value
+_cached_loaded_at: float | None = None
+_reload_requested: bool = False
+
+
+def _note_own_write() -> None:
+    """This server wrote new content to its store (a save, a build, a journal entry): the next read reloads."""
+    global _reload_requested
+    _reload_requested = True
 
 
 def _index_cache_stamp(index_dir: Path) -> tuple[tuple[str, int, int], ...]:
@@ -275,7 +313,9 @@ def _get_index(use_embeddings: bool = True) -> TranscriptIndex | None:
         use_embeddings: If False, skip embedding model loading for faster
             startup. Use for recall_quick which only needs BM25/knowledge.
     """
-    global _cached_index, _cached_mtime, _cached_dir, _cached_has_embeddings, _cached_token
+    global _cached_index, _cached_mtime, _cached_dir, _cached_has_embeddings, _cached_token, _index_loading_since
+    global _cached_loaded_at, _reload_requested
+    import time as _time
     index_dir = project_index_dir()
 
     stamp = _index_cache_stamp(index_dir)
@@ -287,22 +327,35 @@ def _get_index(use_embeddings: bool = True) -> TranscriptIndex | None:
             _cached_index is None
             or index_dir != _cached_dir
             or (use_embeddings and not _cached_has_embeddings)
-            or (not _own_refresh_in_flight and not _cache_matches(index_dir))
+            or (
+                not _own_refresh_in_flight
+                and not _cache_matches(index_dir)
+                and (
+                    _reload_requested
+                    or _cached_loaded_at is None
+                    or _time.monotonic() - _cached_loaded_at >= _reload_min_age_seconds()
+                )
+            )
         )
         if needs_reload:
             # Close old DB connection before replacing cached index
             if _cached_index is not None and getattr(_cached_index, '_db', None) is not None:
                 with contextlib.suppress(Exception):
                     _cached_index._db.close()
-            import time as _time
             _load_t0 = _time.monotonic()
             logging.getLogger("synapt.recall").info("Loading index from %s ...", index_dir)
-            _cached_index = TranscriptIndex.load(index_dir, use_embeddings=use_embeddings)
+            _index_loading_since = _time.monotonic()
+            try:
+                _cached_index = TranscriptIndex.load(index_dir, use_embeddings=use_embeddings)
+            finally:
+                _index_loading_since = None
             logging.getLogger("synapt.recall").info(
                 "Index loaded: %d chunks in %.1fs",
                 len(_cached_index.chunks), _time.monotonic() - _load_t0,
             )
             _cached_has_embeddings = use_embeddings
+            _cached_loaded_at = _time.monotonic()
+            _reload_requested = False
             _cached_mtime = _adopt_post_load_stamp(stamp, _index_cache_stamp(index_dir))
             _cached_token = _cache_token(_cached_index, at_open=True)
             _cached_dir = index_dir
@@ -401,6 +454,136 @@ def _call_finished() -> None:
         _last_activity = _time.monotonic()
 
 
+# ---------------------------------------------------------------------------
+# ONE OWNER THREAD for the index. Tools used to run on the event loop, so a whole-index
+# load (TranscriptIndex.load, about 1 GB of SQLite read page by page) froze the server for minutes under swap
+# (12-19: recall_quick call_wall 183-210 s, refresh 3-5 s; stack samples showed the loop thread in pread). Every
+# recall tool now runs on this single-worker executor instead. It is ONE thread, not a pool, because the index
+# holds sqlite3 connections and this interpreter's sqlite3.threadsafety is 1: a connection may not cross threads.
+# One thread also means at most one load is in flight, by construction.
+# ---------------------------------------------------------------------------
+
+_index_executor_obj = None
+_index_executor_lock = threading.Lock()
+_index_loading_since: float | None = None   # set around TranscriptIndex.load, read by the budget's label
+_quick_running_since: float | None = None   # set while a recall_quick is on the owner thread
+
+DEFAULT_QUICK_BUDGET_S = 2.0
+
+
+def _index_executor():
+    global _index_executor_obj
+    with _index_executor_lock:
+        if _index_executor_obj is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            _index_executor_obj = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recall-index")
+        return _index_executor_obj
+
+
+def _quick_budget_seconds() -> float:
+    """``RECALL_QUICK_BUDGET_S``, default 2 s; a value that is not a positive finite number is refused (ValueError)."""
+    raw = os.environ.get("RECALL_QUICK_BUDGET_S", "").strip()
+    if not raw:
+        return DEFAULT_QUICK_BUDGET_S
+    value = float(raw)
+    if not value > 0 or value == float("inf"):
+        raise ValueError(f"RECALL_QUICK_BUDGET_S must be a positive finite number, got {raw!r}")
+    return value
+
+
+def _run_on_index_thread(fn, *args):
+    """Run ``fn`` on the index owner thread and wait for it; called from another thread (the build job), never
+    from a tool. On the owner thread itself it runs directly, so it can never wait on itself."""
+    if threading.current_thread().name.startswith("recall-index"):
+        return fn(*args)
+    return _index_executor().submit(fn, *args).result()
+
+
+def _on_index_thread(fn):
+    """An async tool that runs the sync ``fn`` on the index owner thread, so the event loop never blocks on it."""
+    import asyncio
+    import inspect
+
+    if inspect.iscoroutinefunction(fn):
+        return fn
+
+    @functools.wraps(fn)
+    async def run(*args, **kwargs):
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_index_executor(), functools.partial(fn, *args, **kwargs))
+
+    return run
+
+
+def _partial_label(budget: float) -> str:
+    now = time.monotonic()
+    if _index_loading_since is not None:
+        reason = f"the index is loading (started {now - _index_loading_since:.0f} s ago)"
+    elif _quick_running_since is not None:
+        reason = f"a lookup is still running (started {now - _quick_running_since:.0f} s ago)"
+    else:
+        reason = "the lookup is slow"
+    return (
+        f"PARTIAL: recall_quick passed its {budget:g} s budget and has no results yet: {reason}. "
+        "The work goes on in the background; ask again shortly."
+    )
+
+
+def _marks_write(fn, *, read_actions: frozenset = frozenset(), read_flag: str | None = None):
+    """A tool that writes new content to this server's store: after it runs, the next read reloads the index
+    (the freshness rule's own-write trigger). A call whose ``action`` is one of ``read_actions``, or whose
+    ``read_flag`` argument (for example ``dry_run``) is true, writes nothing."""
+
+    import inspect
+
+    sig = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            bound = sig.bind_partial(*args, **kwargs)
+            bound.apply_defaults()  # an omitted action is the function's own default, not a write
+            is_read = bound.arguments.get("action", "") in read_actions or (
+                read_flag is not None and bool(bound.arguments.get(read_flag))
+            )
+            if not is_read:
+                _note_own_write()
+
+    return run
+
+
+def _budgeted_quick(fn):
+    """recall_quick under a call budget: past it, a labelled PARTIAL answer instead of a hang; a second call while
+    one is still running gets that label at once instead of queueing behind it."""
+    import asyncio
+
+    owned = _on_index_thread(fn)
+
+    @functools.wraps(fn)
+    async def run(*args, **kwargs):
+        global _quick_running_since
+        budget = _quick_budget_seconds()
+        if _quick_running_since is not None:
+            return _partial_label(budget)
+        _quick_running_since = time.monotonic()
+        task = asyncio.ensure_future(owned(*args, **kwargs))
+
+        def _done(_t) -> None:
+            global _quick_running_since
+            _quick_running_since = None
+
+        task.add_done_callback(_done)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), budget)
+        except asyncio.TimeoutError:
+            return _partial_label(budget)
+
+    return run
+
+
 def _trim_allocator() -> None:
     """Hand freed heap back to the OS: without it the index's share stayed resident (950 to 539
     MB, against 442 with the trim, measured on Linux)."""
@@ -444,7 +627,8 @@ def _start_idle_release(interval: float) -> threading.Thread:
     def loop() -> None:
         while True:
             _time.sleep(min(interval / 4, 30.0))
-            _release_if_idle(interval)
+            # On the index owner thread: the cached index's connections belong to it (see _index_executor).
+            _index_executor().submit(_release_if_idle, interval).result()
 
     thread = threading.Thread(target=loop, name="synapt-idle-release", daemon=True)
     thread.start()
@@ -971,7 +1155,7 @@ def recall_search(
 
 
 @_memory_op_tap("mem_read")
-def recall_quick(query: str, detect_contradictions: bool = True) -> str:
+def recall_quick(query: str, detect_contradictions: bool = True, fresh: bool = False) -> str:
     """Quick, low-cost memory check. Use this speculatively — when you're
     not sure if past context exists but want to check.
 
@@ -988,7 +1172,13 @@ def recall_quick(query: str, detect_contradictions: bool = True) -> str:
         detect_contradictions: If False, skip co-retrieval contradiction
                                detection, so the search queues no pending
                                contradictions. For background searches.
+        fresh: If True, reload the index first so the answer includes the
+               newest writes. By default an index loaded in the last
+               five minutes is reused (fast); ask fresh right after
+               another agent saved something you need.
     """
+    if fresh:
+        _note_own_write()
     # The tool's contract includes the knowledge-semantic fallback (measured
     # live: a paraphrase query misses keyword-wise and only the embeddings
     # reach the saved fact). The grep-intercept hook calls the same body
@@ -1864,7 +2054,8 @@ def _run_build_job(project: Path, receipt: dict, incremental: bool) -> None:
     finally:
         try:
             try:
-                _invalidate_cache()
+                # The cached index's connections belong to the owner thread; close them there.
+                _run_on_index_thread(_invalidate_cache)
             except Exception as exc:
                 receipt["cache_warning"] = f"{type(exc).__name__}: {exc}"
             finally:
@@ -4620,32 +4811,32 @@ def register_tools(mcp) -> None:
     above), not of this registration step -- the caller must construct a
     ``ValidatingFastMCP`` for that protection to take effect.
     """
-    mcp.tool()(_with_directive_check(recall_search))
-    mcp.tool()(_with_directive_check(recall_quick))
-    mcp.tool()(_with_directive_check(recall_files))
-    mcp.tool()(_with_directive_check(recall_code))
-    mcp.tool()(_with_directive_check(recall_sessions))
-    mcp.tool()(_with_directive_check(recall_resume))
-    mcp.tool()(recall_build)
-    mcp.tool()(recall_build_status)
-    mcp.tool()(recall_setup)
-    mcp.tool()(recall_export)
-    mcp.tool()(recall_import)
-    mcp.tool()(_with_directive_check(recall_stats))
-    mcp.tool()(_with_directive_check(recall_journal))
-    mcp.tool()(_with_directive_check(recall_save))
-    mcp.tool()(recall_sync_memory)
-    mcp.tool()(_with_directive_check(recall_remind))
-    mcp.tool()(recall_enrich)
-    mcp.tool()(recall_consolidate)
-    mcp.tool()(_with_directive_check(recall_contradict))
-    mcp.tool()(_with_directive_check(recall_correct))
-    mcp.tool()(_with_directive_check(recall_context))
-    mcp.tool()(_with_directive_check(recall_timeline))
-    mcp.tool()(_with_directive_check(recall_channel))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_search)))
+    mcp.tool()(_budgeted_quick(_with_directive_check(recall_quick)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_files)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_code)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_sessions)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_resume)))
+    mcp.tool()(_on_index_thread(_marks_write(recall_build)))
+    mcp.tool()(_on_index_thread(recall_build_status))
+    mcp.tool()(_on_index_thread(_marks_write(recall_setup)))
+    mcp.tool()(_on_index_thread(recall_export))
+    mcp.tool()(_on_index_thread(_marks_write(recall_import)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_stats)))
+    mcp.tool()(_on_index_thread(_marks_write(_with_directive_check(recall_journal), read_actions=frozenset({"read", "list", "pending"}))))
+    mcp.tool()(_on_index_thread(_marks_write(_with_directive_check(recall_save))))
+    mcp.tool()(_on_index_thread(_marks_write(recall_sync_memory)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_remind)))
+    mcp.tool()(_on_index_thread(_marks_write(recall_enrich, read_flag="dry_run")))
+    mcp.tool()(_on_index_thread(_marks_write(recall_consolidate, read_flag="dry_run")))
+    mcp.tool()(_on_index_thread(_marks_write(_with_directive_check(recall_contradict), read_actions=frozenset({"list"}))))
+    mcp.tool()(_on_index_thread(_marks_write(_with_directive_check(recall_correct))))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_context)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_timeline)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_channel)))
     from synapt.recall.direct import speak_to_agent
-    mcp.tool()(speak_to_agent)
-    mcp.tool()(recall_reload)
+    mcp.tool()(_on_index_thread(speak_to_agent))
+    mcp.tool()(_on_index_thread(recall_reload))
 
 
 def _sync_claude_memory_source_on_startup() -> None:
