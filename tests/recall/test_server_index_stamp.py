@@ -10,6 +10,16 @@ import time
 
 from synapt.recall.server import _adopt_post_load_stamp
 
+
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _reload_on_every_outside_write(monkeypatch):
+    """These rows test the store stamp itself, so they turn off the 300 s reuse rule (RECALL_RELOAD_MIN_AGE_S=0);
+    the rule has its own rows in test_quick_budget.py."""
+    monkeypatch.setenv("RECALL_RELOAD_MIN_AGE_S", "0")
+
 SERVER = textwrap.dedent(
     """
     import os, sys, time

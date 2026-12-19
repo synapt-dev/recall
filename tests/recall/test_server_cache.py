@@ -5,6 +5,16 @@ from types import SimpleNamespace
 from synapt.recall import server
 
 
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _reload_on_every_outside_write(monkeypatch):
+    """These rows test the store stamp itself, so they turn off the 300 s reuse rule (RECALL_RELOAD_MIN_AGE_S=0);
+    the rule has its own rows in test_quick_budget.py."""
+    monkeypatch.setenv("RECALL_RELOAD_MIN_AGE_S", "0")
+
+
 def test_get_index_reuses_embedding_cache_without_false_missing_index(tmp_path, monkeypatch):
     index_dir = tmp_path / "index"
     index_dir.mkdir()
