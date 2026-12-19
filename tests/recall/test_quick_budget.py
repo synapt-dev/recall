@@ -407,6 +407,15 @@ def _drain():
     srv._index_executor().submit(lambda: None).result()
 
 
+async def _settle(limit=5.0):
+    """Wait for the running lookup itself to finish (its done callback included), not a fixed sleep:
+    a fixed sleep failed on a slow CI runner."""
+    deadline = time.monotonic() + limit
+    while srv._quick_running_since is not None and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert srv._quick_running_since is None, "the lookup did not finish within the limit"
+
+
 def test_a_late_answer_comes_back_to_the_same_question_asked_again(store, monkeypatch, caplog):
     monkeypatch.setenv("RECALL_QUICK_BUDGET_S", "0.2")
     calls = []
@@ -415,7 +424,7 @@ def test_a_late_answer_comes_back_to_the_same_question_asked_again(store, monkey
 
     async def both():
         first = _text(await mcp.call_tool("recall_quick", {"query": "slow question"}))
-        await asyncio.sleep(0.8)  # the lookup finishes while this loop runs, after its caller left
+        await _settle()  # the lookup finishes while this loop runs, after its caller left
         t0 = time.monotonic()
         second = _text(await mcp.call_tool("recall_quick", {"query": "slow question"}))
         return first, second, time.monotonic() - t0
@@ -438,10 +447,10 @@ def test_a_late_answer_is_served_once(store, monkeypatch):
 
     async def three():
         await mcp.call_tool("recall_quick", {"query": "q"})
-        await asyncio.sleep(0.6)
+        await _settle()
         second = _text(await mcp.call_tool("recall_quick", {"query": "q"}))
         third = _text(await mcp.call_tool("recall_quick", {"query": "q"}))
-        await asyncio.sleep(0.5)
+        await _settle()
         return second, third
 
     second, third = asyncio.run(three())
@@ -459,9 +468,9 @@ def test_a_late_answer_is_not_given_to_a_different_question(store, monkeypatch):
 
     async def go():
         await mcp.call_tool("recall_quick", {"query": "first"})
-        await asyncio.sleep(0.6)
+        await _settle()
         other = _text(await mcp.call_tool("recall_quick", {"query": "second"}))
-        await asyncio.sleep(0.5)
+        await _settle()
         back = _text(await mcp.call_tool("recall_quick", {"query": "first"}))
         return other, back
 
@@ -479,9 +488,9 @@ def test_a_fresh_call_does_not_take_the_kept_answer(store, monkeypatch):
 
     async def go():
         await mcp.call_tool("recall_quick", {"query": "q"})
-        await asyncio.sleep(0.6)
+        await _settle()
         out = _text(await mcp.call_tool("recall_quick", {"query": "q", "fresh": True}))
-        await asyncio.sleep(0.5)
+        await _settle()
         return out
 
     out = asyncio.run(go())
@@ -499,9 +508,10 @@ def test_a_kept_answer_expires(store, monkeypatch):
 
     async def go():
         await mcp.call_tool("recall_quick", {"query": "q"})
-        await asyncio.sleep(0.8)   # finished about 0.6 s ago, past the 0.1 s keep
+        await _settle()
+        await asyncio.sleep(0.3)   # now past the 0.1 s keep
         out = _text(await mcp.call_tool("recall_quick", {"query": "q"}))
-        await asyncio.sleep(0.5)
+        await _settle()
         return out
 
     out = asyncio.run(go())
@@ -524,7 +534,7 @@ def test_a_late_failure_is_not_kept(store, monkeypatch):
 
     async def go():
         await mcp.call_tool("recall_quick", {"query": "q"})
-        await asyncio.sleep(0.6)
+        await _settle()
         return dict(srv._quick_late)
 
     assert asyncio.run(go()) == {}
@@ -562,7 +572,10 @@ def test_kept_answers_are_bounded_oldest_first(store, monkeypatch):
     async def go():
         for q in ("a", "b", "c"):
             await mcp.call_tool("recall_quick", {"query": q})
-            await asyncio.sleep(0.25)
+            deadline = time.monotonic() + 5.0  # wait for the lookup itself, not a fixed sleep (slow runners)
+            while srv._quick_running_since is not None and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert srv._quick_running_since is None, q
         return list(k for k in srv._quick_late)
 
     keys = asyncio.run(go())
@@ -578,10 +591,10 @@ def test_a_kept_answer_is_not_served_after_this_servers_own_write(store, monkeyp
 
     async def go():
         await mcp.call_tool("recall_quick", {"query": "q"})
-        await asyncio.sleep(0.6)            # the late answer is kept
+        await _settle()            # the late answer is kept
         srv._note_own_write()
         out = _text(await mcp.call_tool("recall_quick", {"query": "q"}))
-        await asyncio.sleep(0.5)
+        await _settle()
         return out
 
     out = asyncio.run(go())
@@ -600,7 +613,7 @@ def test_a_lookup_spanning_this_servers_own_write_keeps_nothing(store, monkeypat
     async def go():
         await mcp.call_tool("recall_quick", {"query": "q"})   # PARTIAL at 0.2 s, lookup still running
         srv._note_own_write()                                  # the write lands while it runs
-        await asyncio.sleep(0.6)                               # it finishes after the write
+        await _settle()                               # it finishes after the write
         return dict(srv._quick_late)
 
     with caplog.at_level(logging.WARNING, logger="synapt.recall"):
@@ -626,7 +639,7 @@ def _late_outcome(monkeypatch, caplog, raises):
 
     async def go():
         first = _text(await mcp.call_tool("recall_quick", {"query": "q"}))
-        await asyncio.sleep(0.6)
+        await _settle()
         return first
 
     with caplog.at_level(logging.DEBUG, logger="synapt.recall"):
