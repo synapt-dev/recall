@@ -3430,7 +3430,34 @@ def recall_correct(
         )
         kn_path = append_node(node)
 
-        # Step 3: Sync to DB so the node is immediately searchable
+        # Step 3: Supersede any matching wrong knowledge node. It runs BEFORE the sync below, which copies
+        # knowledge.jsonl into the search index: run after it, the old node stayed active in the index
+        # while this call reported it superseded.
+        supersede_note = ""
+        try:
+            from synapt.recall.knowledge import read_nodes, update_node
+            existing = read_nodes(kn_path, status="active")
+            for existing_node in existing:
+                if existing_node.id == node.id:
+                    continue
+                # Check if existing node matches the wrong answer
+                # Require minimum length to avoid overly broad substring matches
+                if len(wrong_answer) >= 5 and wrong_answer.lower() in existing_node.content.lower():
+                    update_node(
+                        existing_node.id,
+                        {
+                            "status": "contradicted",
+                            "superseded_by": node.id,
+                            "contradiction_note": f"Corrected by user: {correct_answer}",
+                        },
+                        kn_path,
+                    )
+                    supersede_note = f"\n  Superseded old node: {existing_node.content[:60]}"
+                    break
+        except Exception:
+            pass
+
+        # Step 4: Sync to DB so the new node, and the superseded one, are searchable as they now stand
         try:
             from synapt.recall.consolidate import _sync_knowledge_to_db
             from synapt.recall.core import project_index_dir
@@ -3456,31 +3483,6 @@ def recall_correct(
             synced = "  Synced to search index."
         except Exception:
             synced = "  (Will sync on next consolidation.)"
-
-        # Step 4: Search for and supersede any matching wrong knowledge node
-        supersede_note = ""
-        try:
-            from synapt.recall.knowledge import read_nodes, update_node
-            existing = read_nodes(kn_path, status="active")
-            for existing_node in existing:
-                if existing_node.id == node.id:
-                    continue
-                # Check if existing node matches the wrong answer
-                # Require minimum length to avoid overly broad substring matches
-                if len(wrong_answer) >= 5 and wrong_answer.lower() in existing_node.content.lower():
-                    update_node(
-                        existing_node.id,
-                        {
-                            "status": "contradicted",
-                            "superseded_by": node.id,
-                            "contradiction_note": f"Corrected by user: {correct_answer}",
-                        },
-                        kn_path,
-                    )
-                    supersede_note = f"\n  Superseded old node: {existing_node.content[:60]}"
-                    break
-        except Exception:
-            pass
 
         return (
             f"Correction captured:\n"

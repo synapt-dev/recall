@@ -120,3 +120,49 @@ def test_recall_correct_refuses_to_claim_sync_when_no_store_exists(tmp_path, mon
     knowledge_jsonl = root / ".synapt" / "recall" / "knowledge.jsonl"
     jsonl_nodes = read_nodes(knowledge_jsonl)
     assert len(jsonl_nodes) == 1
+
+
+def test_recall_correct_supersede_reaches_the_db_table(tmp_path, monkeypatch):
+    """When recall_correct supersedes an active node holding the wrong answer, the search index must show
+    that node contradicted with superseded_by set, not only knowledge.jsonl. The supersede used to run after
+    the sync, so the index kept the old node active while the call printed "Superseded old node"."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(root))
+    monkeypatch.delenv("GRIPSPACE_ROOT", raising=False)
+
+    index_dir = root / ".synapt" / "recall" / "index"
+    RecallDB(live_store_path(index_dir)).close()
+
+    from synapt.recall import server
+    from synapt.recall.knowledge import KnowledgeNode, append_node
+    from synapt.recall.consolidate import _sync_knowledge_to_db
+
+    old = KnowledgeNode.create(content="the widget config is 17", category="fact", confidence=0.6)
+    kn_path = append_node(old)
+    _sync_knowledge_to_db(None, kn_path)
+    db = RecallDB(live_store_path(index_dir))
+    try:
+        assert db.get_knowledge_node(old.id)["status"] == "active", "fixture: the old node starts active in the index"
+    finally:
+        db.close()
+
+    result = server.recall_correct(
+        question="what is the widget config",
+        wrong_answer="the widget config is 17",
+        correct_answer="the widget config is 42",
+        category="fact",
+    )
+    assert "Superseded old node" in result, result
+    assert "Synced to search index." in result, result
+
+    new_ids = [n.id for n in read_nodes(kn_path) if n.id != old.id]
+    assert len(new_ids) == 1
+    db = RecallDB(live_store_path(index_dir))
+    try:
+        row = db.get_knowledge_node(old.id)
+    finally:
+        db.close()
+    assert row["status"] == "contradicted", row["status"]
+    assert row["superseded_by"] == new_ids[0], row.get("superseded_by")
