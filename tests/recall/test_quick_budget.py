@@ -33,10 +33,11 @@ class _FakeIndex:
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     """A stand-in store: a stamp a test can move, and a load that is slow and counted."""
-    state = {"stamp": 1, "loads": 0, "load_s": 0.0}
+    state = {"stamp": 1, "loads": 0, "load_s": 0.0, "data": tmp_path}
     srv._index_executor().submit(lambda: None).result()  # a slow load left by an earlier row finishes first
     monkeypatch.delenv("RECALL_RELOAD_MIN_AGE_S", raising=False)
     monkeypatch.setattr(srv, "project_index_dir", lambda *a, **k: tmp_path)
+    monkeypatch.setattr(srv, "project_data_dir", lambda *a, **k: tmp_path)  # the slow-lookup record lands here
     monkeypatch.setattr(srv, "_index_cache_stamp", lambda d: (("index.db", 1, state["stamp"]),))
     monkeypatch.setattr(srv, "_held_dbs", lambda idx: [])
     monkeypatch.setattr(srv, "_cache_token", lambda *a, **k: None)
@@ -678,3 +679,58 @@ def test_a_late_answer_is_kept_long_enough_for_a_slow_lookup():
     from synapt.recall import server as srv
 
     assert srv.DEFAULT_QUICK_LATE_KEEP_S >= 600
+
+
+def _slow_record(state):
+    path = state["data"] / "logs" / srv.SLOW_LOOKUP_LOG
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def test_a_late_success_leaves_a_record_a_person_can_read(store, monkeypatch, caplog):
+    """The warning alone reached no log anyone reads (an MCP client keeps a server's stderr only around
+    connection), so a lookup past its budget also appends one line to the recall data dir."""
+    _first, _texts = _late_outcome(monkeypatch, caplog, raises=False)
+    lines = _slow_record(store)
+    assert len(lines) == 1, lines
+    assert "outcome=kept" in lines[0] and "budget=0.2s" in lines[0] and " q=" in lines[0], lines[0]
+    assert float(lines[0].split("took=")[1].split("s")[0]) >= 0.2, lines[0]
+
+
+def test_a_late_failure_leaves_a_failed_record(store, monkeypatch, caplog):
+    _first, _texts = _late_outcome(monkeypatch, caplog, raises=True)
+    lines = _slow_record(store)
+    assert len(lines) == 1 and "outcome=failed" in lines[0], lines
+
+
+def test_the_record_never_carries_the_question(store, monkeypatch):
+    monkeypatch.setenv("RECALL_QUICK_BUDGET_S", "0.2")
+    monkeypatch.setattr(srv, "_recall_quick_impl", _slow_impl(0.4, []))
+    mcp = _server()
+
+    async def go():
+        await mcp.call_tool("recall_quick", {"query": "harbourmaster salary negotiation"})
+        await _settle()
+
+    asyncio.run(go())
+    text = "\n".join(_slow_record(store))
+    assert "outcome=kept" in text, text
+    assert "harbourmaster" not in text and "salary" not in text, text
+
+
+def test_an_answer_inside_the_budget_leaves_no_record(store, monkeypatch):
+    """The control: a lookup inside its budget writes nothing."""
+    monkeypatch.setenv("RECALL_QUICK_BUDGET_S", "2")
+    monkeypatch.setattr(srv, "_recall_quick_impl", _slow_impl(0.05, []))
+    _ask(_server(), {"query": "q"})
+    _drain()
+    assert _slow_record(store) == []
+
+
+def test_a_record_that_cannot_be_written_does_not_disturb_the_lookup(store, monkeypatch, caplog):
+    def no_dir(*a, **k):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(srv, "project_data_dir", no_dir)
+    first, _texts = _late_outcome(monkeypatch, caplog, raises=False)
+    assert first.startswith("PARTIAL:"), first
+    assert len(srv._quick_late) == 1  # the answer is still kept

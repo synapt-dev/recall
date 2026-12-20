@@ -477,6 +477,31 @@ DEFAULT_QUICK_BUDGET_S = 2.0
 DEFAULT_QUICK_LATE_KEEP_S = 600.0
 
 
+SLOW_LOOKUP_LOG = "slow-lookups.log"
+
+
+def _record_slow_lookup(took: float, budget: float, outcome: str, key: object) -> None:
+    """Append one line for a recall_quick lookup that ran past its budget to ``<recall data dir>/logs/``.
+
+    The server sets up no logging handler, and an MCP client keeps a server's stderr only around connection
+    (measured 2026-12-19: a live slow lookup left no line in any log a person reads), so the warning alone
+    reached nobody. The line carries the time, the duration, the budget, what became of the answer, and a
+    short hash of the question so repeats can be matched; never the question text. A failure to write is
+    swallowed: this record must never disturb a lookup.
+    """
+    try:
+        import hashlib
+
+        qhash = hashlib.sha256(repr(key).encode("utf-8", "replace")).hexdigest()[:12]
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        logs = project_data_dir() / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        with open(logs / SLOW_LOOKUP_LOG, "a", encoding="utf-8") as handle:
+            handle.write(f"{stamp} took={took:.1f}s budget={budget:g}s outcome={outcome} q={qhash}\n")
+    except Exception:  # pragma: no cover - the record never disturbs a lookup
+        logging.getLogger("synapt.recall").debug("slow-lookup record failed", exc_info=True)
+
+
 def _quick_late_keep_seconds() -> float:
     """``RECALL_QUICK_LATE_KEEP_S``, default 600 s: how long a late answer waits for its question to come back (a lookup that itself takes about 105 s left only seconds of a 120 s window, measured live 2026-12-19)."""
     raw = os.environ.get("RECALL_QUICK_LATE_KEEP_S", "").strip()
@@ -621,6 +646,10 @@ def _budgeted_quick(fn):
             took = time.monotonic() - started
             failure = None if t.cancelled() else t.exception()  # reading it also marks it retrieved
             keeps = caller_left and not t.cancelled() and failure is None and generation == _write_generation
+            if took > budget or (failure is not None and caller_left):
+                _record_slow_lookup(
+                    took, budget, "failed" if failure is not None else ("kept" if keeps else "answered"), key,
+                )
             if failure is not None and caller_left:
                 # The caller already holds the PARTIAL label, so nobody else will ever see this error.
                 logging.getLogger("synapt.recall").warning(
