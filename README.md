@@ -50,27 +50,32 @@ Agent skill files for repository-native use live in:
 For the default Claude Code path:
 
 ```bash
-uv tool install "synapt[all]"
+uv tool install synapt
 claude mcp add synapt -- synapt server
 synapt init
 ```
 
-No uv? `pipx install "synapt[all]"` works the same way. A plain `pip install` outside a virtualenv is refused by current Debian-family Pythons (`externally-managed-environment`, PEP 668).
+No uv? `pipx install synapt` works the same way. A plain `pip install` outside a virtualenv is refused by current Debian-family Pythons (`externally-managed-environment`, PEP 668).
 
 That gives you:
 - a project-local `.synapt/` memory store
 - indexed Claude Code and Codex transcripts
+- keyword search over both
+
+The base install is small (about 40 MB in our test) and its search is keyword-only.
+
+**Optional second step, semantic search:** `uv tool install "synapt[all]"` adds the embedding provider, the integrations and the code index. It is several GB: the closest install we measured, the `full-runtime` extra (which `all` includes), was about 6 GB and eight minutes on a CPU-only Linux box, much of it GPU packages (torch, nvidia), and `all` adds more. In that test it fell back to keyword search without saying why. We are fixing that; until then, start with the base install.
 
 `synapt init` changes nothing outside the project. To also write the Claude hooks for automatic archive and build, run `synapt init --install-hooks`; the `claude mcp add` line above is the MCP registration, and `synapt init --register-mcp` runs it for you.
 
 ### If you are an AI agent setting this up
 
 ```bash
-uv tool install "synapt[all]"   # full install: embedding provider, integrations, code index (several GB)
+uv tool install synapt      # small; keyword search
 synapt init                 # run once, in the project root
 ```
 
-(`uv tool install synapt` alone is small, but its search is keyword-only.)
+(`uv tool install "synapt[all]"` adds the embedding provider, integrations and code index; it is several GB.)
 Start the MCP server with `synapt server` (stdio). Then:
 
 | When | Call |
@@ -103,7 +108,7 @@ A fresh project has an empty index until the first save; that is normal.
 Recommended:
 
 ```bash
-uv tool install "synapt[all]"
+uv tool install synapt
 claude mcp add synapt -- synapt server
 synapt init
 ```
@@ -113,7 +118,7 @@ synapt init
 Install:
 
 ```bash
-uv tool install "synapt[all]"
+uv tool install synapt
 ```
 
 Add to `~/.codex/config.toml`:
@@ -402,7 +407,7 @@ Every `create`, `view`, `str_replace`, and `search` call now goes through recall
 For MCP-based recall (search, journals, channels, 20+ tools):
 
 ```bash
-uv tool install "synapt[all]"
+uv tool install synapt
 claude mcp add synapt -- synapt server
 synapt init
 ```
@@ -430,7 +435,7 @@ for the marketplace and plugin consent, then keeps the plugin updated.
 Install synapt and register the MCP server:
 
 ```bash
-uv tool install "synapt[all]"
+uv tool install synapt
 ```
 
 Add to `~/.codex/config.toml`:
