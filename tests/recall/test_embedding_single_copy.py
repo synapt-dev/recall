@@ -159,3 +159,47 @@ def test_semantic_search_is_reported_available_on_the_matrix_alone(index_parts):
         index.lookup("harbour", max_chunks=3)
     assert index._all_embeddings == {}
     assert seen and seen[0] is True, seen
+
+
+def test_one_bad_vector_is_skipped_not_a_fall_to_the_dict(index_parts, caplog):
+    """A stored vector of the wrong size used to make the numpy load raise, and the fallback then held every
+    vector as Python float lists. Now that row is skipped and said so; the rest load as the matrix."""
+    import logging
+
+    db, chunks = index_parts
+    db._conn.execute("UPDATE chunks SET embedding = ? WHERE rowid = 3", (b"\x00" * 12,))
+    db._conn.commit()
+    index = _index(db, chunks)
+    with caplog.at_level(logging.WARNING, logger="synapt.recall.storage"):
+        index._ensure_embeddings_loaded()
+    assert index._emb_matrix is not None and index._emb_matrix.shape == (N - 1, EMBEDDING_DIM)
+    assert 3 not in index._emb_rowids
+    assert index._all_embeddings == {}
+    assert any("skipped 1 chunk embedding" in r.getMessage() for r in caplog.records), caplog.records
+
+
+def test_any_other_numpy_load_failure_falls_back_and_says_so(index_parts, caplog):
+    """The dict fallback stays for safety, but a failure that is not a missing numpy is now logged."""
+    import logging
+
+    db, chunks = index_parts
+    index = _index(db, chunks)
+    with patch.object(db, "get_all_embeddings_numpy", side_effect=RuntimeError("disk said no")):
+        with caplog.at_level(logging.WARNING, logger="synapt.recall"):
+            index._ensure_embeddings_loaded()
+    assert index._emb_matrix is None and len(index._all_embeddings) == N
+    assert any("numpy embedding load failed" in r.getMessage() and "disk said no" in r.getMessage()
+               for r in caplog.records), caplog.records
+
+
+def test_a_missing_numpy_falls_back_quietly(index_parts, caplog):
+    """The control: no numpy is the expected case for the dict path, so it logs nothing."""
+    import logging
+
+    db, chunks = index_parts
+    index = _index(db, chunks)
+    with patch.object(db, "get_all_embeddings_numpy", side_effect=ImportError("no numpy")):
+        with caplog.at_level(logging.WARNING, logger="synapt.recall"):
+            index._ensure_embeddings_loaded()
+    assert len(index._all_embeddings) == N
+    assert not any("numpy embedding load failed" in r.getMessage() for r in caplog.records)

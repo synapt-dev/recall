@@ -3277,9 +3277,18 @@ class RecallDB:
         if not rows:
             return np.empty((0, EMBEDDING_DIM), dtype=np.float32), []
 
-        rowids = [r[0] for r in rows]
-        matrix = np.empty((len(rows), EMBEDDING_DIM), dtype=np.float32)
-        for i, r in enumerate(rows):
+        # A row whose blob is not exactly one EMBEDDING_DIM float32 vector is skipped, as the dict loader
+        # skips a row struct cannot unpack. It used to raise here, and the caller's fallback then loaded
+        # every vector as Python float lists (about nine times the memory) with nothing said.
+        width = EMBEDDING_DIM * 4
+        good = [r for r in rows if r[1] is not None and len(r[1]) == width]
+        if len(good) != len(rows):
+            logger.warning(
+                "skipped %d chunk embedding(s) whose stored size is not %d bytes", len(rows) - len(good), width,
+            )
+        rowids = [r[0] for r in good]
+        matrix = np.empty((len(good), EMBEDDING_DIM), dtype=np.float32)
+        for i, r in enumerate(good):
             matrix[i] = np.frombuffer(r[1], dtype=np.float32)
         return matrix, rowids
 
