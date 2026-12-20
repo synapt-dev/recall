@@ -670,3 +670,11 @@ def test_a_late_success_is_logged_as_kept(store, monkeypatch, caplog):
     _first, texts = _late_outcome(monkeypatch, caplog, raises=False)
     assert any("kept for the next identical call" in t for t in texts), texts
     assert len(srv._quick_late) == 1
+
+
+def test_a_late_answer_is_kept_long_enough_for_a_slow_lookup():
+    """A live lookup took about 105 s and its answer was read back 117 s after it finished, 3 s inside the old
+    120 s window. The default must leave a slow question's second asking several minutes."""
+    from synapt.recall import server as srv
+
+    assert srv.DEFAULT_QUICK_LATE_KEEP_S >= 600

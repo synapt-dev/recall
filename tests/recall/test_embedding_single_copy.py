@@ -110,3 +110,52 @@ def test_semantic_search_runs_on_the_matrix_alone_in_a_session_limited_lookup(in
         index.lookup("harbour", max_chunks=3, max_sessions=2)
     assert numpy_search.call_count >= 1
     assert index._all_embeddings == {}
+
+
+@pytest.fixture
+def two_session_parts(tmp_path):
+    """Chunks in two sessions with identical vectors, so every chunk has a cross-session neighbour at similarity 1."""
+    from synapt.recall.core import TranscriptChunk, TranscriptIndex
+
+    db = RecallDB(Path(tmp_path) / "recall.db")
+    chunks = [
+        TranscriptChunk(
+            id=f"s{i % 2}:t{i}", session_id=f"s{i % 2}", timestamp=f"2026-01-0{1 + i % 2}T00:{i:02d}:00Z",
+            turn_index=i, user_text=f"note {i} about the harbour", assistant_text=f"reply {i}",
+            tools_used=[], files_touched=[],
+        )
+        for i in range(4)
+    ]
+    db.save_chunks(chunks)
+    db.save_embeddings({r: _emb(1.0) for r in range(1, 5)})
+    db.set_metadata("embedding_hash", TranscriptIndex(chunks, db=db, use_embeddings=False)._content_hash())
+    yield db, chunks
+    db.close()
+
+
+def test_cross_session_links_run_on_the_matrix_alone(two_session_parts):
+    """The cross-links gate reads the matrix: with no dict, links are still built."""
+    db, chunks = two_session_parts
+    index = _index(db, chunks)
+    index._ensure_embeddings_loaded()
+    assert index._all_embeddings == {} and index._emb_matrix is not None
+    assert index.build_cross_session_links() > 0
+
+
+def test_semantic_search_is_reported_available_on_the_matrix_alone(index_parts):
+    """The has_emb flag reads the matrix: with no dict, a lookup does not report semantic search as unavailable."""
+    from synapt.recall.core import TranscriptIndex
+
+    db, chunks = index_parts
+    index = _index(db, chunks)
+    seen = []
+    real = TranscriptIndex._apply_threshold_with_diagnostics
+
+    def spy(self, *args, **kwargs):
+        seen.append(kwargs.get("embeddings_available"))
+        return real(self, *args, **kwargs)
+
+    with patch.object(TranscriptIndex, "_apply_threshold_with_diagnostics", spy):
+        index.lookup("harbour", max_chunks=3)
+    assert index._all_embeddings == {}
+    assert seen and seen[0] is True, seen
