@@ -684,5 +684,14 @@ def dedup_knowledge_nodes(
                 f.write(json.dumps(node.to_dict()) + "\n")
             f.flush()
         tmp.replace(kn_path)
+        # The rewrite above changed node statuses and the survivor's sources in
+        # the jsonl only. Search and quick read the DB, so without this a
+        # merged duplicate stays active there (and is served beside its
+        # survivor) until some later sync. Finish the job in both stores, as
+        # forget and retract do. The sync catches failures while writing the
+        # DB; resolving the store can raise, as it already can earlier in this
+        # function, which resolves the same root.
+        from synapt.recall.consolidate import _sync_knowledge_to_db
+        _sync_knowledge_to_db(project_dir, kn_path)
 
     return len(merges)
