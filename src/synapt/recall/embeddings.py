@@ -37,6 +37,28 @@ from synapt.recall.vector_math import cosine_similarity  # noqa: F401
 _DEVICES = ("cpu", "mps", "cuda")
 _process_default_device: str | None = None
 
+# A failed model load is remembered this long (RECALL_EMBED_RETRY_S). Without it every embed() ran the whole load
+# again, and with no network and no cached weights that is a network attempt per lookup (the first such lookup
+# took 131 s on a box, measured once). 600 s is the embed child's own idle exit, so a quiet child starts clean anyway.
+DEFAULT_RETRY_S = 600.0
+_clock = __import__("time").monotonic  # a test seam
+
+
+class EmbeddingUnavailable(RuntimeError):
+    """The model failed to load recently and is not retried until the bound passes; callers fall back to keywords."""
+
+
+def _retry_seconds() -> float:
+    """The bound from ``RECALL_EMBED_RETRY_S``; missing is the default, anything not a positive finite number is a
+    ValueError, never read as "retry now" or "never retry"."""
+    raw = os.environ.get("RECALL_EMBED_RETRY_S", "").strip()
+    if not raw:
+        return DEFAULT_RETRY_S
+    value = float(raw)
+    if not value > 0 or value == float("inf"):
+        raise ValueError(f"RECALL_EMBED_RETRY_S must be a positive finite number, got {raw!r}")
+    return value
+
 
 def set_process_default_device(device: str) -> None:
     """Make `device` this process's default, below SYNAPT_EMBED_DEVICE.
@@ -145,9 +167,35 @@ class LocalEmbeddings(EmbeddingProvider):
         self._device = device
         self._model = None
         self._dim_cached: int | None = None
+        self._failed_at: float | None = None
+        self._failed_reason = ""
 
     def _ensure_model(self) -> None:
-        """Load the model on first use, not at init time."""
+        """Load the model on first use, not at init time.
+
+        A load that raises is remembered for ``_retry_seconds()``: within that bound this raises EmbeddingUnavailable
+        at once instead of loading again, and the failure is logged once, here, not once per call.
+        """
+        if self._model is not None:
+            return
+        if self._failed_at is not None:
+            age = _clock() - self._failed_at
+            bound = _retry_seconds()
+            if age < bound:
+                raise EmbeddingUnavailable(
+                    f"model load failed {age:.0f}s ago, next try in {bound - age:.0f}s: {self._failed_reason}")
+        try:
+            self._load_model()
+        except Exception as exc:
+            self._failed_at = _clock()
+            self._failed_reason = f"{type(exc).__name__}: {exc}"
+            import logging
+            logging.getLogger(__name__).warning(
+                "embedding model %s did not load (%s); semantic search is off for %.0fs, keyword search continues",
+                self._model_name, self._failed_reason, _retry_seconds())
+            raise
+
+    def _load_model(self) -> None:
         if self._model is None:
             import os
             from pathlib import Path
@@ -188,6 +236,10 @@ class EmbedChildError(RuntimeError):
     """The embedding child could not answer: it would not start, died, timed out, or replied
     with an error. Raised where an in-process embed failure would raise, so a search takes the
     same BM25 path with this reason."""
+
+
+class EmbedChildUnavailable(EmbedChildError, EmbeddingUnavailable):
+    """The child's model failed to load recently and the child is waiting out the bound (see LocalEmbeddings)."""
 
 
 class ChildEmbeddings(EmbeddingProvider):
@@ -303,7 +355,9 @@ class ChildEmbeddings(EmbeddingProvider):
         finally:
             self._lock.release()
         if "error" in answer:
-            raise EmbedChildError(f"the embedding child failed: {answer['error']}")
+            error_class = (EmbedChildUnavailable if str(answer["error"]).startswith("EmbeddingUnavailable:")
+                           else EmbedChildError)
+            raise error_class(f"the embedding child failed: {answer['error']}")
         return answer
 
     @property
