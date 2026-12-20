@@ -688,8 +688,9 @@ def dedup_knowledge_nodes(
         # the jsonl only. Search and quick read the DB, so without this a
         # merged duplicate stays active there (and is served beside its
         # survivor) until some later sync. Finish the job in both stores, as
-        # forget and retract do. Best-effort: the sync logs and returns on
-        # failure and never raises, so it cannot fail a dedup.
+        # forget and retract do. The sync catches failures while writing the
+        # DB; resolving the store can raise, as it already can earlier in this
+        # function, which resolves the same root.
         from synapt.recall.consolidate import _sync_knowledge_to_db
         _sync_knowledge_to_db(project_dir, kn_path)
 
