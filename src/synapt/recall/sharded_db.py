@@ -705,6 +705,22 @@ class ShardedRecallDB:
             base_count -= db.chunk_count_for_values("id", visible_overlay_ids)
         return base_count + self._index.query_tail_chunk_count()
 
+    def has_chunks(self) -> bool:
+        """True when at least one chunk is visible, without listing the query-tail rows.
+
+        ``chunk_count()`` reads every tail row's id and session (a scan of rows that carry full chunk text) only
+        to subtract the overlay ids from the base count. A caller that asks "is there any chunk" needs none of
+        that: ``chunk_count()`` counts each tail row as visible, so one tail row settles it, and with none the
+        overlay subtracts nothing from the base.
+        """
+        if self._index.query_tail_chunk_count() > 0:
+            return True
+        suppressed = self._suppressed_base_sessions()
+        for _, db in self._iter_data_shards():
+            if db.chunk_count() - db.chunk_count_for_values("session_id", suppressed) > 0:
+                return True
+        return False
+
     def content_hash(self) -> str:
         """Hash chunk content across all shards in global timestamp order.
 
