@@ -709,18 +709,18 @@ class ShardedRecallDB:
         return self._index.sample_chunk_texts(limit=limit)
 
     def chunk_count(self) -> int:
-        """Number of chunks across all data shards, or monolithic DB."""
+        """Number of chunks across all data shards, or monolithic DB.
+
+        A base chunk is hidden when its session is suppressed or its id is ANY overlay id, the reader's own rule
+        (``_merge_overlay_chunks``); ``chunk_count_hidden_by`` counts that union once, so no overlay id needs
+        filtering out first.
+        """
         suppressed = self._suppressed_base_sessions()
-        overlay_refs = self._index.query_tail_chunk_refs()
-        visible_overlay_ids = {
-            chunk_id
-            for chunk_id, session_id in overlay_refs
-            if session_id not in suppressed
-        }
+        overlay_ids = {chunk_id for chunk_id, _ in self._index.query_tail_chunk_refs()}
         base_count = 0
         for _, db in self._iter_data_shards():
             base_count += db.chunk_count()
-            base_count -= db.chunk_count_hidden_by(suppressed, visible_overlay_ids)
+            base_count -= db.chunk_count_hidden_by(suppressed, overlay_ids)
         return base_count + self._index.query_tail_chunk_count()
 
     def has_chunks(self) -> bool:
