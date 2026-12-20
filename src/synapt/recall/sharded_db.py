@@ -701,8 +701,7 @@ class ShardedRecallDB:
         base_count = 0
         for _, db in self._iter_data_shards():
             base_count += db.chunk_count()
-            base_count -= db.chunk_count_for_values("session_id", suppressed)
-            base_count -= db.chunk_count_for_values("id", visible_overlay_ids)
+            base_count -= db.chunk_count_hidden_by(suppressed, visible_overlay_ids)
         return base_count + self._index.query_tail_chunk_count()
 
     def has_chunks(self) -> bool:
