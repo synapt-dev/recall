@@ -668,8 +668,7 @@ class ShardedRecallDB:
         if self._data_dbs:
             if limit <= 0:
                 return []
-            total = self.chunk_count()
-            if total == 0:
+            if not self.has_chunks():
                 return []
             samples: list[str] = []
             remaining = limit
@@ -678,6 +677,10 @@ class ShardedRecallDB:
                 for shard_idx, db in self._iter_data_shards()
             ]
             non_empty = [(shard_idx, db, count) for shard_idx, db, count in shard_info if count > 0]
+            # The draw comes from the data shards only, so the shards' own counts are the weights. The visible
+            # total also counts query-tail rows that are in no shard (and reads every one to count them), which
+            # would shrink each share and return fewer than ``limit`` texts.
+            total = sum(count for _, _, count in non_empty)
             for pos, (_, db, shard_total) in enumerate(non_empty):
                 target = max(1, round(limit * shard_total / total))
                 non_empty_left = len(non_empty) - pos
