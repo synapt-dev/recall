@@ -1451,7 +1451,7 @@ class TranscriptIndex:
         self._rowid_to_idx: dict[int, int] = {}
         self._idx_to_rowid: dict[int, int] = {}
 
-        if db is not None and db.chunk_count() > 0:
+        if db is not None and db.has_chunks():
             self._refresh_rowid_map()
         # The sessions the query tail suppressed when this index was read; with_tail compares them.
         self._suppressed_sessions: set[str] = set()

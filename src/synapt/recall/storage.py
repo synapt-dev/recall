@@ -2880,6 +2880,14 @@ class RecallDB:
         row = self._conn.execute("SELECT COUNT(*) FROM chunks").fetchone()
         return row[0] if row else 0
 
+    def has_chunks(self) -> bool:
+        """True when the database holds at least one chunk (``chunk_count() > 0``).
+
+        Kept beside ``chunk_count`` so a caller that holds either a monolithic or a sharded store can ask the
+        same yes-or-no question; ``ShardedRecallDB.has_chunks`` answers it without listing the query tail.
+        """
+        return self.chunk_count() > 0
+
     def chunk_count_for_values(self, column: str, values: set[str]) -> int:
         """Count chunks matching a bounded set without materializing their text."""
         if column not in {"id", "session_id"}:
