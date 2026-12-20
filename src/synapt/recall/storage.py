@@ -2231,6 +2231,24 @@ class RecallDB:
                 loaded[row["rowid"]] = self._query_tail_chunk_from_row(row)
         return loaded
 
+    def query_tail_ids_among(self, ids: list[str]) -> set[str]:
+        """The subset of ``ids`` that the query tail holds, read through the unique index on ``id``.
+
+        A lookup that filters a few hits needs only those ids, not every tail row's id.
+        """
+        found: set[str] = set()
+        wanted = [i for i in dict.fromkeys(ids) if i is not None]
+        for offset in range(0, len(wanted), 900):
+            batch = wanted[offset:offset + 900]
+            placeholders = ",".join("?" for _ in batch)
+            found.update(
+                row[0]
+                for row in self._conn.execute(
+                    "SELECT id FROM query_tail_chunks WHERE id IN (" + placeholders + ")", batch,
+                ).fetchall()
+            )
+        return found
+
     def query_tail_id_rowid_map(self) -> dict[str, int]:
         return {
             row["id"]: row["rowid"]
@@ -2963,6 +2981,22 @@ class RecallDB:
             "SELECT rowid, session_id FROM chunks"
         ).fetchall()
         return {r[0]: r[1] for r in rows}
+
+    def chunk_refs_for_rowids(self, rowids: list[int]) -> dict[int, tuple[str, str]]:
+        """``{rowid: (chunk_id, session_id)}`` for the given rowids only.
+
+        A lookup that filters its FTS hits needs the id and session of those hits, not of every chunk.
+        """
+        refs: dict[int, tuple[str, str]] = {}
+        wanted = list(dict.fromkeys(rowids))
+        for offset in range(0, len(wanted), 900):
+            batch = wanted[offset:offset + 900]
+            placeholders = ",".join("?" for _ in batch)
+            for row in self._conn.execute(
+                "SELECT rowid, id, session_id FROM chunks WHERE rowid IN (" + placeholders + ")", batch,
+            ).fetchall():
+                refs[row[0]] = (row[1], row[2])
+        return refs
 
     def chunk_id_map(self) -> dict[int, str]:
         """Return {rowid: chunk_id} for all chunks."""
