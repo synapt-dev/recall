@@ -2922,6 +2922,33 @@ class RecallDB:
             total += row[0] if row else 0
         return total
 
+    def chunk_count_hidden_by(self, session_ids: set[str], chunk_ids: set[str]) -> int:
+        """Count chunks whose session is in ``session_ids`` OR whose id is in ``chunk_ids``, each such chunk once.
+
+        Counting the two sets separately and subtracting both from a total takes a chunk that is in both sets off
+        twice; the intersection is counted here so the union is exact. Both sides are batched like
+        ``chunk_count_for_values``.
+        """
+        by_session = self.chunk_count_for_values("session_id", session_ids)
+        by_id = self.chunk_count_for_values("id", chunk_ids)
+        if not by_session or not by_id:
+            return by_session + by_id
+        sessions = sorted(session_ids)
+        ids = sorted(chunk_ids)
+        both = 0
+        for id_offset in range(0, len(ids), 450):
+            id_batch = ids[id_offset:id_offset + 450]
+            id_marks = ",".join("?" for _ in id_batch)
+            for session_offset in range(0, len(sessions), 450):
+                session_batch = sessions[session_offset:session_offset + 450]
+                session_marks = ",".join("?" for _ in session_batch)
+                row = self._conn.execute(
+                    f"SELECT COUNT(*) FROM chunks WHERE id IN ({id_marks}) AND session_id IN ({session_marks})",
+                    [*id_batch, *session_batch],
+                ).fetchone()
+                both += row[0] if row else 0
+        return by_session + by_id - both
+
     # ------------------------------------------------------------------
     # Cross-session chunk links
     # ------------------------------------------------------------------

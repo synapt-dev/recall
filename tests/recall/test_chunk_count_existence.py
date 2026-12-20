@@ -80,6 +80,14 @@ MATRIX = [
         [("src-a", "a", ["a:0"], True)],
         True,
     ),
+    (
+        # the overlay row's session differs from the base row's: the base chunk is hidden twice (its own session is
+        # suppressed AND its id is a visible overlay id), and chunk_count() used to subtract it twice
+        "suppressed base session, same id in another session's tail",
+        [("a:0", "a")],
+        [("src-a", "a", [], True), ("src-b", "b", ["a:0"], False)],
+        True,
+    ),
 ]
 
 
@@ -96,13 +104,26 @@ def test_has_chunks_matches_what_a_reader_sees(tmp_path, name, base, tail, visib
 
 @pytest.mark.parametrize("name,base,tail,visible", MATRIX, ids=[row[0] for row in MATRIX])
 def test_has_chunks_agrees_with_the_old_question(tmp_path, name, base, tail, visible):
-    """The question the caller used to ask, ``chunk_count() > 0``, gets the same answer on every store shape,
-    including the one where a suppressed session's base chunk shares its id with an overlay row (measured:
-    ``chunk_count()`` is 1 there, so the two subtractions do not stack)."""
+    """The question the caller used to ask, ``chunk_count() > 0``, gets the same answer on every store shape.
+
+    Two shapes put a base chunk behind a suppressed session AND behind an overlay id. When the overlay row is in the
+    SAME session the two hide sets coincide and ``chunk_count()`` was right; when it is in ANOTHER session
+    ``chunk_count()`` subtracted the chunk twice and returned 0 with a chunk visible (the last row)."""
     index_dir = _store(tmp_path, base=base, tail=tail)
     sharded = ShardedRecallDB.open(index_dir)
     try:
         assert sharded.has_chunks() is (sharded.chunk_count() > 0)
+    finally:
+        sharded.close()
+
+
+@pytest.mark.parametrize("name,base,tail,visible", MATRIX, ids=[row[0] for row in MATRIX])
+def test_chunk_count_equals_the_reader_count(tmp_path, name, base, tail, visible):
+    """The count itself, not only whether it is above zero: every shape's ``chunk_count()`` equals what a reader sees."""
+    index_dir = _store(tmp_path, base=base, tail=tail)
+    sharded = ShardedRecallDB.open(index_dir)
+    try:
+        assert sharded.chunk_count() == len(sharded.load_chunks())
     finally:
         sharded.close()
 
