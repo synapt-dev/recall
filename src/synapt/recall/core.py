@@ -1929,8 +1929,14 @@ class TranscriptIndex:
             # The matrix is the only copy: a dict of Python float lists built from it held about nine times
             # the matrix's memory (969 MB beside 104 MB at 65k chunks). The dict stays for the no-numpy path.
             self._all_embeddings = {}
-        except Exception:
-            # Fallback to the dict loader if numpy is unavailable
+        except ImportError:
+            # numpy is not installed: the dict loader is the only way to hold the vectors
+            self._all_embeddings = self._db.get_all_embeddings()
+            self._emb_matrix = None
+            self._emb_rowids = []
+        except Exception as exc:
+            # Any other failure still falls back, but says so: the dict costs about nine times the matrix's memory.
+            logger.warning("numpy embedding load failed (%r); loading embeddings as Python lists instead", exc)
             self._all_embeddings = self._db.get_all_embeddings()
             self._emb_matrix = None
             self._emb_rowids = []
