@@ -131,14 +131,30 @@ class ShardedRecallDB:
     def _overlay_rowid(rowid: int) -> int:
         return -rowid
 
-    def _overlay_ids(self) -> set[str]:
-        return set(self._index.query_tail_id_rowid_map())
-
     def _suppressed_base_sessions(self) -> set[str]:
         return self._index.query_tail_suppressed_sessions()
 
     def _base_chunk_visible(self, chunk) -> bool:  # noqa: ANN001
         return chunk.session_id not in self._suppressed_base_sessions()
+
+    def _visible_base_hits(self, db: RecallDB, hits, suppressed: set[str]):  # noqa: ANN001, ANN205
+        """The base FTS hits a reader can see: not replaced by a query-tail row, not in a suppressed session.
+
+        Reads the id and session of the hits only, and asks the tail about those ids only, so a lookup's cost
+        follows its hit count rather than the size of the store. The reads stay fresh on every call: the tail
+        can change between two lookups (another connection refreshes it).
+        """
+        hits = list(hits)
+        if not hits:
+            return []
+        refs = db.chunk_refs_for_rowids([rowid for rowid, _ in hits])
+        replaced = self._index.query_tail_ids_among([ref[0] for ref in refs.values()])
+        visible = []
+        for rowid, score in hits:
+            chunk_id, session_id = refs.get(rowid, (None, None))
+            if chunk_id not in replaced and session_id not in suppressed:
+                visible.append((rowid, score))
+        return visible
 
     def _merge_overlay_chunks(self, chunks):  # noqa: ANN001, ANN201
         overlay = self._index.load_query_tail_chunks()
@@ -915,7 +931,6 @@ class ShardedRecallDB:
     def fts_search(self, query: str, limit: int = 100, **kwargs) -> list[tuple]:
         """FTS search across all shards, merging results by score.
         """
-        overlay_ids = self._overlay_ids()
         suppressed = self._suppressed_base_sessions()
         overlay_results = [
             (self._overlay_rowid(rowid), score)
@@ -925,32 +940,20 @@ class ShardedRecallDB:
             all_results = list(overlay_results)
             for shard_idx, db in self._iter_data_shards():
                 shard_hits = db.fts_search(query, limit=limit, **kwargs)
-                chunk_ids = db.chunk_id_map()
-                sessions = db.chunk_session_map()
                 all_results.extend(
                     (self._encode_chunk_rowid(shard_idx, rowid), score)
-                    for rowid, score in shard_hits
-                    if chunk_ids.get(rowid) not in overlay_ids
-                    and sessions.get(rowid) not in suppressed
+                    for rowid, score in self._visible_base_hits(db, shard_hits, suppressed)
                 )
             # Sort by score descending (score is element [1])
             all_results.sort(key=lambda r: r[1], reverse=True)
             return all_results[:limit]
-        chunk_ids = self._index.chunk_id_map()
-        sessions = self._index.chunk_session_map()
-        base = [
-            (rowid, score)
-            for rowid, score in self._index.fts_search(query, limit=limit, **kwargs)
-            if chunk_ids.get(rowid) not in overlay_ids
-            and sessions.get(rowid) not in suppressed
-        ]
+        base = self._visible_base_hits(self._index, self._index.fts_search(query, limit=limit, **kwargs), suppressed)
         merged = base + overlay_results
         merged.sort(key=lambda row: row[1], reverse=True)
         return merged[:limit]
 
     def fts_search_raw(self, fts_query: str, limit: int = 100) -> list[tuple[int, float]]:
         """Execute a pre-built FTS query across all shards."""
-        overlay_ids = self._overlay_ids()
         suppressed = self._suppressed_base_sessions()
         overlay = [
             (self._overlay_rowid(rowid), score)
@@ -962,24 +965,13 @@ class ShardedRecallDB:
             all_results = list(overlay)
             for shard_idx, db in self._iter_data_shards():
                 shard_hits = db.fts_search_raw(fts_query, limit=limit)
-                chunk_ids = db.chunk_id_map()
-                sessions = db.chunk_session_map()
                 all_results.extend(
                     (self._encode_chunk_rowid(shard_idx, rowid), score)
-                    for rowid, score in shard_hits
-                    if chunk_ids.get(rowid) not in overlay_ids
-                    and sessions.get(rowid) not in suppressed
+                    for rowid, score in self._visible_base_hits(db, shard_hits, suppressed)
                 )
             all_results.sort(key=lambda r: r[1], reverse=True)
             return all_results[:limit]
-        chunk_ids = self._index.chunk_id_map()
-        sessions = self._index.chunk_session_map()
-        base = [
-            (rowid, score)
-            for rowid, score in self._index.fts_search_raw(fts_query, limit=limit)
-            if chunk_ids.get(rowid) not in overlay_ids
-            and sessions.get(rowid) not in suppressed
-        ]
+        base = self._visible_base_hits(self._index, self._index.fts_search_raw(fts_query, limit=limit), suppressed)
         merged = base + overlay
         merged.sort(key=lambda row: row[1], reverse=True)
         return merged[:limit]
@@ -991,7 +983,6 @@ class ShardedRecallDB:
         limit: int = 100,
     ) -> list[tuple[int, float]]:
         """Session-scoped FTS search across all data shards."""
-        overlay_ids = self._overlay_ids()
         suppressed = self._suppressed_base_sessions()
         overlay = [
             (self._overlay_rowid(rowid), score)
@@ -1003,26 +994,15 @@ class ShardedRecallDB:
             all_results = list(overlay)
             for shard_idx, db in self._iter_data_shards():
                 shard_hits = db.fts_search_by_session(query, session_ids, limit=limit)
-                chunk_ids = db.chunk_id_map()
-                sessions = db.chunk_session_map()
                 all_results.extend(
                     (self._encode_chunk_rowid(shard_idx, rowid), score)
-                    for rowid, score in shard_hits
-                    if chunk_ids.get(rowid) not in overlay_ids
-                    and sessions.get(rowid) not in suppressed
+                    for rowid, score in self._visible_base_hits(db, shard_hits, suppressed)
                 )
             all_results.sort(key=lambda r: r[1], reverse=True)
             return all_results[:limit]
-        chunk_ids = self._index.chunk_id_map()
-        sessions = self._index.chunk_session_map()
-        base = [
-            (rowid, score)
-            for rowid, score in self._index.fts_search_by_session(
-                query, session_ids, limit=limit
-            )
-            if chunk_ids.get(rowid) not in overlay_ids
-            and sessions.get(rowid) not in suppressed
-        ]
+        base = self._visible_base_hits(self._index, self._index.fts_search_by_session(
+            query, session_ids, limit=limit
+        ), suppressed)
         merged = base + overlay
         merged.sort(key=lambda row: row[1], reverse=True)
         return merged[:limit]
