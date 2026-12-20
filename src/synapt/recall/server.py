@@ -474,11 +474,11 @@ QUICK_LATE_MAX = 8
 _write_generation = 0  # bumped by _note_own_write; a kept answer is served only within its own generation
 
 DEFAULT_QUICK_BUDGET_S = 2.0
-DEFAULT_QUICK_LATE_KEEP_S = 120.0
+DEFAULT_QUICK_LATE_KEEP_S = 600.0
 
 
 def _quick_late_keep_seconds() -> float:
-    """``RECALL_QUICK_LATE_KEEP_S``, default 120 s: how long a late answer waits for its question to come back."""
+    """``RECALL_QUICK_LATE_KEEP_S``, default 600 s: how long a late answer waits for its question to come back (a lookup that itself takes about 105 s left only seconds of a 120 s window, measured live 2026-12-19)."""
     raw = os.environ.get("RECALL_QUICK_LATE_KEEP_S", "").strip()
     if not raw:
         return DEFAULT_QUICK_LATE_KEEP_S
