@@ -88,6 +88,14 @@ MATRIX = [
         [("src-a", "a", [], True), ("src-b", "b", ["a:0"], False)],
         True,
     ),
+    (
+        # the tail row sits in a SUPPRESSED session and reuses a base id from another, untouched session: the reader
+        # hides that base row (its id is an overlay id) and sees only the tail row; chunk_count() used to keep it
+        "suppressed session's tail row reuses another session's base id",
+        [("a:0", "a"), ("b:0", "b")],
+        [("src-b", "b", ["a:0"], True)],
+        True,
+    ),
 ]
 
 
