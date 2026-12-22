@@ -94,8 +94,8 @@ def test_R11b_stats_count_the_vectors_on_disk(tmp_path, monkeypatch):
 
 
 def test_R11c_stats_through_the_servers_own_load_report_a_running_build_then_the_count(tmp_path, monkeypatch):
-    """The real `_get_index` path, not a stub: recall_stats loads the store the way the server does, with the
-    first build starting under it, and prints "building" while it runs and the vector count once it ends."""
+    """The server's own load starts the first build; recall_stats reads the build's claim in the store and prints
+    "building" while it runs, and the vector count once it ends."""
     from synapt.recall import server
 
     db = RecallDB(tmp_path / "recall.db")
@@ -109,6 +109,7 @@ def test_R11c_stats_through_the_servers_own_load_report_a_running_build_then_the
     gate = threading.Event()
     try:
         with patch(_PROVIDER, return_value=_Slow(gate)):
+            server._get_index()
             during = _embeddings_line(server.recall_stats())
             assert during == "Embeddings: building, 0 of 3 chunks", during
             gate.set()

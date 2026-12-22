@@ -2473,14 +2473,18 @@ def cmd_stats(args: argparse.Namespace) -> None:
         print(f"Error: no index found at {index_dir}", file=sys.stderr)
         sys.exit(1)
 
-    index = TranscriptIndex.load(index_dir, use_embeddings=False)
-    stats = index.stats()
+    from synapt.recall.sharded_db import open_for_stats
+
+    db, stats = open_for_stats(index_dir)
+    if db is None:
+        index = TranscriptIndex.load(index_dir, use_embeddings=False)
+        db, stats = index._db, index.stats()
 
     # Load manifest from DB or legacy file
     manifest: dict = {}
     try:
-        if index._db:
-            manifest = index._db.load_manifest()
+        if db:
+            manifest = db.load_manifest()
         elif (index_dir / "manifest.json").exists():
             with open(index_dir / "manifest.json", encoding="utf-8") as f:
                 manifest = json.load(f)
@@ -2517,10 +2521,11 @@ def cmd_stats(args: argparse.Namespace) -> None:
         print(f"  Source files:     {len(source_files)} ({format_size(total_source)})")
 
     # Cluster stats
-    if index._db:
-        n_clusters = index._db.cluster_count()
+    if db:
+        n_clusters = db.cluster_count()
         if n_clusters > 0:
             print(f"  Clusters:         {n_clusters}")
+        db.close()
 
     # Model configuration — resolved, not wished-for: a model is
     # listed active only when its provider resolves in this process; the

@@ -23,6 +23,7 @@ All notable changes to synapt are documented here.
 
 ### Fixed
 
+- `recall_stats` and `synapt recall stats` count from the store and no longer load the whole index, which kept a copy of it in the server's memory.
 - A chunk-embedding build embeds only the chunks that have no embedding, so an interrupted build resumes, and it copies each changed shard to the flat layout once at the end instead of every shard after every batch.
 - An index rebuild of a sharded store keeps the chunk embeddings of chunks whose text did not change; it used to drop them all. A chunk whose text changed under the same id no longer keeps its old embedding.
 - Installing the hooks no longer replaces `~/.claude/settings.json` when that

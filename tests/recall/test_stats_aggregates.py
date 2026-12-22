@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from synapt.recall.core import TranscriptChunk, TranscriptIndex
-from synapt.recall.sharded_db import ShardedRecallDB
+from synapt.recall.sharded_db import ShardedRecallDB, open_for_stats
 from synapt.recall.storage import RecallDB
 
 
@@ -213,6 +213,104 @@ class TestShardedAggregateParity(unittest.TestCase):
             self.assertEqual(files, {"/keep.py", "/rewound.py", "/overlay.py"})
         finally:
             db.close()
+
+    def test_the_stores_summary_equals_the_loaded_indexs_stats(self):
+        """Hidden sessions, a base row an overlay row replaces, an empty timestamp: both ways give one answer."""
+        for suppresses_base in (True, False):
+            with self.subTest(suppresses_base=suppresses_base):
+                self.setUp()
+                self._seed_sharded(suppresses_base).close()
+                shard = RecallDB(self.index_dir / "data_002.db")
+                shard.save_chunks([
+                    make_chunk("rew:t1", "rew", "2025-01-01T00:00:00Z", "replaced by the overlay",
+                               tools=("OnlyInReplaced",), files=("/replaced.py",)),
+                    make_chunk("undated", "old", "", "no time on it"),
+                ])
+                shard.close()
+                index = TranscriptIndex.load(self.index_dir)
+                want = index.stats()
+                index._db.close()
+                db = ShardedRecallDB.open_readonly(self.index_dir)
+                try:
+                    self.assertEqual(db.summary(), want)
+                finally:
+                    db.close()
+                self.assertEqual(want["chunk_count"], 3 if suppresses_base else 4)
+                self.assertEqual(want["date_range"]["earliest"], "2026-01-01T00:00:00Z")
+
+    def _tool(self):
+        from synapt.recall import server
+
+        with (mock.patch.object(server, "project_index_dir", return_value=self.index_dir),
+              mock.patch.object(server, "_cached_index", None)):
+            text = server.recall_stats()
+            if server._cached_index is not None:
+                server._cached_index._db.close()
+        return text
+
+    def _monolithic(self):
+        db = RecallDB(self.index_dir / "recall.db")
+        db.save_chunks([make_chunk("a:t0", "a", "2026-01-01T00:00:00Z", "one")])
+        return db
+
+    def test_access_rows_an_older_build_left_in_the_index_are_counted(self):
+        import sqlite3
+
+        self._monolithic().close()
+        conn = sqlite3.connect(self.index_dir / "recall.db")
+        conn.execute("INSERT INTO access_log (item_type, item_id, query, score, session_id, context, created_at) "
+                     "VALUES ('chunk', 'a:t0', 'q', 1.0, 's', 'search', '2026-01-01T00:00:00')")
+        conn.commit()
+        conn.close()
+        self.assertIn("Access events: 1 ", self._tool())
+
+    def test_a_damaged_store_is_left_to_the_load(self):
+        """Pages still in the -wal must not make a damaged file look healthy."""
+        db = self._monolithic()
+        self.addCleanup(db.close)
+        path = self.index_dir / "recall.db"
+        self.assertTrue((self.index_dir / "recall.db-wal").exists())
+        with open(path, "r+b") as f:
+            f.write(b"x" * 4096)
+        self.assertEqual(open_for_stats(self.index_dir), (None, {}))
+
+    def test_the_embeddings_line_names_the_provider(self):
+        db = self._monolithic()
+        db.save_embeddings({r[0]: [0.1] * 384 for r in db._conn.execute("SELECT rowid FROM chunks").fetchall()})
+        db.close()
+
+        class SomeEmbeddings:
+            pass
+
+        for provider, line in ((SomeEmbeddings(), "Embeddings: 1 of 1 chunks (SomeEmbeddings)\n"),
+                               (None, "Embeddings: 1 of 1 chunks\n")):
+            with mock.patch("synapt.recall.embeddings.get_embedding_provider", return_value=provider):
+                self.assertIn(line, self._tool())
+
+    def test_neither_stats_command_loads_the_index(self):
+        """A page of counts must not hold a whole index: both commands print it with the load forbidden."""
+        import argparse
+        import contextlib
+        import io
+        import os
+        from unittest.mock import patch
+
+        from synapt.recall import cli, server
+
+        self._seed_sharded(suppresses_base=True).close()
+        out = io.StringIO()
+        here = os.getcwd()
+        os.chdir(self.index_dir)
+        try:
+            with (patch.object(TranscriptIndex, "load", side_effect=AssertionError("the index was loaded")),
+                  patch.object(server, "project_index_dir", return_value=self.index_dir),
+                  patch.object(server, "_cached_index", None), contextlib.redirect_stdout(out)):
+                tool = server.recall_stats()
+                cli.cmd_stats(argparse.Namespace(index=str(self.index_dir), out=None))
+        finally:
+            os.chdir(here)
+        self.assertIn("Chunks: 2\nSessions: 2\n", tool)
+        self.assertRegex(out.getvalue(), r"Chunks: +2\n")
 
 
 if __name__ == "__main__":

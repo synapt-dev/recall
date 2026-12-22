@@ -2451,18 +2451,24 @@ def recall_stats() -> str:
     ):
         return f"No index found at {index_dir}. Run `synapt recall setup` first."
 
-    index = _get_index()
-    if index is None:
-        return f"No index found at {index_dir}."
+    from synapt.recall.sharded_db import open_for_stats
+
+    # Counts come from the store. Loading the index for them held over 1 GB in this server until the idle release.
+    db, stats = open_for_stats(index_dir)
+    index = None
+    if db is None:
+        # An older layout, or a store that does not open read-only: load it, which migrates it or names what is wrong.
+        index = _get_index()
+        if index is None:
+            return f"No index found at {index_dir}."
+        db, stats = index._db, index.stats()
 
     try:
-        stats = index.stats()
-
         # Load manifest from DB or legacy file
         manifest: dict = {}
         try:
-            if index._db:
-                manifest = index._db.load_manifest()
+            if db:
+                manifest = db.load_manifest()
             elif (index_dir / "manifest.json").exists():
                 with open(index_dir / "manifest.json", encoding="utf-8") as f:
                     manifest = json.load(f)
@@ -2485,31 +2491,40 @@ def recall_stats() -> str:
         # requested" for a store with no vectors, whatever the load asked for; the chunk
         # vectors on disk are what search will actually use.
         embedded = None
-        if index._db is not None:
+        building = False
+        if db is not None:
             try:
-                embedded = index._db.embedded_chunk_count()
+                embedded = db.embedded_chunk_count()
             except Exception:
                 embedded = None
         total_chunks = stats.get("chunk_count", 0)
         if embedded is not None and total_chunks:
             if embedded == 0:
-                state = getattr(index, "_embedding_status", "")
-                building = state == "building"
-                done, total = getattr(index, "_embedding_progress", (0, 0))
+                from synapt.recall.core import EMBED_CLAIM_STALE_S
+
+                # The claim in the store says whether anyone is building, in this process or another.
+                with contextlib.suppress(Exception):
+                    building = db.embedding_build_claim(EMBED_CLAIM_STALE_S) is not None
                 if building:
-                    lines.append(f"Embeddings: building, {done} of {total} chunks")
+                    lines.append(f"Embeddings: building, 0 of {total_chunks} chunks")
                 else:
                     lines.append(
                         f"Embeddings: not built (0 of {total_chunks} chunks); search is keyword-only. "
                         "Run `synapt recall build` (it waits until done) to build them."
                     )
             else:
-                provider_name = stats.get("embedding_provider")
+                # Naming the provider loads no local model; it says whether search can use these embeddings.
+                provider = None
+                with contextlib.suppress(Exception):
+                    from synapt.recall.embeddings import get_embedding_provider
+
+                    provider = get_embedding_provider()
+                provider_name = type(provider).__name__ if provider else None
                 suffix = f" ({provider_name})" if provider_name else ""
                 lines.append(f"Embeddings: {embedded} of {total_chunks} chunks{suffix}")
         elif stats.get("embeddings_active"):
             lines.append(f"Embeddings: active ({stats.get('embedding_provider', 'unknown')})")
-        elif index._embedding_status == "unavailable":
+        elif index is not None and index._embedding_status == "unavailable":
             lines.append(
                 f"Embeddings: unavailable — using BM25 keyword search only. "
                 f"{index._embedding_reason}"
@@ -2523,16 +2538,16 @@ def recall_stats() -> str:
             lines.append(f"Knowledge nodes: {kn_count}")
 
         # Pending contradictions
-        if index._db:
-            n_pending = index._db.pending_contradiction_count()
+        if db:
+            n_pending = db.pending_contradiction_count()
             if n_pending > 0:
                 lines.append(f"Pending contradictions: {n_pending}")
 
         # Clusters
-        if index._db:
-            n_topic = index._db.cluster_count(cluster_type="topic")
-            n_timeline = index._db.cluster_count(cluster_type="timeline")
-            n_archived = index._db.index_conn.execute(
+        if db:
+            n_topic = db.cluster_count(cluster_type="topic")
+            n_timeline = db.cluster_count(cluster_type="timeline")
+            n_archived = db.index_conn.execute(
                 "SELECT COUNT(*) FROM clusters WHERE status = 'archived'"
             ).fetchone()[0]
             if n_topic > 0 or n_timeline > 0 or n_archived > 0:
@@ -2546,8 +2561,8 @@ def recall_stats() -> str:
                 lines.append(f"Clusters: {', '.join(cluster_parts)}")
 
         # Access tracking
-        if index._db:
-            access = index._db.access_summary()
+        if db:
+            access = db.access_summary()
             if access["total_events"] > 0:
                 lines.append(
                     f"Access events: {access['total_events']} "
@@ -2564,7 +2579,7 @@ def recall_stats() -> str:
                     if tier_parts:
                         lines.append(f"Promotion tiers: {', '.join(tier_parts)}")
                 # Decay distribution
-                decay = index._db.decay_distribution()
+                decay = db.decay_distribution()
                 decay_total = sum(decay.values())
                 if decay_total > 0:
                     lines.append(
@@ -2586,6 +2601,9 @@ def recall_stats() -> str:
         return "\n".join(lines)
     except Exception as exc:
         return f"Stats failed: {exc}"
+    finally:
+        if index is None:  # opened here, not the cached index's own connection
+            db.close()
 
 
 # The MCP result carries the dry-run listing up to this many characters (about

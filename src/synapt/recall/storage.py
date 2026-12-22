@@ -2455,6 +2455,13 @@ class RecallDB:
             ))
         return chunks
 
+    def iter_chunk_keys(self, table: str = "chunks"):  # noqa: ANN201
+        """Each row's ``(id, session_id, timestamp)``, one at a time, for a caller that only counts."""
+        if table not in ("chunks", "query_tail_chunks"):
+            raise ValueError(f"no such chunk table: {table!r}")
+        for row in self._conn.execute(f"SELECT id, session_id, timestamp FROM {table}"):
+            yield row[0], row[1], row[2]
+
     def load_chunk_headers(self) -> list[TranscriptChunk]:
         """Load lightweight chunk metadata, ordered by rowid."""
         from synapt.recall.core import TranscriptChunk
@@ -2517,8 +2524,10 @@ class RecallDB:
         self,
         exclude_sessions: set[str] | None = None,
         exclude_chunk_ids: set[str] | None = None,
+        table: str = "chunks",
     ) -> tuple[set[str], set[str]]:
-        """Distinct tools/files across all chunks without hydrating bodies.
+        """Distinct tools/files across all chunks without hydrating bodies. ``table`` is ``chunks`` or
+        ``query_tail_chunks``, whose rows carry the same two columns.
 
         tools_used / files_touched are stored as JSON arrays
         (json.dumps at write), so the distinct sets aggregate in SQLite via
@@ -2529,6 +2538,8 @@ class RecallDB:
         present in both an excluded and a kept chunk must survive, and only
         per-row filtering gives that.
         """
+        if table not in ("chunks", "query_tail_chunks"):
+            raise ValueError(f"no such chunk table: {table!r}")
         tools: set[str] = set()
         files: set[str] = set()
         where = []
@@ -2547,9 +2558,9 @@ class RecallDB:
         for col, out in (("tools_used", tools), ("files_touched", files)):
             try:
                 rows = self._conn.execute(
-                    "SELECT DISTINCT je.value FROM chunks, json_each("
-                    f"CASE WHEN substr(chunks.{col}, 1, 1) = '[' "
-                    f"THEN chunks.{col} END) je{where_sql}",
+                    f"SELECT DISTINCT je.value FROM {table}, json_each("
+                    f"CASE WHEN substr({table}.{col}, 1, 1) = '[' "
+                    f"THEN {table}.{col} END) je{where_sql}",
                     params,
                 ).fetchall()
             except sqlite3.OperationalError:
@@ -2557,7 +2568,7 @@ class RecallDB:
                 # just the two small columns in Python (still far under a
                 # full-body hydration pass).
                 rows = self._conn.execute(
-                    f"SELECT DISTINCT {col} FROM chunks{where_sql}",
+                    f"SELECT DISTINCT {col} FROM {table}{where_sql}",
                     params,
                 ).fetchall()
                 import json as _json  # fallback decode path only
