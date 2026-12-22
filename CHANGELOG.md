@@ -23,6 +23,7 @@ All notable changes to synapt are documented here.
 
 ### Fixed
 
+- A chunk-embedding build embeds only the chunks that have no embedding, so an interrupted build resumes, and it copies each changed shard to the flat layout once at the end instead of every shard after every batch.
 - An index rebuild of a sharded store keeps the chunk embeddings of chunks whose text did not change; it used to drop them all. A chunk whose text changed under the same id no longer keeps its old embedding.
 - Installing the hooks no longer replaces `~/.claude/settings.json` when that
   file is not valid JSON (a trailing comma left by a hand edit): it leaves the file

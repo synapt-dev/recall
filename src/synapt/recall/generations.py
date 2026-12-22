@@ -106,7 +106,7 @@ def _drop_sidecars(db_path: Path) -> None:
         (db_path.parent / (db_path.name + suffix)).unlink(missing_ok=True)
 
 
-def _sync_flat_layout_for_legacy_readers(index_dir: Path, gen_path: Path) -> None:
+def _sync_flat_layout_for_legacy_readers(index_dir: Path, gen_path: Path, only: "set[str] | None" = None) -> None:
     """Mirror the newly-published generation's shards into the flat
     ``index_dir/data_NNN.db`` location too, so a reader running an OLDER
     recall version -- one built before this system existed, which globs
@@ -155,6 +155,8 @@ def _sync_flat_layout_for_legacy_readers(index_dir: Path, gen_path: Path) -> Non
         new_names = {p.name for p in new_shards}
 
         for shard_path in new_shards:
+            if only is not None and shard_path.name not in only:
+                continue
             target = index_dir / shard_path.name
             tmp_copy = index_dir / f".{shard_path.name}.copy-tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
             try:
@@ -217,6 +219,7 @@ def _remove_flat_layout(index_dir: Path) -> None:
 
 def resync_flat_layout(
     index_dir: Path, *, lock_timeout: float = 30.0, not_checkpointed: Sequence[str] = (),
+    only: "set[str] | None" = None,
 ) -> None:
     """Re-mirror CURRENT's shards into the flat layout after they were written in place (e.g. embeddings saved
     into the live generation), under the same ``generation.lock`` a publish holds. No-op with no CURRENT: the flat
@@ -244,7 +247,7 @@ def resync_flat_layout(
             return
         current = current_generation_dir(index_dir)
         if current is not None:
-            _sync_flat_layout_for_legacy_readers(index_dir, current)
+            _sync_flat_layout_for_legacy_readers(index_dir, current, only)
     finally:
         _release_build_lock(lock_fd)
 

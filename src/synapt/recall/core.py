@@ -1732,36 +1732,58 @@ class TranscriptIndex:
             # (what this did) is about 12 KB per chunk, so a 350,000-chunk store would need several
             # GB, and an interrupted build would lose everything it had done. The texts are read a
             # slice at a time for the same reason.
+            # Only chunks with no vector are embedded, so a build that was interrupted resumes where it was.
+            embedded = db.embedded_rowids()
+            pending = {
+                i for i in range(total)
+                if self._idx_to_rowid.get(i) is not None and self._idx_to_rowid[i] not in embedded
+            }
+            done = total - len(pending)
+            if first:
+                self._embedding_progress = (done, total)
+            # The flat mirror is synced once when the loop ends, however it ends, not after every batch.
+            sync_mirror = getattr(db, "sync_flat_mirror", None)
+            dirty: set = set()
             saved = 0
-            for s in range(0, total, EMBED_SLICE):
-                texts = self._chunk_texts_for_build(db, s, min(s + EMBED_SLICE, total))
-                progress_at[0] = time.monotonic()
-                if claim_lost.is_set():
-                    logger.warning("Chunk-embedding build lost its claim; another process has the store.")
-                    return
-                for i in range(0, len(texts), EMBED_BATCH):
-                    batch = texts[i:i + EMBED_BATCH]
-                    embs = provider.embed(batch)
-                    if claim_lost.is_set():
-                        logger.warning("Chunk-embedding build lost its claim; not writing.")
-                        return
-                    batch_mapping: dict[int, list[float]] = {}
-                    for j, emb in enumerate(embs):
-                        rowid = self._idx_to_rowid.get(s + i + j)
-                        if rowid is not None:
-                            batch_mapping[rowid] = emb
-                    if batch_mapping:
-                        db.save_embeddings(batch_mapping)
-                        saved += len(batch_mapping)
+            try:
+                for s in range(0, total, EMBED_SLICE):
+                    stop = min(s + EMBED_SLICE, total)
+                    positions = [i for i in range(s, stop) if i in pending]
+                    if not positions:
+                        continue
+                    texts = self._chunk_texts_for_build(db, s, stop)
                     progress_at[0] = time.monotonic()
-                    if first:
-                        self._embedding_progress = (min(s + i + len(batch), total), total)
-                    owner = getattr(self, "_embedding_build_owner", None)
-                    if owner is not None and not db.heartbeat_embedding_build(owner, EMBED_CLAIM_STALE_S):
+                    if claim_lost.is_set():
                         logger.warning("Chunk-embedding build lost its claim; another process has the store.")
                         return
+                    for b in range(0, len(positions), EMBED_BATCH):
+                        batch = positions[b:b + EMBED_BATCH]
+                        embs = provider.embed([texts[i - s] for i in batch])
+                        if claim_lost.is_set():
+                            logger.warning("Chunk-embedding build lost its claim; not writing.")
+                            return
+                        batch_mapping: dict[int, list[float]] = {
+                            self._idx_to_rowid[i]: emb for i, emb in zip(batch, embs)
+                        }
+                        if batch_mapping:
+                            if sync_mirror is None:
+                                db.save_embeddings(batch_mapping)
+                            else:
+                                dirty |= db.save_embeddings(batch_mapping, mirror=False)
+                            saved += len(batch_mapping)
+                        progress_at[0] = time.monotonic()
+                        done += len(batch)
+                        if first:
+                            self._embedding_progress = (done, total)
+                        owner = getattr(self, "_embedding_build_owner", None)
+                        if owner is not None and not db.heartbeat_embedding_build(owner, EMBED_CLAIM_STALE_S):
+                            logger.warning("Chunk-embedding build lost its claim; another process has the store.")
+                            return
+            finally:
+                if sync_mirror is not None:
+                    sync_mirror(dirty)
 
-            if saved:
+            if saved or not pending:
                 db.set_metadata("embedding_hash", content_hash)
                 built = True
                 logger.info(

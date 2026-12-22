@@ -3220,6 +3220,13 @@ class RecallDB:
             cur.execute("UPDATE chunks SET embedding = ? WHERE rowid = ?", (blob, rowid))
         self._conn.commit()
 
+    def embedded_rowids(self) -> set[int]:
+        """Rowids that hold a full-width chunk embedding."""
+        rows = self._conn.execute(
+            "SELECT rowid FROM chunks WHERE length(embedding) = ?", (struct.calcsize(_EMBEDDING_FMT),)
+        )
+        return {r[0] for r in rows}
+
     def has_embeddings(self) -> bool:
         """Check if any chunk has an embedding stored."""
         row = self._conn.execute(
