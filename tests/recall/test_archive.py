@@ -326,8 +326,7 @@ def test_export_import_replace_roundtrip_carries_compaction_summaries(tmp_path):
 def test_import_merge_carries_compaction_summaries_when_absent_and_preserves_when_present(tmp_path):
     """Merge-mode copy-if-absent semantics for compaction-summaries.json.
 
-    Mirrors the existing coverage for config.json/upload_manifest.json/
-    last_sync_time: merge import copies the archive's file only when the
+    Merge import copies the archive's file only when the
     destination doesn't already have one -- never a content merge of the
     two summaries lists. Two cases in one test because they are the two
     branches of the same `if src.is_file() and not dst.exists()` guard:
@@ -1235,3 +1234,152 @@ def test_export_reports_the_data_dir_it_read_not_the_path_it_was_given(tmp_path,
     )
     with tarfile.open(out, "r:gz") as tf:
         assert any("sess-main" in n for n in tf.getnames()), "export did not carry main's store"
+
+
+# ---------------------------------------------------------------------------
+# Tests: settings and sync state do not travel in an archive
+# ---------------------------------------------------------------------------
+
+THEIRS = {
+    "config.json": json.dumps({"note": "from the archive"}),
+    "upload_manifest.json": json.dumps({"dest/sess-a.jsonl": 1}),
+    "last_sync_time": "1.0",
+}
+OURS = {
+    "config.json": json.dumps({"note": "from this store"}),
+    "upload_manifest.json": json.dumps({"dest/mine.jsonl": 2}),
+    "last_sync_time": "2.0",
+    "no-auto-capture": "",
+    "sync-refused.txt": "refused\n",
+}
+
+
+def _seeded(project):
+    project.mkdir()
+    _seed_recall_project(project, session_id="sess-a", chunk_id="sess-a:t0", knowledge_id="know-a",
+                         journal_focus="focus", channel_id="msg-a", reminder_id="rem-a")
+    return project
+
+
+def _store_with(project, files):
+    store = project / ".synapt" / "recall"
+    store.mkdir(parents=True, exist_ok=True)
+    for name, text in files.items():
+        (store / name).write_text(text)
+    return store
+
+
+def _archive_with(tmp_path, extra):
+    """A real export, plus the members an older or foreign archive may carry."""
+    import io
+    import tarfile
+
+    plain, _ = export_recall_archive(_seeded(tmp_path / "source"), tmp_path / "plain.synapt-archive")
+    out = tmp_path / "foreign.synapt-archive"
+    with tarfile.open(plain, "r:*") as src, tarfile.open(out, "w:gz") as dst:
+        for member in src.getmembers():
+            dst.addfile(member, src.extractfile(member))
+        for name, text in extra.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(text.encode())
+            dst.addfile(info, io.BytesIO(text.encode()))
+    return out
+
+
+def test_export_holds_no_settings_or_sync_state(tmp_path):
+    import tarfile
+
+    source = _seeded(tmp_path / "source")
+    _store_with(source, {**OURS, **THEIRS})
+    archive, _ = export_recall_archive(source, tmp_path / "a.synapt-archive")
+    with tarfile.open(archive) as tf:
+        names = set(tf.getnames())
+    assert "reminders.json" in names  # control: root files are exported
+    assert not names & set(OURS)
+
+
+@pytest.mark.parametrize("mode", ["replace", "merge"])
+def test_import_brings_no_settings(tmp_path, mode):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    summary = import_recall_archive(dest, _archive_with(tmp_path, THEIRS), mode=mode)
+    store = dest / ".synapt" / "recall"
+    assert summary["settings_skipped"] is True
+    assert (store / "reminders.json").exists()  # control: the import did run
+    assert not [n for n in THEIRS if (store / n).exists()]
+
+
+@pytest.mark.parametrize("mode", ["replace", "merge"])
+def test_import_keeps_this_stores_own_settings_and_sync_state(tmp_path, mode):
+    dest = tmp_path / "dest"
+    store = _store_with(dest, OURS)
+    import_recall_archive(dest, _archive_with(tmp_path, THEIRS), mode=mode)
+    assert {n: (store / n).read_text() for n in OURS} == OURS
+
+
+@pytest.mark.parametrize("mode", ["replace", "merge"])
+@pytest.mark.parametrize("name", ["Config.json", "index/../config.json", "no-auto-capture", "notes.txt", "other/x.json"])
+def test_import_skips_a_name_it_does_not_know(tmp_path, mode, name):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    summary = import_recall_archive(dest, _archive_with(tmp_path, {name: "{}"}), mode=mode)
+    left = {p.name.lower() for p in (dest / ".synapt" / "recall").iterdir()}
+    assert "reminders.json" in left
+    assert not left & {"config.json", "no-auto-capture", "notes.txt", "other"}
+    assert summary["settings_skipped"] is name.lower().endswith("config.json")
+
+
+def test_import_refuses_a_member_beside_the_extract_folder(tmp_path):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with pytest.raises(ValueError, match="Unsafe archive member path"):
+        import_recall_archive(dest, _archive_with(tmp_path, {"../archive-2/x": "{}"}), mode="replace")
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_command_and_tool_say_settings_were_not_imported(tmp_path, monkeypatch, capsys, held):
+    from synapt.recall.cli import cmd_import
+    from synapt.recall.server import recall_import
+
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(dest))
+    archive = _archive_with(tmp_path, THEIRS if held else {})
+    line = "Settings in the archive were not imported. Yours are unchanged."
+    cmd_import(SimpleNamespace(archive=str(archive), merge=False, replace=True, path=None))
+    assert (line in capsys.readouterr().out) is held
+    assert (line in recall_import(str(archive), mode="merge")) is held
+
+
+def test_sync_push_sends_no_extra_file_from_outside_the_project(tmp_path, monkeypatch, capsys):
+    from synapt.recall.cli import cmd_sync
+
+    api, modules = _sync_api(return_value=PRIVATE)
+    project = _sync_project(tmp_path)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x")
+    extra = ["audit.jsonl", "../outside.txt", str(outside)]
+    try:
+        (project / "link.txt").symlink_to(outside)
+        extra.append("link.txt")
+    except OSError:
+        pass  # Windows without the symlink right
+    _store_with(project, {"config.json": json.dumps(
+        {"sync": {"provider": "hf", "repo_id": "me/logs", "auto_sync": True, "extra_files": extra}})})
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("HF_TOKEN", "fake-token")
+    with patch.dict("sys.modules", modules):
+        cmd_sync(SimpleNamespace(repo=None, direction="push"))
+    sent = {c.kwargs["path_in_repo"] for c in api.upload_file.call_args_list}
+    assert "audit.jsonl" in sent
+    assert not sent & {"outside.txt", "link.txt"}
+    err = capsys.readouterr().err
+    for name in extra[1:]:
+        assert f"Not sent: {name} is outside the project." in err
+
+
+def test_a_refusal_note_that_cannot_be_deleted_does_not_stop_the_sync(tmp_path):
+    api, modules = _sync_api(return_value=PRIVATE)
+    project = _sync_project(tmp_path)
+    (_store_with(project, {}) / "sync-refused.txt").mkdir()  # unlink on a folder raises on every platform
+    assert _send(project, modules) == 2

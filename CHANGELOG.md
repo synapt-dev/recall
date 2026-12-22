@@ -37,6 +37,9 @@ All notable changes to synapt are documented here.
   first. The semantic retry in `recall_quick` does the same. While an embedding
   build is running, its thread keeps the old copy until it ends, so two are still
   held in that window.
+- `synapt recall export` and `import` carry a fixed list of known files. Settings
+  and sync state stay with the store they are in: an import never changes them,
+  and says so when the archive held some.
 
 ### Removed
 

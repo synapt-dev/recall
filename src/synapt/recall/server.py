@@ -2418,7 +2418,7 @@ def recall_import(archive_path: str, mode: str = "replace") -> str:
         archive_path: Path to the exported .synapt-archive file.
         mode: Either "replace" or "merge".
     """
-    from synapt.recall.archive import import_recall_archive
+    from synapt.recall.archive import SETTINGS_SKIPPED_LINE, import_recall_archive
 
     try:
         summary = import_recall_archive(None, Path(archive_path), mode=mode)
@@ -2431,6 +2431,7 @@ def recall_import(archive_path: str, mode: str = "replace") -> str:
         f"  - chunks: {summary.get('chunk_count', 0)}\n"
         f"  - knowledge: {summary.get('knowledge_count', 0)}\n"
         f"  - store: {summary.get('data_dir', '?')}"
+        + (f"\n  - {SETTINGS_SKIPPED_LINE}" if summary.get("settings_skipped") else "")
     )
 
 

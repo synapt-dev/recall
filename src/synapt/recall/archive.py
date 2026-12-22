@@ -19,6 +19,7 @@ import io
 import json
 import os
 import shutil
+import sys
 import tarfile
 import tempfile
 import time
@@ -29,13 +30,21 @@ from synapt.recall.core import project_data_dir, project_archive_dir
 
 ARCHIVE_FORMAT_VERSION = "1"
 ARCHIVE_EXTENSION = ".synapt-archive"
+# What an archive may hold. Export writes these and import reads these, matched exactly; any other name is skipped.
 _ROOT_EXPORT_FILES = (
     "compaction-summaries.json",
-    "config.json",
     "dedup_decisions.jsonl",
     "knowledge.jsonl",
-    "last_sync_time",
     "reminders.json",
+)
+SETTINGS_SKIPPED_LINE = "Settings in the archive were not imported. Yours are unchanged."
+_EXPORT_DIRS = ("channels", "index", "worktrees")
+# Settings and sync state belong to the machine they are on: never exported, never imported, kept by a replace.
+_LOCAL_FILES = (
+    "config.json",
+    "last_sync_time",
+    "no-auto-capture",
+    "sync-refused.txt",
     "upload_manifest.json",
 )
 
@@ -291,22 +300,33 @@ def _load_archive_manifest(archive_path: Path) -> dict:
     return manifest
 
 
-def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> None:
-    """Extract archive members under *dest_dir* with path traversal protection."""
+def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> bool:
+    """Extract the known archive members under *dest_dir* with path traversal protection.
+
+    Returns True when the archive held a config file, which is never extracted.
+    """
     root = dest_dir.resolve()
+    held_config = False
     with tarfile.open(archive_path, "r:*") as tf:
         for member in tf.getmembers():
             if member.name == "manifest.json" or not member.isfile():
                 continue
             target = (root / member.name).resolve()
-            if not str(target).startswith(str(root)):
+            if not target.is_relative_to(root):
                 raise ValueError(f"Unsafe archive member path: {member.name}")
+            # Judge the resolved path: "index/../config.json" is config.json.
+            parts = target.relative_to(root).parts
+            known = parts[0] in _EXPORT_DIRS if len(parts) > 1 else parts in {(n,) for n in _ROOT_EXPORT_FILES}
+            if not known:
+                held_config = held_config or [p.lower() for p in parts] == ["config.json"]
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             extracted = tf.extractfile(member)
             if extracted is None:
                 continue
             with open(target, "wb") as f:
                 shutil.copyfileobj(extracted, f)
+    return held_config
 
 
 def _worktree_name_map(extracted_dir: Path, project_dir: Path) -> dict[str, str]:
@@ -581,7 +601,8 @@ def import_recall_archive(
 ) -> dict:
     """Import a portable recall archive into *project_dir*.
 
-    ``mode="replace"`` fully restores the archived data directory.
+    ``mode="replace"`` restores the archived data and keeps this store's own
+    settings and sync state (``_LOCAL_FILES``).
     ``mode="merge"`` merges transcripts, journals, channels, reminders,
     and reconstructs a merged monolithic recall index from both sources.
 
@@ -597,6 +618,7 @@ def import_recall_archive(
     bytes came from, the other where they landed. Archives written before
     the manifest carried ``data_dir`` have no provenance to report, and the
     key is omitted rather than set to ``None``, so absent reads as absent.
+    ``settings_skipped`` is True when the archive held a config file.
     """
     project_dir = _resolve_project_dir(project_dir)
     if mode not in {"replace", "merge"}:
@@ -609,7 +631,7 @@ def import_recall_archive(
     with tempfile.TemporaryDirectory(prefix="synapt-recall-import-") as tmp:
         extracted_dir = Path(tmp) / "archive"
         extracted_dir.mkdir(parents=True, exist_ok=True)
-        _safe_extract_archive(archive_path, extracted_dir)
+        settings_skipped = _safe_extract_archive(archive_path, extracted_dir)
 
         data_dir = _data_dir(project_dir)
         if mode == "replace":
@@ -622,6 +644,9 @@ def import_recall_archive(
                 if src_wt.exists() and not dst_wt.exists():
                     src_wt.rename(dst_wt)
 
+            for name in _LOCAL_FILES:
+                if (data_dir / name).is_file():
+                    shutil.copy2(data_dir / name, extracted_dir / name)
             if data_dir.exists():
                 shutil.rmtree(data_dir)
             data_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -632,6 +657,7 @@ def import_recall_archive(
                 summary["source_data_dir"] = source_store
             summary["data_dir"] = str(data_dir)
             summary["mode"] = "replace"
+            summary["settings_skipped"] = settings_skipped
             return summary
 
         # Merge mode
@@ -670,17 +696,9 @@ def import_recall_archive(
         if imported_dedup.is_file():
             _merge_jsonl_lines(imported_dedup, data_dir / "dedup_decisions.jsonl")
 
-        for name in (
-            "compaction-summaries.json",
-            "config.json",
-            "upload_manifest.json",
-            "last_sync_time",
-        ):
-            src = extracted_dir / name
-            dst = data_dir / name
-            if src.is_file() and not dst.exists():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
+        imported_summaries = extracted_dir / "compaction-summaries.json"
+        if imported_summaries.is_file() and not (data_dir / imported_summaries.name).exists():
+            shutil.copy2(imported_summaries, data_dir / imported_summaries.name)
 
         merged_index_stats = _rebuild_merged_index(
             data_dir / "index",
@@ -700,6 +718,7 @@ def import_recall_archive(
             summary["source_data_dir"] = source_store
         summary["data_dir"] = str(data_dir)
         summary["mode"] = "merge"
+        summary["settings_skipped"] = settings_skipped
         summary["session_count"] = len({c.session_id for c in merged_chunks})
         return summary
 
@@ -891,7 +910,8 @@ def upload_to_hf(
         repo_id: HuggingFace dataset repo ID (e.g., "user/synapt-session-logs").
         token: HF API token. Falls back to _get_hf_token().
         extra_files: Project-relative paths to upload alongside transcripts
-            (e.g., ["docs/audit.jsonl"]).  Uploaded unscrubbed.
+            (e.g., ["docs/audit.jsonl"]).  Uploaded unscrubbed. One that
+            resolves outside the project is skipped with a printed line.
 
     Returns:
         Number of files uploaded.
@@ -921,7 +941,10 @@ def upload_to_hf(
         except OSError:
             pass
         raise
-    note.unlink(missing_ok=True)
+    try:
+        note.unlink(missing_ok=True)
+    except OSError:
+        pass
 
     # --- Transcript upload from all worktrees ---
     from synapt.recall.core import all_worktree_archive_dirs
@@ -982,6 +1005,9 @@ def upload_to_hf(
     for rel_path in (extra_files or []):
         fp = project_dir / rel_path
         if not fp.exists():
+            continue
+        if not fp.resolve().is_relative_to(project_dir.resolve()):
+            print(f"synapt: Not sent: {rel_path} is outside the project.", file=sys.stderr)
             continue
         try:
             api.upload_file(

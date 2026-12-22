@@ -3052,7 +3052,7 @@ def cmd_export(args: argparse.Namespace) -> None:
 
 def cmd_import(args: argparse.Namespace) -> None:
     """Import portable recall state from a .synapt-archive file."""
-    from synapt.recall.archive import import_recall_archive
+    from synapt.recall.archive import SETTINGS_SKIPPED_LINE, import_recall_archive
 
     # Same rule as export: None resolves via SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT
     # + inference.
@@ -3075,6 +3075,8 @@ def cmd_import(args: argparse.Namespace) -> None:
         f"knowledge={summary.get('knowledge_count', 0)} "
         f"store={summary.get('data_dir', '?')}"
     )
+    if summary.get("settings_skipped"):
+        print(f"  {SETTINGS_SKIPPED_LINE}")
 
 
 def _find_live_transcript(project: Path, session_id: str) -> Path | None:
