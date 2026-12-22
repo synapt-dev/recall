@@ -27,6 +27,13 @@ All notable changes to synapt are documented here.
   file is not valid JSON (a trailing comma left by a hand edit): it leaves the file
   byte for byte as it was and says why. It used to treat the file as empty and
   write back only the hooks, losing every other setting.
+- The MCP server no longer holds two copies of its index while it reloads. After
+  a write to the store, the next search reloads the index, and the old copy used
+  to stay in memory until the new one was ready, so a server that wrote and
+  searched often grew far past the size of one index. It now drops the old copy
+  first. The semantic retry in `recall_quick` does the same. While an embedding
+  build is running, its thread keeps the old copy until it ends, so two are still
+  held in that window.
 
 ### Removed
 

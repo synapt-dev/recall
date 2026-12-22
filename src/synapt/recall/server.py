@@ -35,6 +35,7 @@ import re
 import sqlite3
 import threading
 import time
+import weakref
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -339,10 +340,19 @@ def _get_index(use_embeddings: bool = True) -> TranscriptIndex | None:
             )
         )
         if needs_reload:
-            # Close old DB connection before replacing cached index
-            if _cached_index is not None and getattr(_cached_index, '_db', None) is not None:
-                with contextlib.suppress(Exception):
-                    _cached_index._db.close()
+            # Let go of the old index BEFORE loading the new one, then hand its heap back: holding it
+            # through TranscriptIndex.load kept two whole indexes at once, and nothing trimmed after a
+            # reload, so a server whose seat wrote and searched grew from ~1.5 to ~3 GB in minutes
+            # (measured 2026-12-21). A load that fails leaves no index, and the next call loads again.
+            if _cached_index is not None:
+                if getattr(_cached_index, '_db', None) is not None:
+                    with contextlib.suppress(Exception):
+                        _cached_index._db.close()
+                _cached_index = None
+                import gc
+
+                gc.collect()
+                _trim_allocator()
             _load_t0 = _time.monotonic()
             logging.getLogger("synapt.recall").info("Loading index from %s ...", index_dir)
             _index_loading_since = _time.monotonic()
@@ -1343,10 +1353,22 @@ def _recall_quick_impl(
         # fact in vector space). Retry once through an embeddings-enabled
         # index. If that also finds nothing, the miss is reported from THAT
         # index, so "semantic search was also used" reflects what ran.
+        # Let go of the keyword index first when the fallback is about to
+        # reload: a local reference here kept the old index alive through the
+        # load, so this path held two whole indexes even after _get_index
+        # dropped its own. The weak reference still tells whether the same
+        # index came back, which must not be searched twice.
+        keyword_index = weakref.ref(index)
+        if semantic_fallback and not _cached_has_embeddings:
+            index = None
         sem_index = (
             _get_index(use_embeddings=True) if semantic_fallback else None
         )
-        if sem_index is not None and sem_index is not index:
+        if index is None and sem_index is None:
+            return _with_query_freshness(
+                _index_missing_message(project_index_dir()), freshness_line,
+            )
+        if sem_index is not None and sem_index is not keyword_index():
             result = sem_index.lookup(
                 query,
                 max_chunks=5,
@@ -1360,6 +1382,7 @@ def _recall_quick_impl(
             )
             if result:
                 return _with_query_freshness(result, freshness_line)
+        if sem_index is not None:
             index = sem_index
         # A fresh index holds chunks and no clusters or saved knowledge, and
         # concise/summary depth cannot see a chunk that has no parent cluster.
