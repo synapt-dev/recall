@@ -2513,7 +2513,13 @@ def recall_stats() -> str:
                         "Run `synapt recall build` (it waits until done) to build them."
                     )
             else:
-                provider_name = stats.get("embedding_provider")
+                # Naming the provider loads no local model; it says whether search can use these embeddings.
+                provider = None
+                with contextlib.suppress(Exception):
+                    from synapt.recall.embeddings import get_embedding_provider
+
+                    provider = get_embedding_provider()
+                provider_name = type(provider).__name__ if provider else None
                 suffix = f" ({provider_name})" if provider_name else ""
                 lines.append(f"Embeddings: {embedded} of {total_chunks} chunks{suffix}")
         elif stats.get("embeddings_active"):

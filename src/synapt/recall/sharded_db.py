@@ -25,7 +25,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 from synapt.recall.sharding import is_sharded, list_shards, shard_name_for_index
-from synapt.recall.storage import RecallDB
+from synapt.recall.storage import RecallDB, _schema_reads_alone
 
 
 def _flat_vector_count(path: Path) -> "int | None":
@@ -425,8 +425,8 @@ class ShardedRecallDB:
         return tools | t, files | f
 
     def summary(self) -> dict:
-        """The index's totals, asked of the store: the same dict as ``TranscriptIndex.stats()`` for the same store,
-        with no chunk list built. A whole index costs over 1 GB on a large store, to print a page of counts."""
+        """The index's totals, asked of the store: the same dict as ``TranscriptIndex.stats()`` on an index
+        loaded without embeddings, with no chunk list built. A whole index costs over 1 GB on a large store, to print a page of counts."""
         overlay_ids = {chunk_id for chunk_id, _ in self._index.query_tail_chunk_refs()}
         suppressed = self._suppressed_base_sessions()
         count, sessions, earliest, latest = 0, set(), "", ""
@@ -1321,13 +1321,19 @@ def open_for_stats(index_dir: Path) -> tuple[ShardedRecallDB | None, dict]:
     """The store opened read-only and its ``summary()``, for a caller that prints counts and closes it.
 
     ``(None, {})`` when the store cannot be read this way (no database yet, a schema older than the query tail, a
-    lock, damage): the caller then loads the index as before, which migrates the store or raises the named error.
+    lock, damage, access rows an older build left in the index): the caller then loads the index as before, which
+    migrates the store or raises the named error.
     """
-    if not (index_dir / "recall.db").exists() and not is_sharded(index_dir):
+    recall_db = index_dir / "recall.db"
+    if not is_sharded(index_dir) and not (recall_db.exists() and _schema_reads_alone(recall_db)):
         return None, {}
     db = None
     try:
         db = ShardedRecallDB.open_readonly(index_dir)
+        if db._index._index_has_access_rows():
+            # Only an ordinary open moves these into access.db, where the counts are read.
+            db.close()
+            return None, {}
         return db, db.summary()
     except sqlite3.Error:
         logger.debug("no read-only summary for %s", index_dir, exc_info=True)

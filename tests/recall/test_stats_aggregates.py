@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from synapt.recall.core import TranscriptChunk, TranscriptIndex
-from synapt.recall.sharded_db import ShardedRecallDB
+from synapt.recall.sharded_db import ShardedRecallDB, open_for_stats
 from synapt.recall.storage import RecallDB
 
 
@@ -237,6 +237,55 @@ class TestShardedAggregateParity(unittest.TestCase):
                     db.close()
                 self.assertEqual(want["chunk_count"], 3 if suppresses_base else 4)
                 self.assertEqual(want["date_range"]["earliest"], "2026-01-01T00:00:00Z")
+
+    def _tool(self):
+        from synapt.recall import server
+
+        with (mock.patch.object(server, "project_index_dir", return_value=self.index_dir),
+              mock.patch.object(server, "_cached_index", None)):
+            text = server.recall_stats()
+            if server._cached_index is not None:
+                server._cached_index._db.close()
+        return text
+
+    def _monolithic(self):
+        db = RecallDB(self.index_dir / "recall.db")
+        db.save_chunks([make_chunk("a:t0", "a", "2026-01-01T00:00:00Z", "one")])
+        return db
+
+    def test_access_rows_an_older_build_left_in_the_index_are_counted(self):
+        import sqlite3
+
+        self._monolithic().close()
+        conn = sqlite3.connect(self.index_dir / "recall.db")
+        conn.execute("INSERT INTO access_log (item_type, item_id, query, score, session_id, context, created_at) "
+                     "VALUES ('chunk', 'a:t0', 'q', 1.0, 's', 'search', '2026-01-01T00:00:00')")
+        conn.commit()
+        conn.close()
+        self.assertIn("Access events: 1 ", self._tool())
+
+    def test_a_damaged_store_is_left_to_the_load(self):
+        """Pages still in the -wal must not make a damaged file look healthy."""
+        db = self._monolithic()
+        self.addCleanup(db.close)
+        path = self.index_dir / "recall.db"
+        self.assertTrue((self.index_dir / "recall.db-wal").exists())
+        with open(path, "r+b") as f:
+            f.write(b"x" * 4096)
+        self.assertEqual(open_for_stats(self.index_dir), (None, {}))
+
+    def test_the_embeddings_line_names_the_provider(self):
+        db = self._monolithic()
+        db.save_embeddings({r[0]: [0.1] * 384 for r in db._conn.execute("SELECT rowid FROM chunks").fetchall()})
+        db.close()
+
+        class SomeEmbeddings:
+            pass
+
+        for provider, line in ((SomeEmbeddings(), "Embeddings: 1 of 1 chunks (SomeEmbeddings)\n"),
+                               (None, "Embeddings: 1 of 1 chunks\n")):
+            with mock.patch("synapt.recall.embeddings.get_embedding_provider", return_value=provider):
+                self.assertIn(line, self._tool())
 
     def test_neither_stats_command_loads_the_index(self):
         """A page of counts must not hold a whole index: both commands print it with the load forbidden."""
