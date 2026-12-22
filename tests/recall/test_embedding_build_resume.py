@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -100,7 +101,7 @@ def _count_copies(monkeypatch) -> list[str]:
     real = shutil.copyfile
 
     def counting(src, dst, *a, **k):
-        copies.append(str(src).rsplit("/", 1)[-1])
+        copies.append(Path(src).name)
         return real(src, dst, *a, **k)
 
     monkeypatch.setattr(shutil, "copyfile", counting)
