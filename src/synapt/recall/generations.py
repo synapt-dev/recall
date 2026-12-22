@@ -369,6 +369,7 @@ def rebuild_and_publish(
 
         # The new shards start empty, so the vectors of unchanged chunks come from the shards being replaced.
         carried: dict = {}
+        lost = 0
         for old_path in list_shards(generation_dir(index_dir, parent) if parent else index_dir):
             try:
                 old = sqlite3.connect(old_path.resolve().as_uri() + "?mode=ro", uri=True)
@@ -377,6 +378,7 @@ def rebuild_and_publish(
                 finally:
                     old.close()
             except sqlite3.Error:
+                lost += 1
                 logger.warning("Could not read the vectors in %s; they will be rebuilt", old_path, exc_info=True)
 
         sorted_chunks = sorted(chunks, key=lambda c: c.timestamp or "")
@@ -385,7 +387,7 @@ def rebuild_and_publish(
             batch = sorted_chunks[offset:offset + SHARD_CHUNK_THRESHOLD]
             shard_path = gen_path / shard_name_for_index(shard_idx)
             shard_db = RecallDB(shard_path)
-            shard_db.save_chunks(batch, carried=carried)
+            lost += shard_db.save_chunks(batch, carried=carried)
             # Force everything out of the WAL into the main file before
             # closing: RecallDB.close() does not checkpoint on its own,
             # and a shard file with pending WAL data is not a complete,
@@ -401,6 +403,16 @@ def rebuild_and_publish(
                 logger.warning("wal_checkpoint failed for %s", shard_path, exc_info=True)
             shard_db.close()
             shard_idx += 1
+
+        if lost:
+            # The content hash does not cover every embedded column: forget it, so the next open embeds what is
+            # missing. Before the publish, so a process killed here costs one resume pass and nothing else.
+            meta = sqlite3.connect(index_dir / "index.db", timeout=30.0)
+            try:
+                with meta:
+                    meta.execute("DELETE FROM metadata WHERE key = 'embedding_hash'")
+            finally:
+                meta.close()
 
         if publish_generation(index_dir, new_name, expected_parent=parent):
             keep = {new_name} | ({parent} if parent else set())

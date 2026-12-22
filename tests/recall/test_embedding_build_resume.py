@@ -119,9 +119,11 @@ def test_a_monolithic_save_drops_the_vector_of_a_changed_chunk(tmp_path):
     db = RecallDB(tmp_path / "recall.db")
     db.save_chunks(_chunks(3))
     db.save_embeddings({r: [0.1] * 384 for r in (1, 2, 3)})
+    db.set_metadata("embedding_hash", "before")
     db.save_chunks(_chunks(3, changed=1))
     kept = db._conn.execute("SELECT id FROM chunks WHERE embedding IS NOT NULL ORDER BY id").fetchall()
     assert [r[0] for r in kept] == ["s:t0", "s:t2"]
+    assert db.get_metadata("embedding_hash") is None, "a dropped embedding left the hash saying all is built"
     db.close()
 
 
@@ -181,3 +183,34 @@ def test_the_build_after_a_rebuild_embeds_only_the_changed_and_new(store):
     _build(store, after)
     assert sorted(t.split("\n")[0] for t in after.texts) == ["question 1 edited", "question 7"]
     assert _current(store) == _flat(store) == [3, 3, 2]
+
+
+def test_a_resume_with_one_pending_shard_copies_that_shard_only(store, monkeypatch):
+    _build(store, _Provider())
+    shard = list_shards(current_generation_dir(store))[1]
+    conn = sqlite3.connect(shard)
+    conn.execute("UPDATE chunks SET embedding = NULL WHERE rowid = 1")
+    conn.commit()
+    conn.close()
+    db = ShardedRecallDB.open(store)
+    db.set_metadata("embedding_hash", "stale")
+    db.close()
+    copies = _count_copies(monkeypatch)
+    _build(store, _Provider())
+    assert copies == ["data_002.db"]
+    assert _current(store) == _flat(store) == [3, 3, 1]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("tools_used", ["Bash"]), ("files_touched", ["a.py"]), ("date_text", "1 October 2026"),
+])
+def test_a_change_outside_the_content_hash_is_embedded_again(store, field, value):
+    _build(store, _Provider())
+    chunks = _chunks(7)
+    setattr(chunks[1], field, value)
+    db = ShardedRecallDB.open(store)
+    db.save_chunks(chunks)
+    db.close()
+    assert sum(_current(store)) == 6
+    _build(store, _Provider())
+    assert _current(store) == _flat(store) == [3, 3, 1]

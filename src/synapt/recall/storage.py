@@ -2334,12 +2334,13 @@ class RecallDB:
 
     def save_chunks(
         self, chunks: list[TranscriptChunk], carried: "dict[str, tuple[bytes, bytes]] | None" = None,
-    ) -> None:
+    ) -> int:
         """Replace all chunks in the database and rebuild the FTS5 index.
 
         Preserves an embedding when a chunk with the same ID has the same text,
         so a stored vector always belongs to the text beside it. ``carried``
         (from :func:`vectors_by_chunk_id`) supplies vectors held elsewhere.
+        Returns how many vectors were dropped because the text changed.
         """
         cur = self._conn.cursor()
 
@@ -2368,6 +2369,7 @@ class RecallDB:
         total = len(chunks)
         log_interval = max(500, total // 10)  # Every 500 or 10%, whichever is larger
         t0 = time.monotonic()
+        dropped = 0
         for i, chunk in enumerate(chunks, 1):
             tools_used = json.dumps(chunk.tools_used)
             files_touched = json.dumps(chunk.files_touched)
@@ -2377,6 +2379,8 @@ class RecallDB:
                 chunk.user_text, chunk.assistant_text, chunk.tool_content, tools_used, files_touched, chunk.date_text,
             ):
                 emb_blob = held[1]
+            elif held is not None:
+                dropped += 1
             cur.execute(
                 "INSERT INTO chunks "
                 "(id, session_id, timestamp, turn_index, user_text, assistant_text, "
@@ -2410,9 +2414,14 @@ class RecallDB:
                     "FTS5 index: %d/%d chunks (%.0f/s, %.0fs remaining)",
                     i, total, rate, eta,
                 )
+        # The content hash does not cover every embedded column, so a drop also forgets the hash: the next open
+        # then embeds what is missing.
+        if dropped:
+            cur.execute("DELETE FROM metadata WHERE key = 'embedding_hash'")
         self._conn.commit()
         elapsed = time.monotonic() - t0
         logger.info("FTS5 index: committed %d chunks in %.1fs", total, elapsed)
+        return dropped
 
     def load_chunks(self) -> list[TranscriptChunk]:
         """Load all chunks from the database, ordered by rowid."""
