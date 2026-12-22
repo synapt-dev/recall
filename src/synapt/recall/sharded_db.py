@@ -409,8 +409,7 @@ class ShardedRecallDB:
         both an excluded and a kept chunk must survive, and subtraction
         would drop it.
         """
-        overlay = self._index.load_query_tail_chunks()
-        overlay_ids = {chunk.id for chunk in overlay}
+        overlay_ids = {chunk_id for chunk_id, _ in self._index.query_tail_chunk_refs()}
         suppressed = self._suppressed_base_sessions()
         sources = self._data_dbs if self._data_dbs else [self._index]
         tools: set[str] = set()
@@ -422,10 +421,45 @@ class ShardedRecallDB:
             )
             tools |= t
             files |= f
-        for chunk in overlay:
-            tools.update(chunk.tools_used)
-            files.update(chunk.files_touched)
-        return tools, files
+        t, f = self._index.distinct_tools_files(table="query_tail_chunks")
+        return tools | t, files | f
+
+    def summary(self) -> dict:
+        """The index's totals, asked of the store: the same dict as ``TranscriptIndex.stats()`` for the same store,
+        with no chunk list built. A whole index costs over 1 GB on a large store, to print a page of counts."""
+        overlay_ids = {chunk_id for chunk_id, _ in self._index.query_tail_chunk_refs()}
+        suppressed = self._suppressed_base_sessions()
+        count, sessions, earliest, latest = 0, set(), "", ""
+
+        def add(session_id: str, timestamp: str) -> None:
+            nonlocal count, earliest, latest
+            count += 1
+            sessions.add(session_id)
+            if timestamp:
+                earliest = min(earliest or timestamp, timestamp)
+                latest = max(latest, timestamp)
+
+        for db in self._data_dbs or [self._index]:
+            for chunk_id, session_id, timestamp in db.iter_chunk_keys():
+                if chunk_id not in overlay_ids and session_id not in suppressed:
+                    add(session_id, timestamp)
+        for _, session_id, timestamp in self._index.iter_chunk_keys("query_tail_chunks"):
+            add(session_id, timestamp)
+        if not count:
+            return {"chunk_count": 0, "session_count": 0}
+        tools, files = self.distinct_tools_files()
+        return {
+            "chunk_count": count,
+            "session_count": len(sessions),
+            "date_range": {"earliest": earliest, "latest": latest},
+            "avg_chunks_per_session": count / len(sessions),
+            "total_tools_used": len(tools),
+            "total_files_touched": len(files),
+            "embeddings_active": self.has_embeddings(),
+            "embedding_provider": None,
+            "storage_backend": "sqlite",
+            "knowledge_count": self.knowledge_count(),
+        }
 
     def load_chunk_by_rowid(self, rowid: int):  # noqa: ANN201
         """Load one chunk by shard-qualified rowid."""
@@ -1281,3 +1315,22 @@ class ShardedRecallDB:
         yet created is still sharded, not monolithic.
         """
         return not is_sharded(self._index._path.parent)
+
+
+def open_for_stats(index_dir: Path) -> tuple[ShardedRecallDB | None, dict]:
+    """The store opened read-only and its ``summary()``, for a caller that prints counts and closes it.
+
+    ``(None, {})`` when the store cannot be read this way (no database yet, a schema older than the query tail, a
+    lock, damage): the caller then loads the index as before, which migrates the store or raises the named error.
+    """
+    if not (index_dir / "recall.db").exists() and not is_sharded(index_dir):
+        return None, {}
+    db = None
+    try:
+        db = ShardedRecallDB.open_readonly(index_dir)
+        return db, db.summary()
+    except sqlite3.Error:
+        logger.debug("no read-only summary for %s", index_dir, exc_info=True)
+        if db is not None:
+            db.close()
+        return None, {}
