@@ -23,6 +23,7 @@ All notable changes to synapt are documented here.
 
 ### Fixed
 
+- An index rebuild of a sharded store keeps the chunk embeddings of chunks whose text did not change; it used to drop them all. A chunk whose text changed under the same id no longer keeps its old embedding.
 - Installing the hooks no longer replaces `~/.claude/settings.json` when that
   file is not valid JSON (a trailing comma left by a hand edit): it leaves the file
   byte for byte as it was and says why. It used to treat the file as empty and

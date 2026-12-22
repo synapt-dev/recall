@@ -48,6 +48,25 @@ _EMBEDDING_BYTES = struct.calcsize(_EMBEDDING_FMT)
 _ID_LOOKUP_CHUNK = 500
 
 
+def _chunk_text_digest(*columns: "str | None") -> bytes:
+    """Digest of the stored columns a chunk's embedded text is made from."""
+    h = hashlib.sha256()
+    for value in columns:
+        data = (value or "").encode("utf-8", "surrogatepass")
+        h.update(b"%d:" % len(data))
+        h.update(data)
+    return h.digest()
+
+
+def vectors_by_chunk_id(conn: sqlite3.Connection) -> "dict[str, tuple[bytes, bytes]]":
+    """``{chunk id: (text digest, embedding blob)}`` for every embedded chunk in *conn*."""
+    rows = conn.execute(
+        "SELECT id, user_text, assistant_text, tool_content, tools_used, files_touched, date_text, embedding "
+        "FROM chunks WHERE embedding IS NOT NULL"
+    )
+    return {r[0]: (_chunk_text_digest(r[1], r[2], r[3], r[4], r[5], r[6]), r[7]) for r in rows}
+
+
 def pack_embedding(embedding: "list[float]") -> bytes:
     """Pack ONE embedding into the store's fixed-width blob.
 
@@ -2313,22 +2332,20 @@ class RecallDB:
         ).fetchall()
         return [(row[0], row[1]) for row in rows]
 
-    def save_chunks(self, chunks: list[TranscriptChunk]) -> None:
+    def save_chunks(
+        self, chunks: list[TranscriptChunk], carried: "dict[str, tuple[bytes, bytes]] | None" = None,
+    ) -> None:
         """Replace all chunks in the database and rebuild the FTS5 index.
 
-        Preserves existing embeddings by matching on chunk ID.  If a chunk
-        already exists with an embedding, the embedding is carried over to
-        the new row.
+        Preserves an embedding when a chunk with the same ID has the same text,
+        so a stored vector always belongs to the text beside it. ``carried``
+        (from :func:`vectors_by_chunk_id`) supplies vectors held elsewhere.
         """
         cur = self._conn.cursor()
 
         # Snapshot existing embeddings keyed by chunk ID before wiping
-        existing_embs: dict[str, bytes] = {}
-        rows = cur.execute(
-            "SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL"
-        ).fetchall()
-        for r in rows:
-            existing_embs[r[0]] = r[1]
+        existing_embs = dict(carried or {})
+        existing_embs.update(vectors_by_chunk_id(self._conn))
 
         # Disable triggers during bulk delete to avoid per-row FTS deletes
         # (we do a single 'delete-all' instead, which is O(1) vs O(n))
@@ -2352,7 +2369,14 @@ class RecallDB:
         log_interval = max(500, total // 10)  # Every 500 or 10%, whichever is larger
         t0 = time.monotonic()
         for i, chunk in enumerate(chunks, 1):
-            emb_blob = existing_embs.get(chunk.id)
+            tools_used = json.dumps(chunk.tools_used)
+            files_touched = json.dumps(chunk.files_touched)
+            emb_blob = None
+            held = existing_embs.get(chunk.id)
+            if held is not None and held[0] == _chunk_text_digest(
+                chunk.user_text, chunk.assistant_text, chunk.tool_content, tools_used, files_touched, chunk.date_text,
+            ):
+                emb_blob = held[1]
             cur.execute(
                 "INSERT INTO chunks "
                 "(id, session_id, timestamp, turn_index, user_text, assistant_text, "
@@ -2366,8 +2390,8 @@ class RecallDB:
                     chunk.turn_index,
                     chunk.user_text,
                     chunk.assistant_text,
-                    json.dumps(chunk.tools_used),
-                    json.dumps(chunk.files_touched),
+                    tools_used,
+                    files_touched,
                     chunk.tool_content,
                     chunk.date_text,
                     chunk.transcript_path,

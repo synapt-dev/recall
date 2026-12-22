@@ -349,9 +349,10 @@ def rebuild_and_publish(
     """
     from synapt.recall.sharding import (
         SHARD_CHUNK_THRESHOLD,
+        list_shards,
         shard_name_for_index,
     )
-    from synapt.recall.storage import RecallDB
+    from synapt.recall.storage import RecallDB, vectors_by_chunk_id
 
     generations_root(index_dir).mkdir(parents=True, exist_ok=True)
 
@@ -363,13 +364,25 @@ def rebuild_and_publish(
         gen_path = generation_dir(index_dir, new_name)
         gen_path.mkdir(parents=True, exist_ok=False)
 
+        # The new shards start empty, so the vectors of unchanged chunks come from the shards being replaced.
+        carried: dict = {}
+        for old_path in list_shards(generation_dir(index_dir, parent) if parent else index_dir):
+            try:
+                old = sqlite3.connect(old_path.resolve().as_uri() + "?mode=ro", uri=True)
+                try:
+                    carried.update(vectors_by_chunk_id(old))
+                finally:
+                    old.close()
+            except sqlite3.Error:
+                logger.warning("Could not read the vectors in %s; they will be rebuilt", old_path, exc_info=True)
+
         sorted_chunks = sorted(chunks, key=lambda c: c.timestamp or "")
         shard_idx = 1
         for offset in range(0, len(sorted_chunks), SHARD_CHUNK_THRESHOLD):
             batch = sorted_chunks[offset:offset + SHARD_CHUNK_THRESHOLD]
             shard_path = gen_path / shard_name_for_index(shard_idx)
             shard_db = RecallDB(shard_path)
-            shard_db.save_chunks(batch)
+            shard_db.save_chunks(batch, carried=carried)
             # Force everything out of the WAL into the main file before
             # closing: RecallDB.close() does not checkpoint on its own,
             # and a shard file with pending WAL data is not a complete,
