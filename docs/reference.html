@@ -414,7 +414,7 @@
       <table>
         <tr><th>Parameter</th><th>Type</th><th>Default</th><th>Description</th></tr>
         <tr><td><code>archive_path</code></td><td>string</td><td>&mdash;</td><td>Path to the archive file (required)</td></tr>
-        <tr><td><code>mode</code></td><td>string</td><td>"replace"</td><td><code>"replace"</code> for full restore, <code>"merge"</code> to union imported state with local recall data</td></tr>
+        <tr><td><code>mode</code></td><td>string</td><td>none</td><td><code>"merge"</code> to union imported state with local recall data, <code>"replace"</code> to swap the store for the archive (your earlier store is kept beside it). With no mode, a store that already holds data is refused</td></tr>
       </table>
     </div>
 

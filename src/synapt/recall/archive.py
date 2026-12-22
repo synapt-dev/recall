@@ -18,6 +18,7 @@ import copy
 import io
 import json
 import os
+import secrets
 import shutil
 import sys
 import tarfile
@@ -26,7 +27,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from synapt.recall.core import project_data_dir, project_archive_dir
+from synapt.recall.core import BEFORE_IMPORT_PREFIX, INCOMING_PREFIX, project_data_dir, project_archive_dir
 
 ARCHIVE_FORMAT_VERSION = "1"
 ARCHIVE_EXTENSION = ".synapt-archive"
@@ -37,7 +38,6 @@ _ROOT_EXPORT_FILES = (
     "knowledge.jsonl",
     "reminders.json",
 )
-SETTINGS_SKIPPED_LINE = "Settings in the archive were not imported. Yours are unchanged."
 _EXPORT_DIRS = ("channels", "index", "worktrees")
 # Settings and sync state belong to the machine they are on: never exported, never imported, kept by a replace.
 _LOCAL_FILES = (
@@ -593,18 +593,89 @@ def _rebuild_merged_index(
     }
 
 
+def store_holds_data(store: Path) -> bool:
+    """True when *store* has any file besides locks, logs, settings and sync state."""
+    if not store.is_dir():
+        return False
+    for path in store.rglob("*"):
+        rel = path.relative_to(store)
+        if path.is_dir() or rel.parts[0].endswith(".lock.waiting") or path.name.endswith((".lock", ".log")):
+            continue
+        if rel.as_posix() not in _LOCAL_FILES + ("hook-runs.jsonl", "build-deferrals.jsonl", "spawn_state.json"):
+            return True
+    return False
+
+
+def _swap_in_store(new_store: Path, store: Path) -> Path | None:
+    """Put a copy of *new_store* at *store*; return where the earlier store is kept, or None if it held no data.
+
+    The copy is made beside the live store and swapped in by two renames, so a failed copy never touches the live
+    one. A stop between the renames is repaired by ``core._repair_stopped_import``.
+    """
+    from synapt.recall.cli import _acquire_build_lock, _build_lock_busy_message, _release_build_lock
+
+    stamp = f"{int(time.time())}-{secrets.token_hex(4)}"
+    incoming = store.with_name(INCOMING_PREFIX + stamp)
+    before = store.with_name(BEFORE_IMPORT_PREFIX + stamp)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    lock = None
+    if store.exists():
+        lock = _acquire_build_lock(store, timeout=0)
+        if lock is None:
+            raise RuntimeError(f"a build is using {store} ({_build_lock_busy_message(store)}). "
+                               "Nothing was changed. Try again when it ends.")
+    try:
+        shutil.copytree(new_store, incoming)
+        if store.exists():
+            if os.name == "nt" and lock is not None:  # Windows does not rename a folder with an open file in it
+                _release_build_lock(lock)
+                lock = None
+            store.rename(before)
+        incoming.rename(store)
+    except BaseException:
+        if before.exists():
+            if store.exists():  # something made a new store in the gap; keep it, out of the way
+                store.rename(store.with_name(f"recall.made-during-import-{stamp}"))
+            before.rename(store)
+        shutil.rmtree(incoming, ignore_errors=True)
+        raise
+    finally:
+        if lock is not None:
+            _release_build_lock(lock)
+    if store_holds_data(before):
+        return before
+    shutil.rmtree(before, ignore_errors=True)
+    return None
+
+
+def import_notes(summary: dict) -> list[str]:
+    """The lines a person needs after an import, for the command and the tool."""
+    notes = []
+    if summary.get("settings_skipped"):
+        notes.append("Settings in the archive were not imported. Yours are unchanged.")
+    if summary.get("kept_store"):
+        notes.append(f"Your earlier store is kept at {summary['kept_store']} "
+                     f"({summary.get('kept_bytes', 0) / 1e6:.1f} MB). Delete it when you no longer need it.")
+        notes.append("Restart your agent so it opens the new store.")
+    return notes
+
+
 def import_recall_archive(
     project_dir: Path | None,
     archive_path: Path,
     *,
-    mode: str = "replace",
+    mode: str | None = None,
 ) -> dict:
     """Import a portable recall archive into *project_dir*.
 
     ``mode="replace"`` restores the archived data and keeps this store's own
-    settings and sync state (``_LOCAL_FILES``).
+    settings and sync state (``_LOCAL_FILES``). The earlier store is kept beside
+    the new one; the summary carries it as ``kept_store`` and ``kept_bytes``.
     ``mode="merge"`` merges transcripts, journals, channels, reminders,
     and reconstructs a merged monolithic recall index from both sources.
+
+    With no mode, an import into a store without data is a replace, and one into
+    a store that holds data raises ValueError and changes nothing.
 
     *project_dir* follows the same rule as :func:`export_recall_archive`:
     ``None`` resolves via ``SYNAPT_RECALL_ROOT`` / ``GRIPSPACE_ROOT`` and
@@ -621,10 +692,19 @@ def import_recall_archive(
     ``settings_skipped`` is True when the archive held a config file.
     """
     project_dir = _resolve_project_dir(project_dir)
-    if mode not in {"replace", "merge"}:
+    if mode not in {None, "replace", "merge"}:
         raise ValueError("mode must be 'replace' or 'merge'")
 
     project_dir = project_dir.resolve()
+    if mode is None:
+        store = _data_dir(project_dir)
+        if store_holds_data(store):
+            raise ValueError(
+                f"the store at {store} already holds data. Nothing was changed. Choose merge to add the archive to "
+                "it, or replace to swap it for the archive (your earlier store is kept beside it). "
+                "On the command line: --merge or --replace."
+            )
+        mode = "replace"
     archive_path = archive_path.expanduser().resolve()
     manifest = _load_archive_manifest(archive_path)
 
@@ -647,11 +727,10 @@ def import_recall_archive(
             for name in _LOCAL_FILES:
                 if (data_dir / name).is_file():
                     shutil.copy2(data_dir / name, extracted_dir / name)
-            if data_dir.exists():
-                shutil.rmtree(data_dir)
-            data_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(extracted_dir, data_dir)
+            kept = _swap_in_store(extracted_dir, data_dir)
             summary = dict(manifest)
+            summary["kept_store"] = str(kept) if kept else None
+            summary["kept_bytes"] = sum(p.stat().st_size for p in kept.rglob("*") if p.is_file()) if kept else 0
             source_store = summary.pop("data_dir", None)
             if source_store is not None:
                 summary["source_data_dir"] = source_store

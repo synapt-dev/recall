@@ -224,6 +224,21 @@ def test_session_start_says_a_refused_sync_while_the_note_is_there(monkeypatch, 
     assert "sync refused" not in start()
 
 
+def test_session_start_names_an_earlier_store_only_while_this_one_is_empty(monkeypatch, tmp_path):
+    store = cli.project_data_dir(tmp_path)
+    store.mkdir(parents=True, exist_ok=True)
+
+    def start():
+        return _run_hook(monkeypatch, tmp_path, context_lines=["ctx"])[0]
+
+    assert "An earlier one is at" not in start()  # control: nothing beside it
+    earlier = store.with_name("recall.before-import-1-a")
+    earlier.mkdir()
+    assert f"An earlier one is at {earlier}" in start()
+    (store / "knowledge.jsonl").write_text("{}\n", encoding="utf-8")
+    assert "An earlier one is at" not in start()
+
+
 @pytest.fixture(autouse=True, scope="module")
 def _real_host_lock_untouched():
     """The suite must not take the host build lock at the REAL ``~/.synapt``.

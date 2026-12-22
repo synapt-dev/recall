@@ -2411,14 +2411,15 @@ def recall_export(
     )
 
 
-def recall_import(archive_path: str, mode: str = "replace") -> str:
+def recall_import(archive_path: str, mode: str | None = None) -> str:
     """Import portable recall state from a .synapt-archive file.
 
     Args:
         archive_path: Path to the exported .synapt-archive file.
-        mode: Either "replace" or "merge".
+        mode: Either "replace" or "merge". Needed when the store already holds data;
+            ask the user which one they want. A replace keeps the earlier store beside the new one.
     """
-    from synapt.recall.archive import SETTINGS_SKIPPED_LINE, import_recall_archive
+    from synapt.recall.archive import import_notes, import_recall_archive
 
     try:
         summary = import_recall_archive(None, Path(archive_path), mode=mode)
@@ -2431,7 +2432,7 @@ def recall_import(archive_path: str, mode: str = "replace") -> str:
         f"  - chunks: {summary.get('chunk_count', 0)}\n"
         f"  - knowledge: {summary.get('knowledge_count', 0)}\n"
         f"  - store: {summary.get('data_dir', '?')}"
-        + (f"\n  - {SETTINGS_SKIPPED_LINE}" if summary.get("settings_skipped") else "")
+        + "".join(f"\n  - {line}" for line in import_notes(summary))
     )
 
 

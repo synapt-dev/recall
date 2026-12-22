@@ -23,6 +23,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -5595,6 +5596,51 @@ def _is_initialized_store(recall_dir: Path) -> bool:
     return False
 
 
+BEFORE_IMPORT_PREFIX = "recall.before-import-"
+INCOMING_PREFIX = "recall.incoming-"
+
+
+def _import_leftovers(store: Path) -> tuple[dict[str, Path], dict[str, Path]]:
+    """The earlier stores and the incoming copies beside *store*, each keyed by the stamp in its name."""
+    def by_stamp(prefix: str) -> dict[str, Path]:
+        return {p.name[len(prefix):]: p for p in sorted(store.parent.glob(prefix + "*")) if p.is_dir()}
+    return by_stamp(BEFORE_IMPORT_PREFIX), by_stamp(INCOMING_PREFIX)
+
+
+def _import_stopped_midway(store: Path) -> bool:
+    """True when *store* is missing and an earlier store sits beside an incoming copy."""
+    if store.exists():
+        return False
+    before, incoming = _import_leftovers(store)
+    return bool(before and incoming)
+
+
+def _repair_stopped_import(store: Path) -> None:
+    """Put the earlier store back when a replace import stopped between its two renames.
+
+    Only a pair with one stamp says so. An earlier store alone is a finished import whose new store was removed
+    later, maybe on purpose, so it is left where it is. Anything else is refused, never answered with an empty store.
+    """
+    before, incoming = _import_leftovers(store)
+    if not before or not incoming:
+        return
+    pairs = before.keys() & incoming.keys()
+    if len(pairs) != 1:
+        raise ValueError(
+            f"No recall store at {store}. Earlier stores: {', '.join(map(str, before.values()))}. "
+            f"Unfinished imports: {', '.join(map(str, incoming.values()))}. Nothing was changed. "
+            f"To go back to an earlier store, rename it to {store}. To start empty, move all of these away."
+        )
+    kept = before[pairs.pop()]
+    try:
+        kept.rename(store)
+    except OSError:
+        if not store.exists():
+            raise
+        return  # another process put it back first
+    print(f"synapt: an import stopped before it finished. Your earlier store is back at {store}.", file=sys.stderr)
+
+
 def _nearest_existing_store_root(path: Path, stop_at: Path | None = None) -> Path | None:
     """Walk up from *path* and return the NEAREST ancestor (including
     *path* itself) that already has an initialized ``.synapt/recall``
@@ -5631,7 +5677,8 @@ def _nearest_existing_store_root(path: Path, stop_at: Path | None = None) -> Pat
     limit = stop_at.resolve() if stop_at is not None else home
     current = path.resolve()
     while True:
-        if _is_initialized_store(current / ".synapt" / "recall"):
+        store = current / ".synapt" / "recall"
+        if _is_initialized_store(store) or _import_stopped_midway(store):
             return current
         if current == limit or current == home or current == current.parent:
             return None
@@ -6316,6 +6363,9 @@ def project_data_dir(project_dir: Path | None = None) -> Path:
     # directories on disk. A consumer may install a policy that refuses a
     # resolved data root; with none installed this is a no-op.
     _guard_data_root("project_data_dir", new_dir)
+
+    if not new_dir.exists():
+        _repair_stopped_import(new_dir)
 
     if not new_dir.exists():
         # Tier 1: .synapse/recall/ (intermediate rename era)

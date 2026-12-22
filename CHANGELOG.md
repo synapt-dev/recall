@@ -20,6 +20,11 @@ All notable changes to synapt are documented here.
   `PATH`. Re-running `--install-hooks` from another install replaces the entries
   it wrote earlier rather than adding a second set, and a hook that names the old
   bare command is rewritten.
+- **`synapt recall import` asks how when the store already holds data.** With no
+  mode it refuses and changes nothing; pass `--merge` or `--replace`. A replace
+  keeps your earlier store beside the new one and prints its path, so it takes the
+  room of both until you delete the earlier one. The `recall_import` tool does the
+  same.
 
 ### Fixed
 
