@@ -204,6 +204,26 @@ def _run_hook(monkeypatch, tmp_path, *, source="startup", context_lines=None, tr
     return out.getvalue(), popen_calls
 
 
+def test_session_start_says_a_refused_sync_while_the_note_is_there(monkeypatch, tmp_path):
+    from synapt.recall.archive import SYNC_REFUSED_FILE, save_sync_config
+    save_sync_config(tmp_path, {"sync": {"provider": "hf", "auto_sync": True, "repo_id": "user/repo"}})
+    note = cli.project_data_dir(tmp_path) / SYNC_REFUSED_FILE
+    note.write_text("user/repo is public.\n", encoding="utf-8")
+
+    def start():
+        return _run_hook(monkeypatch, tmp_path, context_lines=["ctx"])[0]
+
+    first = start()
+    assert "WARNING: sync refused. user/repo is public." in first
+    assert "synapt recall sync push" in first
+    assert "sync refused" in start(), "it stays until a check passes"
+    save_sync_config(tmp_path, {"sync": {"auto_sync": False}})
+    assert "sync refused" not in start(), "sync was turned off"
+    save_sync_config(tmp_path, {"sync": {"auto_sync": True}})
+    note.unlink()
+    assert "sync refused" not in start()
+
+
 @pytest.fixture(autouse=True, scope="module")
 def _real_host_lock_untouched():
     """The suite must not take the host build lock at the REAL ``~/.synapt``.
