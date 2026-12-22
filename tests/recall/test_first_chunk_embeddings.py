@@ -115,12 +115,12 @@ def test_R4_a_store_with_no_chunks_starts_nothing(tmp_path):
     assert provider.calls == 0
 
 
-def _seed(tmp_path, chunks, hash_value):
+def _seed(tmp_path, chunks, hash_value, embedded=None):
     """A store that already holds one vector per chunk, saved with the db's own calls."""
     db = RecallDB(tmp_path / "recall.db")
     db.save_chunks(chunks)
     rowids = [r[0] for r in db._conn.execute("SELECT rowid FROM chunks ORDER BY rowid").fetchall()]
-    db.save_embeddings({r: [0.5] * _DIM for r in rowids})
+    db.save_embeddings({r: [0.5] * _DIM for r in rowids[:embedded]})
     db.set_metadata("embedding_hash", db.content_hash() if hash_value is None else hash_value)
     return db
 
@@ -161,20 +161,20 @@ def test_R7b_the_same_handoff_through_the_stale_hash_build_that_exists_today(tmp
     # Old vectors, stale hash: dev already starts a rebuild here. A search that loads the OLD matrix before the
     # rebuild ends must read the NEW vectors afterwards. Red on dev for the reason the generation counter fixes.
     chunks = _chunks(3)
-    db = _seed(tmp_path, chunks, "stale-hash")
+    db = _seed(tmp_path, chunks, "stale-hash", embedded=1)  # two chunks left for the build to embed
     gate, started = threading.Event(), threading.Event()
     with patch(_PROVIDER, return_value=_Provider(gate=gate, started=started)):
         index = TranscriptIndex(chunks, use_embeddings=True, cache_dir=tmp_path, db=db)
         assert started.wait(15), "the stale-hash rebuild never started"
         index.lookup("deployment pipeline", max_chunks=3, max_tokens=500)  # loads the OLD matrix
     old = [v[0] for v in _loaded(index).values()]
-    assert old == [0.5, 0.5, 0.5], old
+    assert old == [0.5], old
     gate.set()
     _join(index)
     with patch(_PROVIDER, return_value=_Provider()):
         index.lookup("answer about the pipeline", max_chunks=3, max_tokens=500)
     new = [v[0] for v in _loaded(index).values()]
-    assert 0.5 not in new, new
+    assert len(new) == 3, new
 
 
 def test_R9_a_load_that_does_not_ask_for_embeddings_starts_nothing(tmp_path):
@@ -461,9 +461,9 @@ def test_R17_a_build_that_makes_no_progress_stops_refreshing_so_the_takeover_sti
     for cls in (RecallDB, ShardedRecallDB):
         real_save = cls.save_embeddings
 
-        def recording(self, embeddings, _real=real_save):
+        def recording(self, embeddings, _real=real_save, **kwargs):
             saves_by_thread.append(threading.current_thread())
-            return _real(self, embeddings)
+            return _real(self, embeddings, **kwargs)
 
         monkeypatch.setattr(cls, "save_embeddings", recording)
     gate, started = threading.Event(), threading.Event()

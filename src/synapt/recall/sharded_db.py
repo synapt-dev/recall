@@ -28,6 +28,20 @@ from synapt.recall.sharding import is_sharded, list_shards, shard_name_for_index
 from synapt.recall.storage import RecallDB
 
 
+def _flat_vector_count(path: Path) -> "int | None":
+    """Vectors in a flat mirror shard, or None when it cannot be read."""
+    if not path.exists():
+        return None
+    try:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            return conn.execute("SELECT count(embedding) FROM chunks").fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
 def _wal_checkpoint_complete(conn: sqlite3.Connection, attempts: int = 3, wait_ms: int = 200) -> bool:
     """Run ``wal_checkpoint(TRUNCATE)`` and read its row: True only when the main file holds every WAL frame.
     A reader's open transaction makes it return busy or checkpoint fewer frames than the log holds; a short
@@ -1029,8 +1043,22 @@ class ShardedRecallDB:
             if sessions.get(rowid) not in suppressed
         }
 
-    def save_embeddings(self, embeddings: dict[int, list[float]]) -> None:
-        """Store chunk embeddings keyed by global sharded rowids."""
+    def embedded_rowids(self) -> set[int]:
+        """Global rowids that hold a full-width chunk embedding."""
+        if self._data_dbs:
+            return {
+                self._encode_chunk_rowid(shard_idx, rowid)
+                for shard_idx, db in enumerate(self._data_dbs, start=1)
+                for rowid in db.embedded_rowids()
+            }
+        return self._index.embedded_rowids()
+
+    def save_embeddings(self, embeddings: dict[int, list[float]], mirror: bool = True) -> set[int]:
+        """Store chunk embeddings keyed by global sharded rowids; returns the shard numbers written.
+
+        ``mirror=False`` leaves the flat mirror for a later :meth:`sync_flat_mirror`, so a build of many
+        batches copies each shard once instead of every shard after every batch.
+        """
         if self._data_dbs:
             grouped: dict[int, dict[int, list[float]]] = {}
             for rowid, emb in embeddings.items():
@@ -1041,7 +1069,11 @@ class ShardedRecallDB:
                     continue
                 grouped.setdefault(shard_idx, {})[local_rowid] = emb
             if not grouped and embeddings:
-                return
+                return set()
+            if not mirror:
+                for shard_idx, shard_embs in grouped.items():
+                    self._data_dbs[shard_idx - 1].save_embeddings(shard_embs)
+                return set(grouped)
             not_checkpointed: list[str] = []
             for shard_idx, shard_embs in grouped.items():
                 db = self._data_dbs[shard_idx - 1]
@@ -1053,8 +1085,27 @@ class ShardedRecallDB:
             from synapt.recall.generations import resync_flat_layout
 
             resync_flat_layout(self._index.path.parent, not_checkpointed=not_checkpointed)
-            return
+            return set(grouped)
         self._index.save_embeddings(embeddings)
+        return set()
+
+    def sync_flat_mirror(self, dirty: set[int]) -> None:
+        """Mirror the shards in *dirty*, and any whose flat copy holds a different number of vectors (a build
+        that was killed before this step), into the flat layout."""
+        from synapt.recall.generations import read_current_generation, resync_flat_layout
+
+        index_dir = self._index.path.parent
+        if not self._data_dbs or read_current_generation(index_dir) is None:
+            return
+        need: dict[str, RecallDB] = {}
+        for shard_idx, db in enumerate(self._data_dbs, start=1):
+            name = shard_name_for_index(shard_idx)
+            if shard_idx in dirty or _flat_vector_count(index_dir / name) != db.embedded_chunk_count():
+                need[name] = db
+        if not need:
+            return
+        not_checkpointed = [name for name, db in need.items() if not _wal_checkpoint_complete(db._conn)]
+        resync_flat_layout(index_dir, not_checkpointed=not_checkpointed, only=set(need))
 
     def has_embeddings(self) -> bool:
         """True if any chunk-bearing database has stored embeddings."""
