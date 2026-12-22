@@ -2859,7 +2859,7 @@ def cmd_rescrub(args: argparse.Namespace) -> None:
 
 def _sync_after_rebuild(project: Path) -> None:
     """Push new transcripts to HF if sync is configured and debounce allows."""
-    from synapt.recall.archive import load_sync_config, upload_to_hf, should_sync
+    from synapt.recall.archive import SyncRefused, load_sync_config, upload_to_hf, should_sync
 
     config = load_sync_config(project)
     sync = config.get("sync", {})
@@ -2867,7 +2867,11 @@ def _sync_after_rebuild(project: Path) -> None:
         if not should_sync(project):
             return
         extra = sync.get("extra_files", [])
-        uploaded = upload_to_hf(project, sync["repo_id"], extra_files=extra)
+        try:
+            uploaded = upload_to_hf(project, sync["repo_id"], extra_files=extra)
+        except SyncRefused as exc:
+            print(f"synapt: sync refused. {exc}", file=sys.stderr)
+            return
         if uploaded:
             print(f"synapt: synced {uploaded} file(s) to HF", file=sys.stderr)
 
@@ -4511,6 +4515,16 @@ def cmd_hook(args: argparse.Namespace) -> None:
             except Exception:
                 pass
 
+        with run.phase("sync_refused_notice"):
+            try:
+                from synapt.recall.archive import SYNC_REFUSED_FILE, load_sync_config
+                note = project_data_dir(project) / SYNC_REFUSED_FILE
+                if note.exists() and load_sync_config(project).get("sync", {}).get("auto_sync"):
+                    banners.append(f"WARNING: sync refused. {note.read_text(encoding='utf-8').strip()} "
+                                   "(this line goes away after a sync that passes: synapt recall sync push)")
+            except Exception:
+                pass
+
         # 2. Compact journal (dedup + sort) before surfacing context. Cheap
         #    (tens of ms on a 5 MB journal) and it keeps the read consistent.
         with run.phase("compact_journal"):
@@ -4868,16 +4882,22 @@ def cmd_setup(args: argparse.Namespace) -> None:
     print()
 
     # --- 6. Push to HF if sync configured ---
+    sync_refused = False
     if sync_repo:
-        from synapt.recall.archive import upload_to_hf
+        from synapt.recall.archive import SyncRefused, upload_to_hf
         print("[setup] Pushing to HF ...")
         cfg = load_sync_config(project).get("sync", {})
         extra = cfg.get("extra_files", [])
-        uploaded = upload_to_hf(project, sync_repo, extra_files=extra)
-        if uploaded:
-            print(f"  Uploaded {uploaded} file(s)")
+        try:
+            uploaded = upload_to_hf(project, sync_repo, extra_files=extra)
+        except SyncRefused as exc:
+            sync_refused = True
+            print(f"  Sync refused. {exc}", file=sys.stderr)
         else:
-            print(f"  All files already synced")
+            if uploaded:
+                print(f"  Uploaded {uploaded} file(s)")
+            else:
+                print(f"  All files already synced")
         print()
 
     # --- Summary ---
@@ -4897,7 +4917,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
     if skill_path is not None:
         print(f"  Codex:    skill deployed ({skill_path})")
     if sync_repo:
-        print(f"  Sync:     {sync_repo}")
+        print(f"  Sync:     {sync_repo}{' (NOT synced, see above)' if sync_refused else ''}")
     print()
     print("  Restart Claude Code to activate MCP tools.")
     print("=" * 50)
@@ -4906,6 +4926,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
 def cmd_sync(args: argparse.Namespace) -> None:
     """Sync transcripts to/from HuggingFace."""
     from synapt.recall.archive import (
+        SyncRefused,
         load_sync_config,
         upload_to_hf,
         download_from_hf,
@@ -4932,7 +4953,11 @@ def cmd_sync(args: argparse.Namespace) -> None:
     if direction in ("push", "both"):
         print(f"[sync] Pushing to {repo_id} ...")
         extra = sync.get("extra_files", [])
-        uploaded = upload_to_hf(project, repo_id, extra_files=extra)
+        try:
+            uploaded = upload_to_hf(project, repo_id, extra_files=extra)
+        except SyncRefused as exc:
+            print(f"  Sync refused. {exc}", file=sys.stderr)
+            sys.exit(1)
         print(f"  Uploaded {uploaded} file(s)")
 
 

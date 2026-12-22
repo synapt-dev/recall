@@ -4,6 +4,16 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+## [0.30.2] - 2026-12-22
+
+Patch release with one change: Hugging Face sync uploads only to a private
+dataset repo. A sync repo that does not exist yet is created as private. Before
+every upload the repo's setting is read, and when it does not read private
+nothing is sent and the command says why; `synapt recall sync` then exits 1. If
+a background sync is refused, session start says so until a later check passes.
+An existing repo's setting is never changed; its owner does that on the repo's
+settings page. Nothing else changed from 0.30.1.
+
 ## [0.30.1] - 2026-12-07
 
 Patch release with one fix. `tree-sitter-language-pack` 2.0.0 removed
