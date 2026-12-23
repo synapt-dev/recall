@@ -33,7 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from synapt.recall.scrub import scrub_text
+from synapt.recall.scrub import scrub_text, scrub_value
 
 logger = logging.getLogger("synapt.recall")
 
@@ -1190,6 +1190,13 @@ def parse_transcript(
                 if dedup_key in seen_uuids:
                     continue
                 seen_uuids.add(dedup_key)
+
+            # Here, before anything is picked out of it or cut: half a key no longer looks like one.
+            if "message" in entry:
+                try:
+                    entry["message"] = scrub_value(entry["message"])
+                except RecursionError:
+                    continue  # nested too deep to scrub, so it is left out
 
             if _is_real_user_message(entry):
                 # Flush previous turn — end boundary is this line's start
@@ -5144,7 +5151,7 @@ class TranscriptIndex:
             if not line:
                 continue
             try:
-                entry = json.loads(line)
+                entry = scrub_value(json.loads(line))  # the archived file may be older than a pattern
             except json.JSONDecodeError:
                 continue
             etype = entry.get("type", "")
@@ -6987,7 +6994,7 @@ def _journal_entry_to_chunk(entry, scrub_text) -> TranscriptChunk:
         turn_index=-1,
         user_text=user_text,
         assistant_text=assistant_text,
-        files_touched=list(entry.files_modified),
+        files_touched=[scrub_text(f) for f in entry.files_modified],
         # Journal entries are session-bound display metadata. The journal
         # schema does not carry source-authored stable agent identity, so the
         # ambient runtime must not turn them into session-routing evidence.

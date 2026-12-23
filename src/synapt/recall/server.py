@@ -2839,12 +2839,16 @@ def recall_contradict(
     if index is None or not index._db:
         return "No index found. Run `synapt recall setup` first."
 
+    from synapt.recall.scrub import scrub_text, scrub_to_save
+
+    (claim, new_content, reason), taken_out = scrub_to_save(claim, new_content, reason)
+    taken_out = f" {taken_out}" if taken_out else ""
     try:
         if action == "flag":
             return _handle_flag(
                 index, claim=claim, new_content=new_content,
                 old_node_id=old_node_id, reason=reason,
-            )
+            ) + taken_out
 
         if action == "list":
             if order not in ("oldest", "newest"):
@@ -3016,7 +3020,7 @@ def recall_contradict(
             # Same status in the knowledge DB (index.db when sharded, recall.db when monolithic):
             # search and quick read it there, so a jsonl-only archive left the node still being served.
             index._db.upsert_knowledge_node({**node, "status": "archived"})
-            return f"Forgotten: node '{old_node_id}' archived. Content was: {node['content'][:100]}"
+            return f"Forgotten: node '{old_node_id}' archived. Content was: {scrub_text(node['content'])[:100]}"
 
         if action == "correct":
             if not old_node_id:
@@ -3053,7 +3057,7 @@ def recall_contradict(
                     reason=reason or "Manual correction",
                     now=datetime.now(timezone.utc).isoformat(),
                 )
-                return f"Corrected: '{old_node_id}' superseded by existing node '{successor_node_id}'."
+                return f"Corrected: '{old_node_id}' superseded by existing node '{successor_node_id}'.{taken_out}"
             if not claim and not new_content:
                 return "Error: claim or new_content is required for 'correct'. Provide the corrected information."
             node = index._db.get_knowledge_node(old_node_id)
@@ -3068,7 +3072,7 @@ def recall_contradict(
                 reason=reason or "Manual correction",
                 source_sessions=[],
             )
-            return f"Corrected: '{old_node_id}' superseded with: {corrected[:100]}"
+            return f"Corrected: '{old_node_id}' superseded with: {corrected[:100]}{taken_out}"
 
         return f"Unknown action: {action}. Use 'list', 'resolve', 'flag', 'forget', or 'correct'."
     except Exception as exc:
@@ -3529,6 +3533,11 @@ def recall_correct(
     """
     from synapt.recall.corrections import log_correction
     from synapt.recall.knowledge import check_content_length
+    from synapt.recall.scrub import scrub_text, scrub_to_save
+
+    given_wrong_answer = wrong_answer  # step 3 looks for it in nodes saved before they were cleaned
+    (question, wrong_answer, correct_answer, category), taken_out = scrub_to_save(
+        question, wrong_answer, correct_answer, category)
 
     # The node is checked before the correction is logged, so a refuse
     # leaves corrections.jsonl untouched.
@@ -3570,7 +3579,9 @@ def recall_correct(
                     continue
                 # Check if existing node matches the wrong answer
                 # Require minimum length to avoid overly broad substring matches
-                if len(wrong_answer) >= 5 and wrong_answer.lower() in existing_node.content.lower():
+                if len(wrong_answer) >= 5 and any(
+                    wrong.lower() in existing_node.content.lower() for wrong in (wrong_answer, given_wrong_answer)
+                ):
                     update_node(
                         existing_node.id,
                         {
@@ -3580,7 +3591,7 @@ def recall_correct(
                         },
                         kn_path,
                     )
-                    supersede_note = f"\n  Superseded old node: {existing_node.content[:60]}"
+                    supersede_note = f"\n  Superseded old node: {scrub_text(existing_node.content)[:60]}"
                     break
         except Exception:
             pass
@@ -3620,6 +3631,7 @@ def recall_correct(
             f"  Logged to: {path.name}\n"
             f"  Knowledge node created: {node.id}\n"
             f"{synced}{supersede_note}"
+            + (f"\n  {taken_out}" if taken_out else "")
         )
     except Exception as exc:
         return f"Failed to capture correction: {exc}"
@@ -3938,6 +3950,10 @@ def recall_save(
                 return f"Knowledge node retracted: {node_id}. Hidden from search, preserved for audit."
 
             # --- Create/update path ---
+            from synapt.recall.scrub import scrub_to_save
+
+            (content, *clean_tags), taken_out = scrub_to_save(content, *(tags or []))
+            tags = clean_tags if tags else tags
             clean_content = (content or "").strip()
             if not clean_content:
                 return "Error: content is required."
@@ -4125,6 +4141,7 @@ def recall_save(
         return (
             f"Knowledge node {action}: {node.id} ({node.category}, "
             f"confidence={node.confidence:.2f}{version_tag}). {emb_status}."
+            + (f" {taken_out}" if taken_out else "")
             + (f" {conflict_note}" if conflict_note else "")
         )
     except Exception as exc:
@@ -4297,7 +4314,10 @@ def recall_remind(
                 return "Error: text is required for 'add' action."
             reminder = add_reminder(text, sticky=sticky)
             sticky_label = " (sticky)" if sticky else ""
-            return f"Added reminder{sticky_label}: {reminder.text} (id: {reminder.id})"
+            from synapt.recall.scrub import TAKEN_OUT
+
+            taken_out = f" {TAKEN_OUT}" if reminder.text != text else ""
+            return f"Added reminder{sticky_label}: {reminder.text} (id: {reminder.id}){taken_out}"
 
         if action == "list":
             reminders = load_reminders()

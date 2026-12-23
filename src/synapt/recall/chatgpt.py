@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from synapt.recall.core import TranscriptChunk
+from synapt.recall.scrub import scrub_text
 
 
 # ---------------------------------------------------------------------------
@@ -45,7 +46,7 @@ def _extract_chatgpt_message_text(message: dict) -> str:
     content_type = content.get("content_type")
     if content_type == "code":
         text = content.get("text")
-        return text.strip() if isinstance(text, str) else ""
+        return scrub_text(text.strip()) if isinstance(text, str) else ""
 
     parts = content.get("parts")
     if not isinstance(parts, list):
@@ -68,7 +69,7 @@ def _extract_chatgpt_message_text(message: dict) -> str:
                         texts.append(txt)
                         break
 
-    return "\n".join(texts)
+    return scrub_text("\n".join(texts))  # here, before the turns are cut to length
 
 
 def _chatgpt_path_nodes(conversation: dict) -> list[dict]:

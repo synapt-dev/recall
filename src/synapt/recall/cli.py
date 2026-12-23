@@ -1390,6 +1390,7 @@ def _archive_and_build_locked(
     try:
         from synapt.recall.channel import _channels_dir, _read_messages, ChannelMessage
         from synapt.recall.core import TranscriptChunk
+        from synapt.recall.scrub import scrub_text
         import hashlib as _hashlib
         ch_dir = _channels_dir(project_dir)
         if ch_dir.exists():
@@ -1408,7 +1409,7 @@ def _archive_and_build_locked(
                             body_parts.append(f"{msg.from_agent}: {msg.body}")
                     if not body_parts:
                         continue
-                    text = "\n".join(body_parts)
+                    text = scrub_text("\n".join(body_parts))
                     seed = f"ch_{ch_name}_{batch[0].timestamp}_{i}"
                     chunk_id = f"ch_{_hashlib.sha256(seed.encode()).hexdigest()[:12]}:t{i//10}"
                     chunk = TranscriptChunk(
@@ -3787,6 +3788,10 @@ def cmd_remind(args: argparse.Namespace) -> None:
     reminder = add_reminder(args.text, sticky=args.sticky)
     sticky_label = " (sticky)" if args.sticky else ""
     print(f"Added reminder{sticky_label}: {reminder.text} (id: {reminder.id})")
+    if reminder.text != args.text:
+        from synapt.recall.scrub import TAKEN_OUT
+
+        print(TAKEN_OUT)
 
 
 # The inputs each `channel` action uses. Any other input the caller gives is
@@ -5277,8 +5282,10 @@ def cmd_setup(args: argparse.Namespace) -> None:
             "auto_sync": True,
             "extra_files": existing_sync.get("extra_files", []),
         }
-        save_sync_config(project, config)
+        saved_at = save_sync_config(project, config)
         print(f"[setup] Sync configured: HuggingFace -> {sync_repo}")
+        print("  From now on a rebuild uploads new transcripts there by itself. To stop that, set "
+              f'"auto_sync" to false in {saved_at}.')
 
         # Pull from HF first (new machine scenario)
         print(f"[setup] Pulling transcripts from HF ...")

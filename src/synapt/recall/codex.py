@@ -26,6 +26,7 @@ from pathlib import Path
 import re
 
 from synapt.recall.core import TranscriptChunk, _short_sid, project_archive_dir
+from synapt.recall.scrub import scrub_string, scrub_text
 
 # Simple file path regex — matches common Unix and Windows absolute file paths
 _FILE_RE = re.compile(
@@ -447,6 +448,7 @@ def parse_codex_transcript(
         if not isinstance(args, str):
             return
 
+        args = scrub_string(args)  # before any cut: half a key no longer looks like one
         summary = args[:_CUSTOM_TOOL_SUMMARY_LIMIT]
         if len(args) < 500:
             try:
@@ -465,11 +467,13 @@ def parse_codex_transcript(
 
     def _append_assistant_text(text: str) -> None:
         """Retain each assistant message once, regardless of its producer."""
+        text = scrub_text(text)
         if text and text not in current_assistant_texts:
             current_assistant_texts.append(text)
 
     def _append_commentary_text(text: str) -> None:
         """Retain each commentary message outside the primary retrieval text."""
+        text = scrub_text(text)
         if text and text not in current_commentary_texts:
             current_commentary_texts.append(text)
 
@@ -567,6 +571,8 @@ def parse_codex_transcript(
                         tool_name = payload.get("name", "unknown")
                         current_tools.append(tool_name)
                         args = payload.get("arguments", "")
+                        if isinstance(args, str):
+                            args = scrub_string(args)
                         if isinstance(args, str) and len(args) < 500:
                             try:
                                 args_parsed = json.loads(args)
@@ -613,7 +619,7 @@ def parse_codex_transcript(
                                 # Skip AGENTS.md injections
                                 if text.startswith("# AGENTS.md"):
                                     continue
-                                current_user_text += text + "\n"
+                                current_user_text += scrub_text(text) + "\n"
 
                     elif role == "assistant":
                         # Assistant response text
@@ -637,7 +643,7 @@ def parse_codex_transcript(
                         text = payload.get("message", "")
                         if text and not current_user_text:
                             _flush_turn(current_offset)
-                            current_user_text = text
+                            current_user_text = scrub_text(text)
                             current_assistant_texts = []
                             current_commentary_texts = []
                             current_tools = []

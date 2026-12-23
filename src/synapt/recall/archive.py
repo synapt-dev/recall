@@ -1035,8 +1035,8 @@ def upload_to_hf(
         repo_id: HuggingFace dataset repo ID (e.g., "user/synapt-session-logs").
         token: HF API token. Falls back to _get_hf_token().
         extra_files: Project-relative paths to upload alongside transcripts
-            (e.g., ["docs/audit.jsonl"]).  Uploaded unscrubbed. One that
-            resolves outside the project is skipped with a printed line.
+            (e.g., ["docs/audit.jsonl"]).  Scrubbed like the transcripts. One
+            that is not text, or resolves outside the project, is skipped with a printed line.
 
     Returns:
         Number of files uploaded.
@@ -1092,7 +1092,7 @@ def upload_to_hf(
         pass
 
     # Scrub secrets before uploading to HF
-    from synapt.recall.scrub import scrub_jsonl
+    from synapt.recall.scrub import scrub_jsonl, scrub_text
 
     uploaded = 0
     for wt_name, local_file in local_entries:
@@ -1126,7 +1126,7 @@ def upload_to_hf(
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
 
-    # --- Extra project files (e.g., audit.jsonl) — unscrubbed, no dedup ---
+    # --- Extra project files (e.g., audit.jsonl) — scrubbed, no dedup ---
     for rel_path in (extra_files or []):
         fp = project_dir / rel_path
         if not fp.exists():
@@ -1134,16 +1134,29 @@ def upload_to_hf(
         if not fp.resolve().is_relative_to(project_dir.resolve()):
             print(f"synapt: Not sent: {rel_path} is outside the project.", file=sys.stderr)
             continue
+        tmp_path = None
         try:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=fp.suffix, delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+            if fp.suffix == ".jsonl":
+                scrub_jsonl(fp, tmp_path)
+            else:
+                tmp_path.write_bytes(scrub_text(fp.read_bytes().decode("utf-8")).encode("utf-8"))
             api.upload_file(
-                path_or_fileobj=str(fp),
+                path_or_fileobj=str(tmp_path),
                 path_in_repo=fp.name,
                 repo_id=repo_id,
                 repo_type="dataset",
             )
             uploaded += 1
+        except UnicodeDecodeError:
+            print(f"synapt: Not sent: {rel_path} is not text, so it cannot be scrubbed.", file=sys.stderr)
+            continue
         except Exception:
             continue
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
     if uploaded > 0:
         _set_last_sync_time(project_dir)
