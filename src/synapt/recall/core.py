@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -5944,20 +5945,118 @@ def _resolve_griptree_parent(griptree_path: Path) -> Path | None:
     return None
 
 
+# Claude Code cuts a longer project folder name here and adds a hash.
+_CLAUDE_NAME_LIMIT = 200
+
+
 def project_slug(project_dir: Path | None = None) -> str:
     """Convert a project path to Claude Code's directory slug format.
 
     Claude Code stores per-project data at ~/.claude/projects/<slug>/
-    where the slug is the absolute path with path separators replaced by
-    ``-``. Windows drive separators are normalized as path separators too.
+    where the slug is the absolute path with every character that is no
+    ASCII letter or digit replaced by ``-``: separators, spaces, dots and
+    underscores alike. A name longer than 200 is cut there and ends in ``-``
+    and a short hash of the path.
 
     Examples:
         /Users/me/Development/synapse → -Users-me-Development-synapse
+        /Users/me/my app/web_ui.v2 → -Users-me-my-app-web-ui-v2
         C:\\Code\\fp-loom → C--Code-fp-loom
     """
     p = (project_dir or Path.cwd()).resolve()
-    # Normalize Windows separators before deriving Claude Code's slug.
+    # Counted as JavaScript counts: a character beyond the 16-bit range is two.
+    raw = str(p).encode("utf-16-le", "surrogatepass")
+    units = [raw[i] | raw[i + 1] << 8 for i in range(0, len(raw), 2)]
+    name = "".join(chr(u) if u < 128 and chr(u).isalnum() else "-" for u in units)
+    if len(name) <= _CLAUDE_NAME_LIMIT:
+        return name
+    number = 0
+    for unit in units:
+        number = (number * 31 + unit) & 0xFFFFFFFF
+    number = min(number, 0x100000000 - number)  # the size of a signed 32-bit number
+    ending = ""
+    while number or not ending:
+        number, digit = divmod(number, 36)
+        ending = "0123456789abcdefghijklmnopqrstuvwxyz"[digit] + ending
+    return f"{name[:_CLAUDE_NAME_LIMIT]}-{ending}"
+
+
+def separator_slug(project_dir: Path | None = None) -> str:
+    """The path with only its separators replaced by ``-``, the name recall itself has always given a project.
+
+    It still names what recall wrote under it, and it is a second place to look for a project's transcripts.
+    """
+    p = (project_dir or Path.cwd()).resolve()
     return str(p).replace("\\", "/").replace(":", "/").replace("/", "-")
+
+
+def _first_cwd(transcript: Path) -> str | None:
+    """The directory a Claude Code session was started in, or None when its first lines do not say."""
+    try:
+        with open(transcript, encoding="utf-8", errors="replace") as f:
+            for line in itertools.islice(f, 50):
+                if '"cwd"' not in line:
+                    continue
+                try:
+                    cwd = json.loads(line).get("cwd")
+                except (ValueError, AttributeError):
+                    continue
+                if isinstance(cwd, str) and cwd:
+                    return cwd
+    except OSError:
+        pass
+    return None
+
+
+def _same_directory(cwd: str, project: Path) -> bool:
+    """The disk decides: another case, or an accent stored apart, can still be the same directory."""
+    try:
+        return os.path.samefile(cwd, project)
+    except (OSError, ValueError):
+        return os.path.normcase(Path(cwd).resolve()) == os.path.normcase(project.resolve())
+
+
+def _is_another_project(folder: Path, project: Path) -> bool:
+    """True when the sessions in *folder* that name a directory all name another one than *project*.
+
+    ``my_app`` and ``my-app`` share one Claude Code folder. One that names none, or holds both, is taken.
+    """
+    seen = False
+    for transcript in folder.glob("*.jsonl"):
+        cwd = _first_cwd(transcript)
+        if cwd is None:
+            continue  # it says nothing, so it does not outweigh the ones that do
+        if _same_directory(cwd, project):
+            return False
+        seen = True
+    return seen
+
+
+def _holds_a_session_of(folder: Path, project: Path) -> bool:
+    """True when a session in *folder* says that it was started in *project*."""
+    cwds = (_first_cwd(transcript) for transcript in folder.glob("*.jsonl"))
+    return any(cwd is not None and _same_directory(cwd, project) for cwd in cwds)
+
+
+def claude_project_folders(project_dir: Path | None = None) -> list[Path]:
+    """Every folder in which Claude Code may keep *project_dir*, existing or not, configured root first."""
+    project = (project_dir or Path.cwd()).resolve()
+    name, other = project_slug(project), separator_slug(project)
+    found: list[Path] = []
+    for root in claude_projects_roots(relative_to=project_dir or Path.cwd()):
+        if name == other or not _is_another_project(root / name, project):
+            found.append(root / name)
+        if len(name) > _CLAUDE_NAME_LIMIT:
+            # An earlier Claude Code ended a cut name in another way. Other
+            # projects share the first part, so a session has to say it is ours.
+            start = name[: _CLAUDE_NAME_LIMIT + 1]
+            found.extend(
+                folder for folder in sorted(root.glob(f"{start}*"))
+                if folder.name != name and _holds_a_session_of(folder, project)
+            )
+        elif name != other:
+            found.append(root / other)
+    return found
 
 
 def _worktree_name(project_dir: Path | None = None) -> str:
@@ -6744,13 +6843,7 @@ def project_transcript_dirs_any_root(project_dir: Path | None = None) -> list[Pa
     """Every Claude Code transcript directory for one project, across the roots of
     ``claude_projects_roots``, configured root first. Only directories holding a
     transcript are returned."""
-    slug = project_slug(project_dir)
-    found: list[Path] = []
-    for root in claude_projects_roots(relative_to=project_dir or Path.cwd()):
-        d = root / slug
-        if d.is_dir() and any(d.glob("*.jsonl")):
-            found.append(d)
-    return found
+    return [d for d in claude_project_folders(project_dir) if d.is_dir() and any(d.glob("*.jsonl"))]
 
 
 def project_transcript_dir(project_dir: Path | None = None) -> Path | None:
@@ -6780,17 +6873,14 @@ def project_transcript_dirs(project_dir: Path | None = None) -> list[Path]:
     """
     actual_dir = (project_dir or Path.cwd()).resolve()
     dirs: list[Path] = []
-    seen_slugs: set[str] = set()
+    seen: set[Path] = set()
 
     def _maybe_add_transcript_dir(path: Path) -> None:
-        slug = project_slug(path)
-        if slug in seen_slugs:
+        if path.resolve() in seen:
             return
-        seen_slugs.add(slug)
-        for root in claude_projects_roots(relative_to=path):
-            transcript_dir = root / slug
-            if transcript_dir.is_dir() and any(transcript_dir.glob("*.jsonl")):
-                dirs.append(transcript_dir)
+        seen.add(path.resolve())
+        # Two projects can share a folder: it is added once.
+        dirs.extend(d for d in project_transcript_dirs_any_root(path) if d not in dirs)
 
     # Always include the actual CWD's transcript dir
     _maybe_add_transcript_dir(actual_dir)
