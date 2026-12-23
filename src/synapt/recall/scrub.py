@@ -10,6 +10,8 @@ from pathlib import Path
 
 from synapt.scrub import (
     PATTERNS,
+    says_secret,
+    scrub_named,
     scrub_text,
     strip_markdown_formatting,
     strip_system_artifacts,
@@ -158,17 +160,21 @@ def _cut_split_keys(texts: list[str]) -> list[str]:
     return texts
 
 
-def _rebuild(value, free: bool, texts):
+def _rebuild(value, free: bool, texts, name=None):
+    """*value* with its texts scrubbed. *name* is the field it stands under: a name can say that its value is a secret."""
     if isinstance(value, str):
         text = next(texts)
-        return text if _PICTURE_ADDRESS.fullmatch(text) else scrub_string(text)
+        if _PICTURE_ADDRESS.fullmatch(text):
+            return text
+        text = scrub_string(text)
+        return scrub_named(name, text) if says_secret(name) else text
     if isinstance(value, list):
-        return [_rebuild(item, free, texts) for item in value]
+        return [_rebuild(item, free, texts, name) for item in value]
     if not isinstance(value, dict):
         return value
     return {
         (scrub_string(key) if free else key):
-            item if _stays(value, key, item, free) else _rebuild(item, free or key in _FREE_FORM, texts)
+            item if _stays(value, key, item, free) else _rebuild(item, free or key in _FREE_FORM, texts, key)
         for key, item in value.items()
     }
 

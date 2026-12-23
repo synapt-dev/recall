@@ -26,7 +26,7 @@ from pathlib import Path
 import re
 
 from synapt.recall.core import TranscriptChunk, _short_sid, project_archive_dir
-from synapt.recall.scrub import scrub_string, scrub_text
+from synapt.recall.scrub import scrub_string, scrub_text, scrub_value
 
 # Simple file path regex — matches common Unix and Windows absolute file paths
 _FILE_RE = re.compile(
@@ -397,6 +397,15 @@ def archive_codex_transcripts(
     return copied
 
 
+# What Codex itself puts into a user message: not said by the user, not kept.
+_NOT_SAID = ("<permissions", "<environment", "# AGENTS.md")
+
+
+def _blocks_and_texts(blocks: list[dict]) -> list[tuple[dict, str]]:
+    """Each block of one message with its text, scrubbed together: a private key can begin in one and end in a later one."""
+    return list(zip(blocks, scrub_value([block.get("text", "") for block in blocks])))
+
+
 def parse_codex_transcript(
     path: Path,
     seen_uuids: set[str] | None = None,
@@ -610,21 +619,14 @@ def parse_codex_transcript(
                         current_timestamp = timestamp
                         turn_start_offset = current_offset
 
-                        for block in content_blocks:
-                            text = block.get("text", "")
+                        said = [b for b in content_blocks if not (b.get("text") or "").startswith(_NOT_SAID)]
+                        for block, text in _blocks_and_texts(said):
                             if block.get("type") == "input_text" and text:
-                                # Skip system-level content (permissions, env context)
-                                if text.startswith("<permissions") or text.startswith("<environment"):
-                                    continue
-                                # Skip AGENTS.md injections
-                                if text.startswith("# AGENTS.md"):
-                                    continue
                                 current_user_text += scrub_text(text) + "\n"
 
                     elif role == "assistant":
                         # Assistant response text
-                        for block in content_blocks:
-                            text = block.get("text", "")
+                        for block, text in _blocks_and_texts(content_blocks):
                             if block.get("type") == "output_text" and text:
                                 # Skip commentary phase — it's intermediate thinking
                                 if phase == "commentary":
