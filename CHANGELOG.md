@@ -71,6 +71,7 @@ All notable changes to synapt are documented here.
 - `synapt recall import --path FOLDER` never writes to a store above that folder.
   When recall run there uses another store, the import is refused, nothing is
   changed, and both paths are printed.
+- A search with a date that names no zone, such as `after="2026-08-01"`, finds registered source results. Such a date hid every one of them; it is now read as UTC. An empty date is no limit.
 
 ### Removed
 
