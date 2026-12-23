@@ -71,10 +71,11 @@ The base install is small (about 40 MB in our test) and its search is keyword-on
 ### If you are an AI agent setting this up
 
 ```bash
-uv tool install synapt      # small; keyword search
-synapt init                 # run once, in the project root
+uv tool install synapt
+synapt init
 ```
 
+The first line is a small install with keyword search. Run `synapt init` once, in the project root.
 (`uv tool install "synapt[all]"` adds the embedding provider, integrations and code index; it is several GB.)
 Start the MCP server with `synapt server` (stdio). Then:
 
@@ -232,25 +233,27 @@ synapt plugs into popular agent frameworks as a drop-in memory backend. Each ada
 Install all integration dependencies at once:
 
 ```bash
-pip install synapt[all-integrations]
+pip install "synapt[all-integrations]"
 ```
 
 Or install only the ones you need:
 
 ```bash
-pip install synapt[anthropic]    # Anthropic Memory Tool
-pip install synapt[openai]       # OpenAI Agents SDK
-pip install synapt[google-adk]   # Google ADK
-pip install synapt[langchain]    # LangChain
-pip install synapt[crewai]       # CrewAI
+pip install "synapt[anthropic]"
+pip install "synapt[openai]"
+pip install "synapt[google-adk]"
+pip install "synapt[langchain]"
+pip install "synapt[crewai]"
 ```
+
+In order, these are for the Anthropic Memory Tool, the OpenAI Agents SDK, Google ADK, LangChain and CrewAI.
 
 ### Anthropic Memory Tool
 
 `SynaptMemoryTool` is a drop-in replacement for `BetaAbstractMemoryTool`. It presents recall's knowledge graph as a virtual filesystem that Claude can view, create, edit, and search. All writes are persisted as durable recall knowledge nodes.
 
 ```bash
-pip install synapt[anthropic]
+pip install "synapt[anthropic]"
 ```
 
 **Before** (default memory, no cross-session persistence):
@@ -289,7 +292,7 @@ An async variant (`SynaptAsyncMemoryTool`) is available for `AsyncAnthropic` cli
 `SynaptSession` is a session persistence adapter for the Agents SDK `Session` protocol. Items are stored in SQLite with non-blocking async DB access. Recall search and memory context are available as convenience methods.
 
 ```bash
-pip install synapt[openai]
+pip install "synapt[openai]"
 ```
 
 **Before** (default SQLiteSession, no cross-session search):
@@ -323,7 +326,7 @@ session.save_to_recall("Always use UTC timestamps", category="convention")
 `SynaptMemoryService` is a drop-in replacement for ADK's `InMemoryMemoryService`. Session events are indexed in recall's knowledge graph; `search_memory` uses hybrid retrieval instead of keyword matching.
 
 ```bash
-pip install synapt[google-adk]
+pip install "synapt[google-adk]"
 ```
 
 **Before** (default in-memory, keyword-only search):
@@ -351,7 +354,7 @@ agent = LlmAgent(model="gemini-2.5-flash", name="my_agent", memory_service=memor
 `SynaptChatMessageHistory` implements LangChain's `BaseChatMessageHistory`. Messages are stored in SQLite with WAL mode; recall search and knowledge persistence are one method call away.
 
 ```bash
-pip install synapt[langchain]
+pip install "synapt[langchain]"
 ```
 
 ```python
@@ -376,7 +379,7 @@ Works with `RunnableWithMessageHistory`, `ConversationChain`, and any LangChain 
 `SynaptMemory` provides long-term memory storage for CrewAI crews, backed by recall's hybrid search.
 
 ```bash
-pip install synapt[crewai]
+pip install "synapt[crewai]"
 ```
 
 ```python

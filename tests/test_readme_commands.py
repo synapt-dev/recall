@@ -5,6 +5,11 @@ ran `synapt recall files` and `synapt recall timeline` from the README and got
 rc 2, because both are MCP tools with no CLI verb. This row runs each README
 command's subcommand path with --help, so a line naming a verb the CLI does not
 have fails here instead of on a stranger's machine.
+
+The paste rows cover the shell the lines land in. An interactive zsh, the
+default on a Mac, does not treat `#` as a comment, so a note after a command is
+passed to it as words; and it reads an unquoted `synapt[openai]` as a file
+pattern and stops with "no matches found".
 """
 
 from __future__ import annotations
@@ -12,11 +17,13 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+from html import unescape
 from pathlib import Path
 
 import pytest
 
-README = Path(__file__).resolve().parents[1] / "README.md"
+ROOT = Path(__file__).resolve().parents[1]
+README = ROOT / "README.md"
 _FENCE_OPEN = re.compile(r"^```(bash|sh|shell|console)\s*$")
 _STOP = tuple("\"'-<>|&;$(`")
 
@@ -74,3 +81,66 @@ def test_each_readme_command_is_accepted_by_the_cli(path):
         timeout=120,
     )
     assert proc.returncode == 0, f"`synapt {' '.join(path)} --help` exited {proc.returncode}:\n{proc.stderr[-800:]}"
+
+
+PASTE_PAGES = [README, ROOT / "langchain-synapt" / "README.md", *sorted((ROOT / "docs").rglob("*.md")), *sorted((ROOT / "docs").rglob("*.html"))]
+_HTML_CODE = re.compile(r"<code[^>]*>(.*?)</code>", re.S)
+_COMMAND = re.compile(r"^\s*(?:\$ )?(?:pip3?|pipx|uvx?|python3?|synapt|claude|npm|npx|brew)\s")
+_QUOTED = re.compile(r"\"[^\"]*\"|'[^']*'")
+
+
+def pasted_lines(text: str, html: bool = False) -> list[str]:
+    """The lines a reader pastes into a shell: every line of a shell fence, or,
+    on an HTML page, the command lines of a code element and any # line beside
+    them (an apostrophe in such a note opens a string and eats the next lines)."""
+    if html:
+        blocks = [unescape(block).splitlines() for block in _HTML_CODE.findall(text)]
+        shell = [block for block in blocks if any(_COMMAND.match(line) for line in block)]
+        return [line for block in shell for line in block if _COMMAND.match(line) or line.lstrip().startswith("#")]
+    found: list[str] = []
+    inside = False
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            inside = not inside and bool(_FENCE_OPEN.match(line.strip()))
+        elif inside and line.strip():
+            found.append(line)
+    return found
+
+
+def has_note(line: str) -> bool:
+    return any(word.startswith("#") for word in _QUOTED.sub("Q", line).split())
+
+
+def has_bare_bracket(line: str) -> bool:
+    return bool(re.search(r"\w\[[^\]\s]+\]", _QUOTED.sub("Q", line)))
+
+
+def test_the_paste_checks_see_both_faults_and_pass_the_quoted_form():
+    """Control for the rows below."""
+    text = "```bash\npip install synapt[x]  # note\npip install \"synapt[x]\"\nsynapt say \"see #dev\"\n```\npip install synapt[y] # prose\n"
+    lines = pasted_lines(text)
+    assert [(has_note(line), has_bare_bracket(line)) for line in lines] == [(True, True), (False, False), (False, False)]
+    page = "<pre><code>pip install synapt[x]\nx[0] = 1</code></pre>"
+    assert [has_bare_bracket(line) for line in pasted_lines(page, html=True)] == [True]
+    alone = "```bash\n# each repo's log\nsynapt init\n```\n"
+    assert [has_note(line) for line in pasted_lines(alone)] == [True, False]
+    alone = "<pre><code># each repo's log\nsynapt init</code></pre>"
+    assert [has_note(line) for line in pasted_lines(alone, html=True)] == [True, False]
+
+
+def test_the_readme_and_the_docs_pages_give_the_paste_checks_lines_to_read():
+    assert len(pasted_lines(README.read_text(encoding="utf-8"))) >= 20
+    for name in ("guide.html", "reference.html"):
+        assert len(pasted_lines((ROOT / "docs" / name).read_text(encoding="utf-8"), html=True)) >= 5
+
+
+@pytest.mark.parametrize("page", PASTE_PAGES, ids=lambda p: p.relative_to(ROOT).as_posix())
+def test_no_note_follows_a_command_a_reader_pastes(page):
+    lines = pasted_lines(page.read_text(encoding="utf-8"), html=page.suffix == ".html")
+    assert [line for line in lines if has_note(line)] == []
+
+
+@pytest.mark.parametrize("page", PASTE_PAGES, ids=lambda p: p.relative_to(ROOT).as_posix())
+def test_every_bracketed_install_name_is_quoted(page):
+    lines = pasted_lines(page.read_text(encoding="utf-8"), html=page.suffix == ".html")
+    assert [line for line in lines if has_bare_bracket(line)] == []

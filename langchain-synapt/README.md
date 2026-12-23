@@ -11,7 +11,7 @@ pip install langchain-synapt
 Or as an extra on the main package:
 
 ```bash
-pip install synapt[langchain]
+pip install "synapt[langchain]"
 ```
 
 ## Usage
