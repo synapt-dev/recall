@@ -47,7 +47,8 @@ class Store:
                 else:
                     lines.append({"timestamp": stamp, "type": role, "uuid": f"{sid}-{i}-{role}",
                                   "message": {"role": role, "content": text}})
-        path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+        # newline: the byte steps below count lines that end in "\n" alone
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8", newline="\n")
         return path
 
     def build(self, incremental=True):
