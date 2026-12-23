@@ -42,6 +42,11 @@ All notable changes to synapt are documented here.
 
 - A topic group is found by the words of its talks again. The step that adds the tags wrote them in the place of the group's text, so when one group matched by a tag or its title, the others that only talked about the word were left out of the short search. An index built before this gets the text back with the next build that has something new to read, or with `synapt recall build --full`.
 - A build stopped part way for memory now says which case you are in: the old index is untouched, the new one is saved and only the later steps are missing, or no index was saved yet. It used to say nothing was recorded, then that no chunks were found. The next build does not read finished files again, a half-written copy of the index is removed, and `synapt resume` counts the stops. After a stopped `synapt recall rescrub` the message says to run rescrub again, since an ordinary build keeps the old text in the index.
+- Sessions whose ids share their first 8 characters all stay in the index. Codex ids
+  begin with the clock, so sessions started within about a minute share them, and the
+  index kept only one turn of each number between them. A turn keeps the name it has;
+  a further session gets its whole id in front of its turns. The next plain
+  `synapt recall build` reads the sessions it finds that way once more, and says so.
 - New turns added to a transcript while a build is running are picked up by the next build; they used to stay out until the file changed again.
 - `recall_search` also finds a word that ends a sentence, while the result list has room. The full stop was kept as part of the word, so "release" did not find "after the release." in transcripts, saved facts, topic clusters or indexed memory files. These lines come after the ones found before, which stay as they were. The plain plural and singular are found there too; other word forms at the end of a sentence, such as "released.", still are not.
 - A question that names an entity and holds a word the search has to quote, such as `notes.md`, no longer loses its entity search: the word was quoted twice, which the search engine refused, and the step was skipped without a word.

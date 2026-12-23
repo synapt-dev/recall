@@ -270,6 +270,23 @@ def is_codex_transcript(path: Path) -> bool:
     return False
 
 
+def transcript_session_id(path: Path) -> str:
+    """The session id a build gives *path*, read from its first entry only."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if entry.get("type") == "session_meta":
+                    return entry.get("payload", {}).get("id", path.stem)
+                break
+    except (OSError, UnicodeDecodeError, AttributeError):
+        pass
+    return path.stem
+
+
 def _matches_project(
     path: Path,
     project_dir: Path | None = None,
@@ -464,10 +481,11 @@ def parse_codex_transcript(
         short_id = _short_sid(session_id) if session_id else path.stem[:8]
         chunk_id = f"{short_id}:t{turn_index}"
 
-        # Dedup
-        if chunk_id in seen_uuids:
+        # Dedup by the whole session id: the first 8 characters are shared by sessions begun close together.
+        turn_key = f"{session_id or path.stem}:t{turn_index}"
+        if turn_key in seen_uuids:
             return
-        seen_uuids.add(chunk_id)
+        seen_uuids.add(turn_key)
 
         assistant_text = "\n".join(current_assistant_texts).strip()
         if len(assistant_text) > 5000:

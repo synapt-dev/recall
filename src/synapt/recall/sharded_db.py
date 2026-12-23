@@ -379,6 +379,19 @@ class ShardedRecallDB:
             return self._merge_overlay_chunks(all_chunks, self._index.load_query_tail_chunks())
         return self._merge_overlay_chunks(self._index.load_chunks(), self._index.load_query_tail_chunks())
 
+    def session_ids(self) -> set[str]:
+        """Every session with a turn in the tail or in a chunk shard."""
+        found = self._index.session_ids("query_tail_chunks")
+        for _, db in self._iter_data_shards():
+            found |= db.session_ids()
+        return found
+
+    def names_beside(self, session_ids: set[str]) -> dict[str, str]:
+        """``RecallDB.names_beside`` over the tail and every chunk shard."""
+        from synapt.recall.storage import _names_beside
+
+        return _names_beside(session_ids, self._index, [db for _, db in self._iter_data_shards()])
+
     def session_indexed_extent(self, session_id: str) -> dict | None:
         """Return the furthest base-only byte extent across chunk shards."""
         extents = [

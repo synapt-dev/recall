@@ -89,6 +89,17 @@ _SCHEMA_OPEN_RETRY_INTERVAL_SECONDS = 0.025
 _FTS_WEIGHTS = "1.0, 1.5, 2.0, 2.0, 1.5, 3.0"
 
 
+def _names_beside(session_ids: set[str], tail_db, base_dbs) -> dict[str, str]:  # noqa: ANN001
+    from synapt.recall.core import _short_sid
+
+    prefixes = {_short_sid(session_id) for session_id in session_ids}
+    names: dict[str, str] = {}
+    for db, table in [(tail_db, "query_tail_chunks"), *((db, "chunks") for db in base_dbs)]:
+        beside = {sid for sid in db.session_ids(table) if _short_sid(sid) in prefixes}
+        names.update(db.turn_names(beside, table))
+    return names
+
+
 def query_tail_source_key(session_id: str, path: Path) -> str:
     """Bind a query-tail cursor to one concrete transcript generation."""
     stat = path.stat()
@@ -2037,6 +2048,31 @@ class RecallDB:
             byte_length=row["byte_length"],
             agent_id=row["agent_id"],
         )
+
+    def session_ids(self, table: str = "chunks") -> set[str]:
+        """Every session with a turn in *table* (``chunks`` or ``query_tail_chunks``), from its session index."""
+        if table not in ("chunks", "query_tail_chunks"):
+            raise ValueError(f"session_ids: unknown table {table!r}")
+        return {row[0] for row in self._conn.execute(f"SELECT DISTINCT session_id FROM {table}")}
+
+    def turn_names(self, session_ids: set[str], table: str = "chunks") -> dict[str, str]:
+        """Chunk id to session id for the stored turns of *session_ids*. No turn text is read."""
+        if table not in ("chunks", "query_tail_chunks"):
+            raise ValueError(f"turn_names: unknown table {table!r}")
+        names: dict[str, str] = {}
+        for session_id in session_ids:
+            for row in self._conn.execute(
+                f"SELECT id FROM {table} WHERE session_id = ? AND turn_index >= 0", (session_id,)
+            ):
+                names[row[0]] = session_id
+        return names
+
+    def names_beside(self, session_ids: set[str]) -> dict[str, str]:
+        """``turn_names`` for every stored session that shares its first 8 characters with one of these.
+
+        Where a tail row and a base row hold one id, the base row has it.
+        """
+        return _names_beside(session_ids, self, [self])
 
     def load_query_tail_cursor(self, source_key: str) -> dict | None:
         row = self._conn.execute(

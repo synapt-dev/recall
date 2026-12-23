@@ -1119,6 +1119,23 @@ def _archive_and_build(
         _release_build_lock(lock_fd)
 
 
+# Set once a build has given every session its own turn names; without it a plain build looks for lost turns.
+TURN_NAMES_KEY = "turn_names"
+TURN_NAMES_VERSION = "v2"
+
+
+def _files_sharing_a_short_name(build_sources: list[Path], db) -> set[str]:  # noqa: ANN001
+    """Names of the archived files whose session shares its short id with another session, on disk or stored."""
+    from synapt.recall.codex import transcript_session_id
+    from synapt.recall.core import _short_sid
+
+    files = {fp: transcript_session_id(fp) for src in build_sources for fp in src.glob("*.jsonl")}
+    sharing: dict[str, set[str]] = {}
+    for session_id in {*files.values(), *db.session_ids()}:
+        sharing.setdefault(_short_sid(session_id), set()).add(session_id)
+    return {fp.name for fp, session_id in files.items() if len(sharing[_short_sid(session_id)]) > 1}
+
+
 def _archive_and_build_locked(
     project_dir: Path,
     source_dirs: list[Path] | None,
@@ -1263,9 +1280,17 @@ def _archive_and_build_locked(
         journal_paths=_build_journal_files(project_dir),
         archive_paths=archive_paths,
     )
+    # A store written before turn names were settled may have lost turns of sessions that share the first
+    # 8 characters of their id, while its file list says their files are done. Read those files once more.
+    unsettled = (
+        _files_sharing_a_short_name(build_sources, db)
+        if incremental and db.get_metadata(TURN_NAMES_KEY) != TURN_NAMES_VERSION
+        else set()
+    )
     from synapt.recall.compaction import compaction_index_ready
     if (
         incremental
+        and not unsettled
         and compaction_index_ready(project_dir)
         and is_noop(signature_from_manifest(db.load_manifest()), build_signature)
     ):
@@ -1294,6 +1319,17 @@ def _archive_and_build_locked(
                 print(f"  Warning: corrupt manifest, falling back to full rebuild ({exc})")
                 incremental_manifest = None
                 existing_chunks = []
+
+    parse_manifest = incremental_manifest
+    if incremental_manifest and unsettled:
+        print(f"  Reading {len(unsettled)} file(s) again: their sessions share a short id")
+        parse_manifest = {
+            **incremental_manifest,
+            "source_files": [
+                src for src in incremental_manifest.get("source_files", [])
+                if src.get("name") not in unsettled
+            ],
+        }
 
     # Strip old journal chunks — they'll be re-parsed fresh below
     all_chunks = [c for c in existing_chunks if c.turn_index >= 0]
@@ -1328,7 +1364,7 @@ def _archive_and_build_locked(
         index = build_index(
             build_source,
             use_embeddings=False,
-            incremental_manifest=incremental_manifest,
+            incremental_manifest=parse_manifest,
             subchunk_min_text=_subchunk_min,
         )
         all_chunks.extend(index.chunks)
@@ -1469,13 +1505,23 @@ def _archive_and_build_locked(
             )
         return None
 
-    # Dedup by chunk id
+    # Dedup by chunk id. One session read twice drops out here; two sessions never may.
+    from synapt.recall.core import settle_turn_names
+    settle_turn_names(all_chunks, db.names_beside({c.session_id for c in all_chunks}))
     deduped = []
-    seen_ids = set()
+    seen_ids: dict[str, str] = {}
+    left_out: list[str] = []
     for chunk in all_chunks:
         if chunk.id not in seen_ids:
-            seen_ids.add(chunk.id)
+            seen_ids[chunk.id] = chunk.session_id
             deduped.append(chunk)
+        elif seen_ids[chunk.id] != chunk.session_id:
+            left_out.append(chunk.session_id)
+    if left_out:
+        print(
+            f"  WARNING: {len(left_out)} turn(s) from {len(set(left_out))} session(s) left out: "
+            "another session already has their name"
+        )
 
     # Build final index with SQLite backend
     if progress:
@@ -1561,6 +1607,7 @@ def _archive_and_build_locked(
         "skipped_oversize": skipped_oversize,
         "skipped_lines": skipped_lines,
     })
+    db.set_metadata(TURN_NAMES_KEY, TURN_NAMES_VERSION)
 
     # Cluster chunks by topic similarity. recall#435: full-corpus, O(store
     # size) not O(what changed) -- skipped for the automatic, silent rebuild
