@@ -1030,6 +1030,7 @@ class RecallDB:
 
     # This connection's data_version when it opened (None until it has); see data_version().
     data_version_at_open: int | None = None
+    first_chunk_row_at_open: int | None = None
 
     def __init__(self, db_path: Path | str, deadline: float | None = None):
         self._path = Path(db_path)
@@ -1345,6 +1346,7 @@ class RecallDB:
                     # this point moves data_version(), so a reader that keeps this value sees it.
                     self.data_version_at_open = self.data_version()
                     self._ensure_schema()
+                    self.first_chunk_row_at_open = self.first_chunk_row()
                     return
                 except sqlite3.OperationalError as exc:
                     if not self._is_benign_schema_race(exc):
@@ -1955,6 +1957,17 @@ class RecallDB:
         """
         try:
             return self._conn.execute("PRAGMA data_version").fetchone()[0]
+        except Exception:
+            return None
+
+    def first_chunk_row(self) -> int | None:
+        """The lowest row number in the chunk table, 0 when it is empty, or None if it cannot be read here.
+
+        A full save deletes every chunk and writes all again, and AUTOINCREMENT never uses a number twice, so
+        this moves with every full save and with nothing else.
+        """
+        try:
+            return self._conn.execute("SELECT MIN(rowid) FROM chunks").fetchone()[0] or 0
         except Exception:
             return None
 
