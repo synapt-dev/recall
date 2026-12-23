@@ -980,6 +980,37 @@ def _require_private_repo(api, repo_id: str) -> None:
     )
 
 
+UPLOAD_COPIES_DIR = "upload_copies"
+_LEFT_COPY_AGE_S = 3600
+
+
+def _upload_copy(project_dir: Path, suffix: str) -> Path:
+    """An empty file in the store for the scrubbed copy of one upload; only its owner can read it."""
+    folder = _data_dir(project_dir) / UPLOAD_COPIES_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=folder, suffix=suffix)
+    os.close(fd)
+    return Path(name)
+
+
+def remove_left_copies(data_dir: Path) -> None:
+    """Remove the copies a killed upload left behind. A younger one may belong to an upload that still runs."""
+    for left in (data_dir / UPLOAD_COPIES_DIR).glob("*"):
+        try:
+            if time.time() - left.stat().st_mtime > _LEFT_COPY_AGE_S:
+                left.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _record_upload(project_dir: Path, uploaded_sizes: dict[str, int]) -> None:
+    """Write the upload time and list now, after each file, so that an upload that is stopped leaves both true."""
+    from synapt.recall.core import atomic_json_write
+
+    atomic_json_write(uploaded_sizes, _data_dir(project_dir) / "upload_manifest.json")
+    _set_last_sync_time(project_dir)
+
+
 def upload_to_hf(
     project_dir: Path,
     repo_id: str,
@@ -1053,6 +1084,8 @@ def upload_to_hf(
     except (json.JSONDecodeError, OSError):
         pass
 
+    remove_left_copies(_data_dir(project_dir))
+
     # Scrub secrets before uploading to HF
     from synapt.recall.scrub import scrub_text
 
@@ -1069,10 +1102,7 @@ def upload_to_hf(
             continue
         tmp_path: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".jsonl", delete=False,
-            ) as tmp:
-                tmp_path = Path(tmp.name)
+            tmp_path = _upload_copy(project_dir, ".jsonl")
             scrub_jsonl(local_file, tmp_path)
             api.upload_file(
                 path_or_fileobj=str(tmp_path),
@@ -1082,6 +1112,7 @@ def upload_to_hf(
             )
             uploaded_sizes[manifest_key] = local_size
             uploaded += 1
+            _record_upload(project_dir, uploaded_sizes)
         except Exception:
             continue
         finally:
@@ -1098,8 +1129,7 @@ def upload_to_hf(
             continue
         tmp_path = None
         try:
-            with tempfile.NamedTemporaryFile(mode="w", suffix=fp.suffix, delete=False) as tmp:
-                tmp_path = Path(tmp.name)
+            tmp_path = _upload_copy(project_dir, fp.suffix)
             if fp.suffix == ".jsonl":
                 scrub_jsonl(fp, tmp_path)
             else:
@@ -1111,6 +1141,7 @@ def upload_to_hf(
                 repo_type="dataset",
             )
             uploaded += 1
+            _record_upload(project_dir, uploaded_sizes)
         except UnicodeDecodeError:
             print(f"synapt: Not sent: {rel_path} is not text, so it cannot be scrubbed.", file=sys.stderr)
             continue
@@ -1119,16 +1150,6 @@ def upload_to_hf(
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
-
-    if uploaded > 0:
-        _set_last_sync_time(project_dir)
-        # Persist manifest atomically — uploaded_sizes includes both
-        # previously-recorded and newly-uploaded entries.
-        try:
-            from synapt.recall.core import atomic_json_write
-            atomic_json_write(uploaded_sizes, manifest_path)
-        except OSError:
-            pass
 
     return uploaded
 
