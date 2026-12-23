@@ -1116,7 +1116,7 @@ class ShardedRecallDB:
             grouped: dict[int, dict[int, list[float]]] = {}
             for rowid, emb in embeddings.items():
                 shard_idx, local_rowid = self._decode_chunk_rowid(rowid)
-                if self._read_only_shards and (shard_idx <= 0 or shard_idx in self._read_only_shards):
+                if shard_idx <= 0 or shard_idx in self._read_only_shards:
                     # A stranded recall.db base is read, never written; its rows stay unembedded until a build. Query-tail
                     # rows have negative rowids (shard index -1), no shard to write to, and are skipped the same way.
                     continue
@@ -1165,6 +1165,15 @@ class ShardedRecallDB:
         if self._data_dbs:
             return any(db.has_embeddings() for db in self._data_dbs)
         return self._index.has_embeddings()
+
+    def can_store_vector(self, rowid: int) -> bool:
+        """Whether the chunk with this rowid has a place for a vector: not in the side table (a negative rowid), nor in
+        an old recall.db that is only read."""
+        return rowid >= 0 and self._decode_chunk_rowid(rowid)[0] not in self._read_only_shards
+
+    def base_chunk_count(self) -> int:
+        """How many stored chunks can carry an embedding: every base row, hidden ones too, and no side-table row."""
+        return sum(db.chunk_count() for db in self._data_dbs) if self._data_dbs else self._index.chunk_count()
 
     def embedded_chunk_count(self) -> int:
         """How many chunks carry a stored embedding, summed over the chunk-bearing databases."""

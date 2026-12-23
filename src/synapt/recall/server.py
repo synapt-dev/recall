@@ -2490,7 +2490,7 @@ def recall_stats() -> str:
     ):
         return f"No index found at {index_dir}. Run `synapt recall setup` first."
 
-    from synapt.recall.sharded_db import open_for_stats
+    from synapt.recall.sharded_db import ShardedRecallDB, open_for_stats
 
     # Counts come from the store. Loading the index for them held over 1 GB in this server until the idle release.
     db, stats = open_for_stats(index_dir)
@@ -2531,13 +2531,21 @@ def recall_stats() -> str:
         # vectors on disk are what search will actually use.
         embedded = None
         building = False
+        total_chunks = stats.get("chunk_count", 0)
+        waiting = ""
         if db is not None:
             try:
                 embedded = db.embedded_chunk_count()
+                # The chunks said since the last build are in a side table and get a vector when a build has moved
+                # them into the base, so the line counts the base and names them beside it.
+                if isinstance(db, ShardedRecallDB) and (side := db._index.query_tail_chunk_count()):
+                    total_chunks = db.base_chunk_count()
+                    waiting = f"; {side} newer ones get theirs after the next build"
             except Exception:
                 embedded = None
-        total_chunks = stats.get("chunk_count", 0)
-        if embedded is not None and total_chunks:
+        if embedded is not None and waiting and not total_chunks:
+            lines.append(f"Embeddings: none yet{waiting}")
+        elif embedded is not None and total_chunks:
             if embedded == 0:
                 from synapt.recall.core import EMBED_CLAIM_STALE_S
 
@@ -2545,10 +2553,10 @@ def recall_stats() -> str:
                 with contextlib.suppress(Exception):
                     building = db.embedding_build_claim(EMBED_CLAIM_STALE_S) is not None
                 if building:
-                    lines.append(f"Embeddings: building, 0 of {total_chunks} chunks")
+                    lines.append(f"Embeddings: building, 0 of {total_chunks} chunks{waiting}")
                 else:
                     lines.append(
-                        f"Embeddings: not built (0 of {total_chunks} chunks); search is keyword-only. "
+                        f"Embeddings: not built (0 of {total_chunks} chunks{waiting}); search is keyword-only. "
                         "Run `synapt recall build` (it waits until done) to build them."
                     )
             else:
@@ -2560,7 +2568,7 @@ def recall_stats() -> str:
                     provider = get_embedding_provider()
                 provider_name = type(provider).__name__ if provider else None
                 suffix = f" ({provider_name})" if provider_name else ""
-                lines.append(f"Embeddings: {embedded} of {total_chunks} chunks{suffix}")
+                lines.append(f"Embeddings: {embedded} of {total_chunks} chunks{suffix}{waiting}")
         elif stats.get("embeddings_active"):
             lines.append(f"Embeddings: active ({stats.get('embedding_provider', 'unknown')})")
         elif index is not None and index._embedding_status == "unavailable":
