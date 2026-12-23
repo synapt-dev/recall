@@ -989,6 +989,37 @@ def quarantine_recall_db(db_path: Path, first_id: tuple[int, int], exc: Exceptio
             os.unlink(lock_path)
 
 
+def load_embedding_matrix(sources, suppressed=frozenset()) -> "tuple[np.ndarray, list[int]]":
+    """The chunk embeddings of every store in *sources* in one array, and their rowids.
+
+    *sources* holds ``(db, encode)`` pairs; *encode* turns a rowid of that store into the caller's rowid, or is
+    None. Rows of a session in *suppressed* are left out. Each row is read straight into its place, so the load
+    never holds the vectors twice: the rows, a matrix for each shard and the joined matrix used to stand side by side.
+    """
+    import numpy as np
+
+    # The rows may change between the count and the read: more rows grow the array, fewer leave its end out.
+    matrix = np.empty((sum(db.embedding_row_count() for db, _ in sources), EMBEDDING_DIM), dtype=np.float32)
+    rowids: list[int] = []
+    skipped, width = 0, EMBEDDING_DIM * 4
+    for db, encode in sources:
+        for rowid, session_id, blob in db.iter_embedding_rows():
+            if session_id in suppressed:
+                continue
+            # A row whose blob is not exactly one EMBEDDING_DIM float32 vector is skipped, as the dict loader
+            # skips a row struct cannot unpack.
+            if len(blob) != width:
+                skipped += 1
+                continue
+            if len(rowids) == len(matrix):
+                matrix = np.concatenate([matrix, np.empty((max(1024, len(matrix) // 8), EMBEDDING_DIM), np.float32)])
+            matrix[len(rowids)] = np.frombuffer(blob, dtype=np.float32)
+            rowids.append(encode(rowid) if encode else rowid)
+    if skipped:
+        logger.warning("skipped %d chunk embedding(s) whose stored size is not %d bytes", skipped, width)
+    return matrix[:len(rowids)], rowids
+
+
 class RecallDB:
     """SQLite storage backend for the recall index.
 
@@ -3413,37 +3444,18 @@ class RecallDB:
         return result
 
     def get_all_embeddings_numpy(self) -> "tuple[np.ndarray, list[int]]":
-        """Load chunk embeddings directly into a numpy matrix.
+        """``(matrix, rowids)``: an ``(N, 384)`` float32 array of the chunk embeddings, and their chunk rowids.
 
-        Returns ``(matrix, rowids)`` where *matrix* is an ``(N, 384)``
-        float32 array and *rowids* is the corresponding list of chunk
-        rowids.  Loads ~14× faster than :meth:`get_all_embeddings` for
-        large indexes because it skips creating millions of Python float
-        objects — each embedding row is decoded via :func:`numpy.frombuffer`
-        straight into the contiguous array.
+        Much faster than :meth:`get_all_embeddings` on a large index: it makes no Python float objects.
         """
-        import numpy as np
+        return load_embedding_matrix([(self, None)])
 
-        rows = self._conn.execute(
-            "SELECT rowid, embedding FROM chunks WHERE embedding IS NOT NULL"
-        ).fetchall()
-        if not rows:
-            return np.empty((0, EMBEDDING_DIM), dtype=np.float32), []
+    def embedding_row_count(self) -> int:
+        return self._conn.execute("SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL").fetchone()[0]
 
-        # A row whose blob is not exactly one EMBEDDING_DIM float32 vector is skipped, as the dict loader
-        # skips a row struct cannot unpack. It used to raise here, and the caller's fallback then loaded
-        # every vector as Python float lists (about nine times the memory) with nothing said.
-        width = EMBEDDING_DIM * 4
-        good = [r for r in rows if r[1] is not None and len(r[1]) == width]
-        if len(good) != len(rows):
-            logger.warning(
-                "skipped %d chunk embedding(s) whose stored size is not %d bytes", len(rows) - len(good), width,
-            )
-        rowids = [r[0] for r in good]
-        matrix = np.empty((len(good), EMBEDDING_DIM), dtype=np.float32)
-        for i, r in enumerate(good):
-            matrix[i] = np.frombuffer(r[1], dtype=np.float32)
-        return matrix, rowids
+    def iter_embedding_rows(self):
+        """Yield ``(rowid, session_id, blob)`` for each stored chunk embedding, one row at a time."""
+        yield from self._conn.execute("SELECT rowid, session_id, embedding FROM chunks WHERE embedding IS NOT NULL")
 
     def get_chunk_id_rowid_map(self) -> dict[str, int]:
         """Return ``{chunk_id: rowid}`` for all chunks.

@@ -15,6 +15,7 @@ See issue #89 for the full design.
 
 from __future__ import annotations
 
+import functools
 import heapq
 import logging
 import sqlite3
@@ -25,7 +26,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 from synapt.recall.sharding import is_sharded, list_shards, shard_name_for_index
-from synapt.recall.storage import RecallDB, _schema_reads_alone
+from synapt.recall.storage import RecallDB, _schema_reads_alone, load_embedding_matrix
 
 
 def _flat_vector_count(path: Path) -> "int | None":
@@ -1191,38 +1192,11 @@ class ShardedRecallDB:
         }
 
     def get_all_embeddings_numpy(self) -> "tuple[np.ndarray, list[int]]":
-        """Load chunk embeddings into a numpy matrix with global rowids."""
-        import numpy as np
-        suppressed = self._suppressed_base_sessions()
-        if self._data_dbs:
-            matrices, all_rowids = [], []
-            for shard_idx, db in self._iter_data_shards():
-                mat, rids = db.get_all_embeddings_numpy()
-                sessions = db.chunk_session_map()
-                keep = [
-                    pos
-                    for pos, rowid in enumerate(rids)
-                    if sessions.get(rowid) not in suppressed
-                ]
-                if keep:
-                    matrices.append(mat[keep])
-                    all_rowids.extend(
-                        self._encode_chunk_rowid(shard_idx, rids[pos])
-                        for pos in keep
-                    )
-            if not matrices:
-                return np.empty((0, 384), dtype=np.float32), []
-            return np.vstack(matrices), all_rowids
-        matrix, rowids = self._index.get_all_embeddings_numpy()
-        sessions = self._index.chunk_session_map()
-        keep = [
-            pos
-            for pos, rowid in enumerate(rowids)
-            if sessions.get(rowid) not in suppressed
-        ]
-        if not keep:
-            return np.empty((0, 384), dtype=np.float32), []
-        return matrix[keep], [rowids[pos] for pos in keep]
+        """Load chunk embeddings into one numpy matrix with global rowids."""
+        sources = [
+            (db, functools.partial(self._encode_chunk_rowid, shard_idx)) for shard_idx, db in self._iter_data_shards()
+        ] if self._data_dbs else [(self._index, None)]
+        return load_embedding_matrix(sources, self._suppressed_base_sessions())
 
     # -- Access tracking (always index DB) ---------------------------------
 
