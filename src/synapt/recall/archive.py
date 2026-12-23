@@ -23,6 +23,7 @@ import secrets
 import shlex
 import shutil
 import sqlite3
+import stat
 import sys
 import tarfile
 import tempfile
@@ -31,7 +32,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from synapt.recall.core import (
-    BEFORE_IMPORT_PREFIX, INCOMING_PREFIX, project_archive_dir, project_data_dir, store_at_root, store_used_from,
+    BEFORE_IMPORT_PREFIX, INCOMING_PREFIX, INDEX_BEFORE_PREFIX, INDEX_INCOMING_PREFIX, project_archive_dir,
+    project_data_dir, repair_stopped_merge, store_at_root, store_used_from,
 )
 from synapt.recall.scrub import scrub_jsonl
 from synapt.recall.transcript_copy import CopyBudget, take_in, update_copies
@@ -550,6 +552,26 @@ def _merge_jsonl_lines(src_path: Path, dst_path: Path) -> int:
     return added
 
 
+def _replace_text(path: Path, text: str) -> None:
+    """Write *text* to a second name and rename it over *path*: a stop leaves the old file or the new one, never half.
+
+    The second name is always the same, so call it with the build lock held. A linked *path* stays a link, and a file
+    that was closed to others stays closed.
+    """
+    path = Path(os.path.realpath(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    half = path.with_name(f".{path.name}.tmp")
+    half.unlink(missing_ok=True)
+    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
+    # The mode is there before the first word is: a chmod afterwards would leave the text open for a moment.
+    fd = os.open(half, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    if mode is not None:
+        os.chmod(half, mode)  # gives back what the umask took
+    os.replace(half, path)
+
+
 def _merge_reminders(src_path: Path, dst_path: Path) -> None:
     """Merge reminder JSON arrays by reminder ID."""
     try:
@@ -572,20 +594,13 @@ def _merge_reminders(src_path: Path, dst_path: Path) -> None:
         if isinstance(item, dict) and item.get("id"):
             merged[item["id"]] = item
 
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
-    dst_path.write_text(
-        json.dumps(list(merged.values()), indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
+    _replace_text(dst_path, json.dumps(list(merged.values()), indent=2, sort_keys=True))
 
 
 def _write_knowledge_jsonl(nodes: list[dict], path: Path) -> None:
     """Rewrite ``knowledge.jsonl`` from deduplicated knowledge nodes."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     ordered = sorted(nodes, key=lambda n: (n.get("updated_at", ""), n.get("id", "")))
-    with open(path, "w", encoding="utf-8") as f:
-        for node in ordered:
-            f.write(json.dumps(node, sort_keys=True) + "\n")
+    _replace_text(path, "".join(json.dumps(node, sort_keys=True) + "\n" for node in ordered))
 
 
 def _merge_knowledge_nodes(local_nodes: list[dict], imported_nodes: list[dict]) -> list[dict]:
@@ -699,6 +714,42 @@ def _load_index_state(index_dir: Path, *, with_text: bool) -> tuple[list, dict, 
             index._db.close()
 
 
+def _swap_in_index(new_index: Path, index_dir: Path) -> None:
+    """Put a copy of *new_index* at *index_dir*. Call it with the build lock held.
+
+    The copy is made beside the live index and swapped in by two renames, so a failed copy never touches the live
+    one. A stop between the renames is repaired by ``core.repair_stopped_merge``. The new index takes over the modes
+    of the live one, so an index that was closed to others stays closed.
+    """
+    stamp = f"{int(time.time())}-{secrets.token_hex(4)}"
+    incoming = index_dir.with_name(INDEX_INCOMING_PREFIX + stamp)
+    before = index_dir.with_name(INDEX_BEFORE_PREFIX + stamp)
+    try:
+        for path in (new_index, *new_index.rglob("*")):
+            live = index_dir / path.relative_to(new_index)
+            if live.exists():
+                shutil.copymode(live, path)
+        incoming.mkdir(mode=0o700)  # closed while it is filled; copytree sets its mode last
+        shutil.copytree(new_index, incoming, dirs_exist_ok=True)
+        if index_dir.exists():
+            index_dir.rename(before)
+        incoming.rename(index_dir)
+    except BaseException:
+        if before.exists():
+            repair_stopped_merge(index_dir.parent)
+        shutil.rmtree(incoming, ignore_errors=True)
+        raise
+    shutil.rmtree(before, ignore_errors=True)
+
+
+def _refuse_linked_index(index_dir: Path) -> None:
+    """A merge puts a new folder at *index_dir*. Over a link that would cut the store off from the index it shares."""
+    real = os.path.realpath(index_dir)
+    if real != os.path.join(os.path.realpath(index_dir.parent), index_dir.name):
+        raise ValueError(f"the index at {index_dir} is a link to {real}. Nothing was changed. "
+                         "Import into the store that holds the index itself.")
+
+
 def _rebuild_merged_index(
     target_index_dir: Path,
     local_index_dir: Path,
@@ -706,9 +757,14 @@ def _rebuild_merged_index(
 ) -> dict:
     """Merge two indexes semantically and rewrite a clean destination index."""
     from synapt.recall.core import TranscriptIndex
+    from synapt.recall.knowledge import read_nodes
     from synapt.recall.storage import RecallDB
 
     local_chunks, local_manifest, local_nodes, local_pending = _load_index_state(local_index_dir, with_text=True)
+    # The file of saved facts is written first and wins, as in every sync. The index may be missing, or be behind it.
+    saved = {n.id: n.to_dict() for n in read_nodes(target_index_dir.parent / "knowledge.jsonl")}
+    local_nodes = [n for n in local_nodes if n.get("id") not in saved] + list(saved.values())
+    build_owed = not local_chunks and any(target_index_dir.parent.glob("worktrees/*/transcripts/*.jsonl"))
     imported_chunks, imported_manifest, imported_nodes, imported_pending = _load_index_state(
         imported_index_dir, with_text=True)
 
@@ -747,14 +803,14 @@ def _rebuild_merged_index(
         finally:
             db.close()
 
-        if target_index_dir.exists():
-            shutil.rmtree(target_index_dir)
-        shutil.copytree(tmp_index, target_index_dir)
+        _swap_in_index(tmp_index, target_index_dir)
 
     return {
         "chunk_count": len(merged_chunks),
         "knowledge_count": len(merged_nodes),
         "pending_contradiction_count": len(merged_pending),
+        "build_owed": build_owed,
+        "saved": saved,
     }
 
 
@@ -830,6 +886,9 @@ def import_notes(summary: dict) -> list[str]:
         notes.append(f"Your earlier store is kept at {summary['kept_store']} "
                      f"({summary.get('kept_bytes', 0) / 1e6:.1f} MB). Delete it when you no longer need it.")
         notes.append("Restart your agent so it opens the new store.")
+    if summary.get("build_owed"):
+        notes.append("Your index was missing or empty, so your earlier turns are not in the merged one. "
+                     "Run `synapt recall build` to bring them back.")
     return notes
 
 
@@ -916,6 +975,8 @@ def import_recall_archive(
 
         data_dir.mkdir(parents=True, exist_ok=True)
         at_end.callback(_release_build_lock, _take_build_lock(data_dir))  # held to the end of the merge
+        _refuse_linked_index(data_dir / "index")
+        repair_stopped_merge(data_dir)
 
         # The index first: it reads every chunk of both stores, and refuses before anything is written.
         merged_index_stats = _rebuild_merged_index(
@@ -923,6 +984,8 @@ def import_recall_archive(
             data_dir / "index",
             extracted_dir / "index",
         )
+
+        saved = merged_index_stats.pop("saved")
 
         # Merge per-worktree transcripts and journals
         imported_worktrees = extracted_dir / "worktrees"
@@ -961,9 +1024,14 @@ def import_recall_archive(
         if imported_summaries.is_file() and not (data_dir / imported_summaries.name).exists():
             shutil.copy2(imported_summaries, data_dir / imported_summaries.name)
 
+        from synapt.recall.knowledge import read_nodes
+
         # Regenerate knowledge.jsonl from merged DB state if we have one.
         merged_chunks, _manifest, merged_nodes, _pending = _load_index_state(data_dir / "index", with_text=False)
         if merged_nodes:
+            # What another program saved or changed since the merge read the file stays; a sync takes it into the index.
+            late = {n.id: n.to_dict() for n in read_nodes(data_dir / "knowledge.jsonl") if n.to_dict() != saved.get(n.id)}
+            merged_nodes = [n for n in merged_nodes if n.get("id") not in late] + list(late.values())
             _write_knowledge_jsonl(merged_nodes, data_dir / "knowledge.jsonl")
 
         summary = dict(manifest)

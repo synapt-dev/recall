@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -5823,13 +5824,18 @@ def _is_initialized_store(recall_dir: Path) -> bool:
 
 BEFORE_IMPORT_PREFIX = "recall.before-import-"
 INCOMING_PREFIX = "recall.incoming-"
+INDEX_BEFORE_PREFIX = "index.before-merge-"
+INDEX_INCOMING_PREFIX = "index.incoming-"
+
+
+def _by_stamp(folder: Path, prefix: str) -> dict[str, Path]:
+    """The folders in *folder* whose name starts with *prefix*, keyed by the stamp after it."""
+    return {p.name[len(prefix):]: p for p in sorted(folder.glob(prefix + "*")) if p.is_dir()}
 
 
 def _import_leftovers(store: Path) -> tuple[dict[str, Path], dict[str, Path]]:
     """The earlier stores and the incoming copies beside *store*, each keyed by the stamp in its name."""
-    def by_stamp(prefix: str) -> dict[str, Path]:
-        return {p.name[len(prefix):]: p for p in sorted(store.parent.glob(prefix + "*")) if p.is_dir()}
-    return by_stamp(BEFORE_IMPORT_PREFIX), by_stamp(INCOMING_PREFIX)
+    return _by_stamp(store.parent, BEFORE_IMPORT_PREFIX), _by_stamp(store.parent, INCOMING_PREFIX)
 
 
 def _import_stopped_midway(store: Path) -> bool:
@@ -5866,6 +5872,44 @@ def _repair_stopped_import(store: Path) -> None:
         return  # another process put it back first
     print(f"synapt: an import stopped before it finished. Your earlier store is back at {store}. "
           f"What the import had copied is at {incoming[stamp]}. You can delete it.", file=sys.stderr)
+
+
+def repair_stopped_merge(store: Path) -> None:
+    """Put the earlier index back when a merge stopped between its two renames, and remove what a stop left behind.
+
+    Call it with the build lock of *store* held. An earlier index and an incoming copy with one stamp say that the
+    second rename never came. An earlier index alone is left from a finished swap.
+    """
+    index = store / "index"
+    before, incoming = _by_stamp(store, INDEX_BEFORE_PREFIX), _by_stamp(store, INDEX_INCOMING_PREFIX)
+    for stamp in sorted(before.keys() & incoming.keys()):
+        made = ""
+        if index.exists():  # a program made a new one in the gap; keep it, out of the way
+            aside = store / f"index.made-during-merge-{stamp}"
+            index.rename(aside)
+            made = f" A program had made a new index in between; it is kept at {aside}."
+        before.pop(stamp).rename(index)
+        print(f"synapt: an import stopped before it finished. Your earlier index is back at {index}.{made} "
+              "Run the same import again to finish it.", file=sys.stderr)
+    # A copy that never came into place is not needed: the same import makes it again. An earlier index goes only when
+    # there is one in use.
+    for left in (*incoming.values(), *(before.values() if index.exists() else ())):
+        shutil.rmtree(left, ignore_errors=True)
+
+
+def _repair_missing_index(store: Path) -> None:
+    """Repair a stopped merge in *store*, whose index is missing. Does nothing while a merge or a build still runs."""
+    if not _by_stamp(store, INDEX_BEFORE_PREFIX):
+        return
+    from synapt.recall.cli import _acquire_build_lock, _release_build_lock
+
+    lock = _acquire_build_lock(store, timeout=0)
+    if lock is None:
+        return
+    try:
+        repair_stopped_merge(store)
+    finally:
+        _release_build_lock(lock)
 
 
 def _nearest_existing_store_root(path: Path, stop_at: Path | None = None) -> Path | None:
@@ -6709,6 +6753,8 @@ def store_at_root(root: Path) -> Path:
 
     if not new_dir.exists():
         _repair_stopped_import(new_dir)
+    elif not (new_dir / "index").exists():
+        _repair_missing_index(new_dir)
 
     if not new_dir.exists():
         # Tier 1: .synapse/recall/ (intermediate rename era)

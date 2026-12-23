@@ -93,6 +93,12 @@ All notable changes to synapt are documented here.
   an export could leave a cut or damaged archive, and an import could take it.
   An archive you made private is private while it is written too; one that is write-protected
   is left alone; and an index whose files are gone is named, not exported as an empty one.
+- `synapt recall import --merge` that is stopped part way, or runs out of disk space,
+  no longer costs you your own index. The merged index is copied beside yours and
+  swapped in at the end; after a stop, the next `synapt recall` command or the same
+  import puts yours back. Saved facts that are in `knowledge.jsonl` and not in the
+  index are kept, and when your index was missing the import tells you to run `synapt
+  recall build`. An index folder that is a link is refused before anything changes.
 - `synapt recall export` and `import` carry a fixed list of known files. Settings
   and sync state stay with the store they are in: an import never changes either,
   and says so when the archive held settings.
