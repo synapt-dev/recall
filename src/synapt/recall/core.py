@@ -5458,6 +5458,24 @@ def _is_gr1_cache_root(home: Path) -> bool:
     return names <= {"cache"}
 
 
+def _has_workspace_grip(folder: Path) -> bool:
+    """True when ``folder/.grip`` marks a workspace, and is not only gr1's machine cache.
+
+    That cache sits in the REAL home folder, which is not always ``Path.home()``: a process whose
+    HOME is redirected (a test, a sandbox) walks up through it from below, took it for a workspace
+    and read and wrote the real store. So a cache-only ``.grip`` is no workspace anywhere, with two
+    exceptions away from HOME: an EMPTY ``.grip`` still counts, and so does one beside a
+    ``.gitgrip``, because gr1 once kept its cache inside each workspace.
+    """
+    if not (folder / ".grip").is_dir():
+        return False
+    if not _is_gr1_cache_root(folder):
+        return True
+    if folder.resolve() == Path.home().resolve():
+        return False
+    return not (folder / ".grip" / "cache").is_dir() or (folder / ".gitgrip").is_dir()
+
+
 def _find_gripspace_root(path: Path) -> Path | None:
     """Walk up from *path* to find the gr1 or gr2 workspace root.
 
@@ -5553,7 +5571,7 @@ def _find_gripspace_root(path: Path) -> Path | None:
         # membership claim entirely: the directory resolves to itself, its
         # data lands where no other surface in that workspace looks, and
         # nothing anywhere reports a problem.
-        if (current / ".grip").is_dir() and not (current == home and _is_gr1_cache_root(current)):
+        if _has_workspace_grip(current):
             _gripspace_cache[cache_key] = (current, time.monotonic())
             return current
         # Don't walk above $HOME
@@ -5791,7 +5809,7 @@ def _worktree_name(project_dir: Path | None = None) -> str:
         home = Path.home().resolve()
         candidate = current
         while candidate != candidate.parent:
-            if (candidate / ".grip").is_dir():
+            if _has_workspace_grip(candidate):
                 return candidate.name
             if candidate == home:
                 break
@@ -6131,7 +6149,7 @@ def _is_gripspace_root_marker_dir(path: Path) -> bool:
     which coordinate the marker names rather than correctly reporting the
     recorded one as gone).
     """
-    return (path / ".gitgrip").is_dir() or (path / ".grip").is_dir()
+    return (path / ".gitgrip").is_dir() or _has_workspace_grip(path)
 
 
 def _read_shared_gripspace_root_marker() -> tuple[Path | None, Path | None]:

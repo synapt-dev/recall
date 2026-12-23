@@ -9,7 +9,16 @@ under $HOME (``~/.nvm``) the env-bound marker write planted ``$HOME/.synapt/grip
 from pathlib import Path
 from unittest.mock import patch
 
-from synapt.recall.core import _find_gripspace_root, _gripspace_cache, _persist_shared_gripspace_root
+import pytest
+
+from synapt.recall.core import (
+    _find_gripspace_root,
+    _gripspace_cache,
+    _persist_shared_gripspace_root,
+    _read_shared_gripspace_root_marker,
+    _worktree_name,
+    project_data_dir,
+)
 
 
 def _home_with_gr1_cache(tmp_path: Path) -> tuple[Path, Path]:
@@ -121,12 +130,92 @@ def test_an_empty_grip_dir_at_home_is_not_a_workspace(tmp_path):
         assert _find_gripspace_root(project) is None
 
 
-def test_a_grip_dir_with_only_cache_below_home_is_unchanged(tmp_path):
-    home = tmp_path / "home" / "user"
-    ws = home / "work" / "ws"
-    (ws / ".grip" / "cache" / "repos").mkdir(parents=True)
-    child = ws / "member"
-    child.mkdir()
+# Away from HOME. The cache sits in the REAL home folder, and a process with HOME redirected to a
+# scratch folder below it reaches that folder by walking up. ``real_home`` below stands in for it.
+
+
+@pytest.fixture
+def redirected_home(tmp_path, monkeypatch):
+    """(real_home, project): real_home holds gr1's cache; HOME and the project are scratch folders under it."""
+    real_home = tmp_path / "real_home"
+    (real_home / ".grip" / "cache" / "example_com_app.git").mkdir(parents=True)
+    home = real_home / "scratch" / "home"
+    home.mkdir(parents=True)
+    project = real_home / "scratch" / "project"
+    project.mkdir()
+    _no_env_roots(monkeypatch)
+    monkeypatch.delenv("SYNAPT_RECALL_WORKTREE", raising=False)
+    _gripspace_cache.clear()
     with patch("synapt.recall.core.Path.home", return_value=home):
-        _gripspace_cache.clear()
-        assert _find_gripspace_root(child) == ws
+        yield real_home, project
+    _gripspace_cache.clear()
+
+
+def test_a_redirected_home_does_not_reach_the_real_homes_store(redirected_home):
+    real_home, project = redirected_home
+    assert _find_gripspace_root(project) is None
+    assert project_data_dir(project) == project / ".synapt" / "recall"
+    assert not (real_home / ".synapt").exists()
+
+
+def test_a_dotfile_beside_the_cache_away_from_home_does_not_make_a_workspace(redirected_home):
+    real_home, project = redirected_home
+    (real_home / ".grip" / ".DS_Store").write_bytes(b"\0")
+    assert _find_gripspace_root(project) is None
+
+
+@pytest.mark.parametrize("marker", [".grip/workspace_spec.toml", "grip.toml"])
+def test_a_real_workspace_with_a_cache_away_from_home_is_still_found(redirected_home, marker):
+    real_home, project = redirected_home
+    (real_home / marker).write_text("")
+    assert _find_gripspace_root(project) == real_home
+    assert _worktree_name(project) == "real_home"
+
+
+def test_an_empty_grip_dir_away_from_home_is_still_a_workspace(redirected_home):
+    _, project = redirected_home
+    (project / ".grip").mkdir()
+    assert _find_gripspace_root(project) == project
+
+
+def test_the_walk_passes_a_cache_and_finds_the_workspace_above_it(redirected_home):
+    # The store and the journal name must agree on the workspace, not on the cache folder.
+    real_home, project = redirected_home
+    (real_home / ".grip" / "workspace_spec.toml").write_text("")
+    (project / ".grip" / "cache" / "repos").mkdir(parents=True)
+    child = project / "member"
+    child.mkdir()
+    assert _find_gripspace_root(child) == real_home
+    assert _worktree_name(child) == "real_home"
+
+
+def test_a_linked_gr1_desk_that_kept_its_own_cache_keeps_its_journal_name(redirected_home):
+    # gr1 once cached inside the workspace: `.grip/cache` beside `.gitgrip`. A linked desk shares its
+    # parent's store and keeps its own journal name; reading its cache as "no workspace" merges the two.
+    _, project = redirected_home
+    parent, desk = project / "parent", project / "desk"
+    (parent / ".gitgrip").mkdir(parents=True)
+    (parent / ".gitgrip" / "griptrees.json").write_text("{}")
+    (parent / ".grip" / "cache" / "app.git").mkdir(parents=True)
+    worktree = parent / "app" / ".git" / "worktrees" / "desk"
+    worktree.mkdir(parents=True)
+    (desk / ".gitgrip").mkdir(parents=True)
+    (desk / ".gitgrip" / "griptree.json").write_text('{"branch": "desk"}')
+    (desk / ".grip" / "cache" / "app.git").mkdir(parents=True)
+    (desk / "app").mkdir()
+    (desk / "app" / ".git").write_text(f"gitdir: {worktree}\n")
+    assert _find_gripspace_root(desk) == parent
+    assert _worktree_name(desk) == "desk"
+
+
+@pytest.mark.parametrize("contents, live", [("cache", False), ("", True), ("workspace_spec.toml", True)])
+def test_a_saved_marker_is_followed_only_to_a_workspace(redirected_home, monkeypatch, contents, live):
+    real_home, project = redirected_home
+    (project / ".grip" / "state").mkdir(parents=True)
+    (project / ".synapt").mkdir()
+    target = real_home / "scratch" / "target"
+    (target / ".grip" / contents).mkdir(parents=True)
+    (project / ".synapt" / "gripspace-root").write_text(f"{target.resolve()}\n")
+    monkeypatch.chdir(project)
+    expected = (target.resolve(), None) if live else (None, target.resolve())
+    assert _read_shared_gripspace_root_marker() == expected
