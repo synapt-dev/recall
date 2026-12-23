@@ -379,6 +379,10 @@ class ShardedRecallDB:
             return self._merge_overlay_chunks(all_chunks, self._index.load_query_tail_chunks())
         return self._merge_overlay_chunks(self._index.load_chunks(), self._index.load_query_tail_chunks())
 
+    def load_turns_not_read(self, read_now: set[str]) -> list["TranscriptChunk"]:  # noqa: F821
+        """``RecallDB.load_turns_not_read`` over every chunk shard."""
+        return [chunk for _, db in self._iter_data_shards() for chunk in db.load_turns_not_read(read_now)]
+
     def session_ids(self) -> set[str]:
         """Every session with a turn in the tail or in a chunk shard."""
         found = self._index.session_ids("query_tail_chunks")

@@ -2551,8 +2551,21 @@ class RecallDB:
         logger.info("FTS5 index: committed %d chunks in %.1fs", total, elapsed)
         return dropped
 
-    def load_chunks(self) -> list[TranscriptChunk]:
-        """Load all chunks from the database, ordered by rowid."""
+    def load_turns_not_read(self, read_now: set[str]) -> list[TranscriptChunk]:
+        """The stored turns of every session that is not in *read_now*, ordered by rowid.
+
+        Journal entries and channel messages stand in the same table and are left out: every build makes
+        them anew from their own files. The query tail is not asked, since no build empties it.
+        """
+        left = [s for s in self.session_ids() if s not in read_now and not s.startswith("channel_")]
+        if not left:
+            return []
+        return self.load_chunks(
+            "WHERE turn_index >= 0 AND session_id IN (SELECT value FROM json_each(?)) ", (json.dumps(left),)
+        )
+
+    def load_chunks(self, where: str = "", args: tuple = ()) -> list[TranscriptChunk]:
+        """Load the chunks of the database that *where* (SQL, all by default) selects, ordered by rowid."""
         from synapt.recall.core import TranscriptChunk
 
         rows = self._conn.execute(
@@ -2560,7 +2573,8 @@ class RecallDB:
             "user_text, assistant_text, tools_used, files_touched, "
             "tool_content, date_text, transcript_path, byte_offset, byte_length, "
             "agent_id "
-            "FROM chunks ORDER BY rowid"
+            f"FROM chunks {where}ORDER BY rowid",
+            args,
         ).fetchall()
 
         chunks = []

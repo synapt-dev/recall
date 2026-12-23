@@ -1140,6 +1140,50 @@ def _files_sharing_a_short_name(build_sources: list[Path], db) -> set[str]:  # n
     return {fp.name for fp, session_id in files.items() if len(sharing[_short_sid(session_id)]) > 1}
 
 
+def _turns_not_read(db, index_dir: Path, read: list) -> list:  # noqa: ANN001
+    """The stored turns of every session that is not in *read*, scrubbed, for a build that starts from nothing.
+
+    They come from a ChatGPT export (recall keeps no copy of it), from an index that was merged in, or from
+    a transcript that is gone or could not be read. A session that was read wins whole, and so does a file that
+    gave turns: a Codex talk whose head could not be read was stored under its file's name, not its id. So no
+    turn is there twice. A ChatGPT turn has no file, and its empty path is no file that was read. The index may
+    be the only place that holds the others, so one that cannot be read stops the build: the save that follows
+    would replace it without them.
+    """
+    import dataclasses
+
+    from synapt.recall.scrub import scrub_text
+
+    try:
+        stored = db.load_turns_not_read({c.session_id for c in read})
+    except (sqlite3.DatabaseError, ValueError) as exc:
+        raise CorruptRecallDBError(
+            f"the index in {index_dir} could not be read ({exc}). The build stopped before replacing it, because it "
+            "can hold saved facts, and turns that are stored nowhere else, such as those of a ChatGPT export. To "
+            "build without them, move that folder aside and keep it, then run `synapt recall build` again."
+        ) from exc
+    files_read = {c.transcript_path for c in read if c.transcript_path}
+    kept = [
+        dataclasses.replace(
+            c,  # it may have been stored before its reader scrubbed anything
+            user_text=scrub_text(c.user_text),
+            assistant_text=scrub_text(c.assistant_text),
+            tool_content=scrub_text(c.tool_content),
+            tools_used=[scrub_text(t) for t in c.tools_used],
+            files_touched=[scrub_text(f) for f in c.files_touched],
+            text="",  # built again from the fields above
+        )
+        for c in stored
+        if c.transcript_path not in files_read
+    ]
+    if kept:
+        there = {path for path in {c.transcript_path for c in kept} if path and Path(path).exists()}
+        print(f"  Kept {len(kept)} turn(s) of {len({c.session_id for c in kept})} session(s) that this build did not "
+              f"read. {sum(c.transcript_path not in there for c in kept)} of them have no transcript here, such as "
+              "those of a ChatGPT export. They stay in the index")
+    return kept
+
+
 def _archive_and_build_locked(
     project_dir: Path,
     source_dirs: list[Path] | None,
@@ -1392,6 +1436,11 @@ def _archive_and_build_locked(
         chatgpt_chunks = parse_chatgpt_archive(archive_path)
         print(f"[build] Parsed {len(chatgpt_chunks)} ChatGPT chunks")
         all_chunks.extend(chatgpt_chunks)
+
+    # Asked of "nothing was loaded" and not of the flag: a build without its list of files starts from nothing too.
+    # Here, so that the kept turns get their names and their journal stubs together with the turns just read.
+    if incremental_manifest is None:
+        all_chunks.extend(_turns_not_read(db, index_dir, read=all_chunks))
 
     # Channel messages → searchable chunks
     try:
@@ -3164,13 +3213,17 @@ def cmd_rescrub(args: argparse.Namespace) -> None:
         print("[rescrub] Rebuilding index from scrubbed transcripts ...")
         use_emb = not getattr(args, "no_embeddings", False)
         phases: list[str] = []
-        final_index = _archive_and_build(
-            project,
-            use_embeddings=use_emb,
-            incremental=False,  # Full rebuild — must re-index everything
-            progress=phases.append,
-            rescrub=True,
-        )
+        try:
+            final_index = _archive_and_build(
+                project,
+                use_embeddings=use_emb,
+                incremental=False,  # Full rebuild — must re-index everything
+                progress=phases.append,
+                rescrub=True,
+            )
+        except CorruptRecallDBError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(2)
         if final_index:
             stats = final_index.stats()
             print(f"[rescrub] Done! {stats['chunk_count']} chunks, {stats['session_count']} sessions")
