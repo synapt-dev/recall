@@ -1678,8 +1678,11 @@ def _archive_and_build_locked(
                     continue
                 tags = _extract_tags(cl, j_entries)
                 if tags:
-                    cl["tags"] = tags
-                    new_search = cl.get("search_text", "") + " " + " ".join(tags)
+                    said = db.index_conn.execute(
+                        "SELECT search_text FROM clusters WHERE cluster_id = ?", (cl["cluster_id"],)
+                    ).fetchone()[0]
+                    # A build that skips the grouping finds the tags of the build before it at the end.
+                    new_search = said.removesuffix(" " + " ".join(cl["tags"])) + " " + " ".join(tags)
                     db.index_conn.execute(
                         "UPDATE clusters SET tags = ?, search_text = ? "
                         "WHERE cluster_id = ?",
