@@ -196,7 +196,7 @@
     <pre><code>pip install synapt</code></pre>
 
     <p>For X/Twitter integration, install with the optional extra:</p>
-    <pre><code>pip install synapt[x]</code></pre>
+    <pre><code>pip install "synapt[x]"</code></pre>
 
     <p>Verify the installation:</p>
     <pre><code>synapt --version
@@ -435,7 +435,7 @@ synapt init</code></pre>
     <p>Synapt has a plugin system based on Python entry points. Plugins can register additional MCP tools and/or chunk scoring strategies for consolidation and enrichment.</p>
 
     <h3>Built-in: X/Twitter</h3>
-    <p>Install with <code>pip install synapt[x]</code>. Adds 8 tools: <code>x_post</code>, <code>x_reply</code>, <code>x_thread</code>, <code>x_delete</code>, <code>x_timeline</code>, <code>x_mentions</code>, <code>x_get_tweet</code>, <code>x_search</code>.</p>
+    <p>Install with <code>pip install "synapt[x]"</code>. Adds 8 tools: <code>x_post</code>, <code>x_reply</code>, <code>x_thread</code>, <code>x_delete</code>, <code>x_timeline</code>, <code>x_mentions</code>, <code>x_get_tweet</code>, <code>x_search</code>.</p>
     <p>Requires environment variables: <code>X_API_KEY</code>, <code>X_API_SECRET</code>, <code>X_ACCESS_TOKEN</code>, <code>X_ACCESS_TOKEN_SECRET</code>.</p>
 
     <h3>External Plugins</h3>
@@ -519,8 +519,10 @@ synapt recall build</code></pre>
 
     <h3>Stale results</h3>
     <p>If search returns outdated information, rebuild the index:</p>
-    <pre><code>synapt recall build              # Incremental (fast)
-synapt recall build --no-cache   # Full rebuild</code></pre>
+    <pre><code>synapt recall build
+synapt recall build --no-cache</code></pre>
+
+    <p>The first is incremental and fast. The second is a full rebuild.</p>
 
     <h2 id="tuning">8. Performance Tuning</h2>
 
@@ -554,11 +556,10 @@ recall_search(query="auth middleware", max_sessions=5)</code></pre>
 
     <h3>Enrichment</h3>
     <p>For better knowledge extraction, enable LLM enrichment. On Apple Silicon, MLX runs Ministral 3B locally. You can also use Ollama or a cloud backend:</p>
-    <pre><code># Local MLX (Apple Silicon, default)
-synapt recall enrich
-
-# Via Ollama
-SYNAPT_SUMMARY_BACKEND=ollama synapt recall enrich</code></pre>
+    <p>Local MLX, the default on Apple Silicon:</p>
+    <pre><code>synapt recall enrich</code></pre>
+    <p>Via Ollama:</p>
+    <pre><code>SYNAPT_SUMMARY_BACKEND=ollama synapt recall enrich</code></pre>
 
     <div class="callout">
       <p>Enrichment + consolidation produces knowledge nodes &mdash; durable facts extracted from raw conversations. These rank higher in search and power the <code>recall_quick</code> tool.</p>
