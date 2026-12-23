@@ -86,6 +86,7 @@ from synapt.recall.chatgpt import parse_chatgpt_archive
 from synapt.recall.progress import ProgressLog, phase
 from synapt.recall.storage import _schema_reads_alone  # noqa: F401  (moved; cli callers and tests import it here)
 from synapt.recall.embeddings import get_embedding_provider
+from synapt.recall.transcript_copy import CopyBudget
 from synapt.recall.journal import (
     latest_transcript_path,
     extract_session_id,
@@ -1017,6 +1018,7 @@ def _archive_and_build(
     progress: Callable[[str], None] | None = None,
     skip_clustering: bool = False,
     rescrub: bool = False,
+    copy_budget: CopyBudget | None = None,
 ) -> TranscriptIndex | None:
     """Archive transcripts and build the index. Shared by build/rebuild/setup.
 
@@ -1042,6 +1044,7 @@ def _archive_and_build(
 
     *rescrub*: this rebuild follows a scrub of the archived files. If it is stopped before the
     save, the notice names rescrub and not an ordinary build, which would keep the old text.
+    *copy_budget*: how long the archive step may take, for a build that a hook started.
 
     Returns the final TranscriptIndex, or None if no chunks were found or the build did not
     finish. *progress* tells the two apart: its last phase is a BUILD_NOT_FINISHED key then.
@@ -1067,6 +1070,7 @@ def _archive_and_build(
             built = _archive_and_build_locked(
                 project_dir, source_dirs, use_embeddings, incremental, chatgpt_archive,
                 progress, skip_clustering=skip_clustering, on_saved=lambda: saved.append(True),
+                copy_budget=copy_budget,
             )
         # THE WATCHDOG'S FLAG DECIDES THE OUTCOME, NOT THE EXCEPTION -- and the difference is
         # a real hole rather than a style choice.
@@ -1146,6 +1150,7 @@ def _archive_and_build_locked(
     source_dir: Path | None = None,
     skip_clustering: bool = False,
     on_saved: Callable[[], None] | None = None,
+    copy_budget: CopyBudget | None = None,
 ) -> TranscriptIndex | None:
     """Inner build logic — caller must hold the build lock.
 
@@ -1167,6 +1172,8 @@ def _archive_and_build_locked(
     from synapt.recall.codex import archive_codex_transcripts
     from synapt.recall.storage import RecallDB
 
+    # Passed on only when there is one, so the common call stays as it was for existing callers and mocks.
+    budgeted = {"budget": copy_budget} if copy_budget else {}
     effective_source = source_dir if source_dir is not None else project_dir
     build_t0 = _time.monotonic()
     index_dir = project_index_dir(project_dir)
@@ -1180,16 +1187,16 @@ def _archive_and_build_locked(
 
     if source_dirs:
         for src in source_dirs:
-            copied = archive_transcripts(project_dir, src)
+            copied = archive_transcripts(project_dir, src, **budgeted)
             if copied:
                 print(f"  Archived {len(copied)} new transcript(s) from {src}")
 
     # Only pass the store split when source and store actually differ, so the
     # common single-store call stays byte-identical for existing callers/mocks.
     if effective_source is project_dir:
-        codex_copied = archive_codex_transcripts(project_dir)
+        codex_copied = archive_codex_transcripts(project_dir, **budgeted)
     else:
-        codex_copied = archive_codex_transcripts(effective_source, store_dir=project_dir)
+        codex_copied = archive_codex_transcripts(effective_source, store_dir=project_dir, **budgeted)
     if codex_copied:
         print(f"  Archived {len(codex_copied)} Codex transcript(s)")
 
@@ -2033,7 +2040,7 @@ def cmd_build(args: argparse.Namespace) -> None:
     # Re-scrub archives if requested
     rescrubbed = False
     if getattr(args, "rescrub", False):
-        from synapt.recall.scrub import scrub_jsonl as _rescrub_jsonl
+        from synapt.recall.transcript_copy import scrub_again
 
         archive_dirs = list(all_worktree_archive_dirs(project))
         archive_dir = project_archive_dir(project)
@@ -2043,7 +2050,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         total = 0
         for ad in archive_dirs:
             for jsonl_file in sorted(ad.glob("*.jsonl")):
-                _rescrub_jsonl(jsonl_file)
+                scrub_again(jsonl_file)
                 total += 1
         if total:
             print(f"[build] Re-scrubbed {total} archived transcript(s)")
@@ -3079,6 +3086,11 @@ def _attach_freshness(view, args, *, precomputed=None):
     return dataclasses.replace(view, freshness=result)
 
 
+def _say_what_waits(budget: CopyBudget) -> None:
+    if budget.waiting:
+        print(f"synapt: {budget.words()}", file=sys.stderr)
+
+
 def cmd_rebuild(args: argparse.Namespace) -> None:
     """Incremental rebuild triggered by hooks. Auto-discovers current project."""
     project = Path.cwd().resolve()
@@ -3092,11 +3104,13 @@ def cmd_rebuild(args: argparse.Namespace) -> None:
         project,
         use_embeddings=False,
         incremental=True,
+        copy_budget=(budget := CopyBudget()),
     )
 
     if final_index:
         stats = final_index.stats()
         print(f"synapt: rebuilt index ({stats['chunk_count']} chunks)", file=sys.stderr)
+    _say_what_waits(budget)
 
     # Optional sync after rebuild
     if getattr(args, "sync", False):
@@ -3121,12 +3135,12 @@ def cmd_rebuild(args: argparse.Namespace) -> None:
 def cmd_rescrub(args: argparse.Namespace) -> None:
     """Re-scrub archived transcripts with updated secret patterns.
 
-    Runs scrub_jsonl() on all archived transcript files in-place, then
+    Runs scrub_again() on all archived transcript files in-place, then
     does a full (non-incremental) rebuild so the index reflects the
     cleaned transcripts. Use after updating scrub patterns to retroactively
     remove secrets that slipped through earlier builds.
     """
-    from synapt.recall.scrub import scrub_jsonl
+    from synapt.recall.transcript_copy import scrub_again
 
     project = Path.cwd().resolve()
     archive_dirs = list(all_worktree_archive_dirs(project))
@@ -3141,7 +3155,7 @@ def cmd_rescrub(args: argparse.Namespace) -> None:
     total = 0
     for ad in archive_dirs:
         for jsonl_file in sorted(ad.glob("*.jsonl")):
-            scrub_jsonl(jsonl_file)  # in-place
+            scrub_again(jsonl_file)  # in-place
             total += 1
     print(f"[rescrub] Scrubbed {total} archived transcript(s)")
 
@@ -4227,7 +4241,9 @@ def _install_global_hooks(executable: str | None = None) -> int:
     return installed
 
 
-def _catchup_archive_and_journal(project: Path, transcript_dir: Path) -> None:
+def _catchup_archive_and_journal(
+    project: Path, transcript_dir: Path, budget: CopyBudget | None = None,
+) -> None:
     """Ensure all transcripts are archived and journaled.
 
     Called at session-start to catch up after /clear or crash where
@@ -4247,7 +4263,7 @@ def _catchup_archive_and_journal(project: Path, transcript_dir: Path) -> None:
     )
 
     # Archive transcripts (copies from Claude Code's dir to .synapt/recall/transcripts/)
-    copied = archive_transcripts(project, transcript_dir)
+    copied = archive_transcripts(project, transcript_dir, **({"budget": budget} if budget else {}))
     if copied:
         print(f"  Catch-up: archived {len(copied)} transcript(s)", file=sys.stderr)
 
@@ -5097,12 +5113,14 @@ def cmd_hook(args: argparse.Namespace) -> None:
                         try:
                             with run.phase("build"):
                                 final_index = _archive_and_build(
-                                    project, use_embeddings=False, incremental=True
+                                    project, use_embeddings=False, incremental=True,
+                                    copy_budget=(budget := CopyBudget()),
                                 )
                                 if final_index:
                                     stats = final_index.stats()
                                     print(f"synapt: rebuilt index ({stats['chunk_count']} chunks)",
                                           file=sys.stderr)
+                                _say_what_waits(budget)
                                 _sync_after_rebuild(project)
                         finally:
                             _release_build_lock(host_fd)
@@ -6120,8 +6138,12 @@ def cmd_catchup(args: argparse.Namespace) -> None:
         return
     try:
         dirs = project_transcript_dirs(project)
+        # Session start runs this with --no-build. Run by hand without it, everything is done.
+        budget = CopyBudget() if getattr(args, "no_build", False) else None
         for transcript_dir in dirs:
-            _catchup_archive_and_journal(project, transcript_dir)
+            _catchup_archive_and_journal(project, transcript_dir, *([budget] if budget else []))
+        if budget:
+            _say_what_waits(budget)
         removed = compact_journal()
         if removed:
             print(f"[catchup] journal: compacted ({removed} duplicate(s) removed)", file=sys.stderr)

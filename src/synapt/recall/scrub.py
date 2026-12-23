@@ -20,6 +20,7 @@ from synapt.scrub import (
 __all__ = [
     "PATTERNS",
     "scrub_jsonl",
+    "scrub_line",
     "scrub_text",
     "scrub_to_save",
     "strip_markdown_formatting",
@@ -68,9 +69,10 @@ def scrub_jsonl(src: Path, dst: Path | None = None) -> Path:
     fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
     try:
         changed = False
-        with open(fd, "w", encoding="utf-8", newline="") as out, open(src, encoding="utf-8", newline="") as stream:
+        with open(fd, "w", encoding="utf-8", errors="surrogateescape", newline="") as out, open(
+                src, encoding="utf-8", errors="surrogateescape", newline="") as stream:
             for raw in stream:
-                new = _scrub_line(raw)
+                new = scrub_line(raw)
                 changed = changed or new != raw
                 out.write(new)
         if changed or dst != src:
@@ -82,7 +84,8 @@ def scrub_jsonl(src: Path, dst: Path | None = None) -> Path:
     return dst
 
 
-def _scrub_line(raw: str) -> str:
+def scrub_line(raw: str) -> str:
+    """Scrub one line of a transcript. One with nothing to take out comes back as it was."""
     body = raw.strip()
     if not body:
         return raw

@@ -27,6 +27,7 @@ import re
 
 from synapt.recall.core import TranscriptChunk, _short_sid, project_archive_dir
 from synapt.recall.scrub import scrub_string, scrub_text, scrub_value
+from synapt.recall.transcript_copy import CopyBudget, update_copies
 
 # Simple file path regex — matches common Unix and Windows absolute file paths
 _FILE_RE = re.compile(
@@ -363,12 +364,13 @@ def archive_codex_transcripts(
     project_dir: Path,
     sessions_dir: Path | None = None,
     store_dir: Path | None = None,
+    budget: CopyBudget | None = None,
 ) -> list[Path]:
     """Copy project-relevant Codex transcripts into the project archive.
 
-    Uses the same size-based semantics as Claude transcript archiving:
-    unchanged files are skipped, grown files overwrite the archive copy,
-    and shrunken sources do not replace larger archived copies.
+    Uses the same step as Claude transcript archiving: each copy is scrubbed,
+    unchanged files are skipped, grown files are read on, and shrunken
+    sources do not replace larger archived copies.
 
     *project_dir* is the SOURCE scope — it filters which Codex rollouts belong
     to this project. *store_dir*, when given, is the STORE scope the archive is
@@ -377,24 +379,14 @@ def archive_codex_transcripts(
     resolved separately from the source (this change's R2 (Atlas): a cold no-caller
     resume on a spawned desk archives cwd's rollouts INTO the GRIPSPACE_ROOT
     store, never a cwd-derived secondary one).
+    *budget*: how long the step may take, for a hook; without one it does every file.
     """
     archive_dir = project_archive_dir(store_dir if store_dir is not None else project_dir)
     archive_dir.mkdir(parents=True, exist_ok=True)
 
-    copied: list[Path] = []
-    for src_file in list_codex_transcripts(sessions_dir, project_dir=project_dir):
-        dst_file = archive_dir / src_file.name
-        src_size = src_file.stat().st_size
-        if dst_file.exists():
-            dst_size = dst_file.stat().st_size
-            if src_size == dst_size:
-                continue
-            if src_size < dst_size:
-                continue
-        dst_file.write_bytes(src_file.read_bytes())
-        copied.append(dst_file)
-
-    return copied
+    return update_copies(
+        ((src_file, archive_dir / src_file.name)
+         for src_file in list_codex_transcripts(sessions_dir, project_dir=project_dir)), budget)
 
 
 # What Codex itself puts into a user message: not said by the user, not kept.

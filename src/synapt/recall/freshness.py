@@ -127,9 +127,14 @@ def _archive_dirs_for(data_dir: Path) -> list[Path]:
     return dirs
 
 
-def _archived_files(project_dir: Path, data_dir: Path | None = None) -> dict[str, tuple[float, int]]:
-    """``{name: (mtime, size)}`` for every archived transcript the build reads."""
+def _archived_files(
+    project_dir: Path, data_dir: Path | None = None, original_sizes: dict[str, int] | None = None,
+) -> dict[str, tuple[float, int]]:
+    """``{name: (mtime, size)}`` for every archived transcript the build reads.
+
+    *original_sizes*, when given, is filled with the size of the original each copy was made from."""
     from synapt.recall.core import all_worktree_archive_dirs, project_archive_dir
+    from synapt.recall.transcript_copy import original_size
 
     if data_dir is not None:
         dirs = _archive_dirs_for(data_dir)
@@ -151,6 +156,8 @@ def _archived_files(project_dir: Path, data_dir: Path | None = None) -> dict[str
             except OSError:
                 continue
             found[p.name] = (st.st_mtime, st.st_size)
+            if original_sizes is not None:
+                original_sizes[p.name] = original_size(p, st.st_size)
     return found
 
 
@@ -293,7 +300,8 @@ def check_index_freshness(
         if isinstance(s, dict) and s.get("name")
     }
 
-    archived = _archived_files(project_dir, data_dir)
+    original_sizes: dict[str, int] | None = {} if deep else None
+    archived = _archived_files(project_dir, data_dir, original_sizes)
     new = sorted(n for n in archived if n not in known and n not in skipped_names)
     changed = sorted(n for n in archived if n in known and archived[n] != known[n])
 
@@ -301,9 +309,9 @@ def check_index_freshness(
         # Compare SIZE only, never mtime. Archiving copies bytes into a new
         # file, so the archived copy's mtime is the copy time and differs from
         # the source's by construction — an mtime comparison here would report
-        # every archived transcript as changed, forever. Size is also exactly
-        # what ``archive_codex_transcripts`` uses to decide whether to re-copy,
-        # so this leg asks the same question the archiver answers.
+        # every archived transcript as changed, forever. The size is that of the
+        # original the copy was made from: the copy is scrubbed and can be smaller.
+        # The archiver judges growth by the same record.
         for live in _live_source_files(live_root):
             if live.name in skipped_names:
                 continue
@@ -315,7 +323,7 @@ def check_index_freshness(
             if got is None:
                 if live.name not in new:
                     new.append(live.name)
-            elif live_size > got[1]:
+            elif live_size > original_sizes[live.name]:
                 # Only GROWTH means the archive is behind. A source smaller
                 # than its archived copy is a truncation the archiver
                 # deliberately refuses to propagate.
