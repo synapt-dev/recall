@@ -223,6 +223,13 @@ def test_the_mcp_tool_says_so_too(repo, monkeypatch):
     assert "NOT ignored by git" in reply and "ensured in .gitignore" not in reply
 
 
+def test_the_mcp_tool_answers_when_no_store_may_lie_there(project, tmp_path, monkeypatch):
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(tmp_path / "not-there"))
+    assert server.recall_setup().startswith("Setup failed: ")
+    assert not (project / ".gitignore").exists()
+
+
 @pytest.mark.parametrize("both", [False, True])
 def test_without_git_it_is_said_only_when_no_file_was_written(project, monkeypatch, both):
     if both:

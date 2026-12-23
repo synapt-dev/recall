@@ -2360,7 +2360,11 @@ def recall_setup(install_hooks: bool = False, no_hook: bool = False) -> str:
     steps: list[str] = []
 
     # 1. Add .synapt/ to .gitignore, before any transcript is put there
-    not_ignored = _ensure_gitignore(cwd, project_data_dir(None))
+    try:
+        store = project_data_dir(None)
+    except Exception as e:  # no store may lie here: the home folder, or a root that is not there
+        return f"Setup failed: {e}"
+    not_ignored = _ensure_gitignore(cwd, store)
     steps.append(f"NOT ignored by git: {not_ignored}"
                  if not_ignored else ".synapt/ ensured in .gitignore")
 
