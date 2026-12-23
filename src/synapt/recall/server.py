@@ -4779,7 +4779,7 @@ def _check_channel_activity() -> str:
                 # Update marker only AFTER successful read
                 marker.write_text(str(max_mtime))
                 channels = ", ".join(f"#{ch}: {n}" for ch, n in sorted(counts.items()) if n > 0)
-                return f"[channel] {total} new message(s): {channels}. Use recall_channel(action='read') to see them."
+                return f"[channel] {total} new message(s): {channels}. Use recall_channel(action='unread') to see them."
 
         # No unread messages — still update marker to avoid re-checking
         marker.write_text(str(max_mtime))

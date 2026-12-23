@@ -1122,6 +1122,16 @@ CREATE TABLE IF NOT EXISTS unread_flags (
     PRIMARY KEY (agent_id, channel)
 );
 
+-- What a read showed in full while it left the read mark where it was, because
+-- it hid another unread message. check_directives leaves these out; the rows of
+-- a channel go when its mark moves.
+CREATE TABLE IF NOT EXISTS shown_unread (
+    agent_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (agent_id, channel, message_id)
+);
+
 -- tracked privately: a post knows only the session's own id (s_<griptree:datadir:ppid>,
 -- computed WITHOUT a name), but a named join writes its presence row under a
 -- name-derived a_ id. This maps the session's own id -> the joined (agent_id,
@@ -2714,6 +2724,63 @@ def channel_post(
     return result
 
 
+# Lines the room writes about itself; a read that leaves one out hid no message.
+_ROOM_EVENT_TYPES = frozenset({"join", "leave", "claim", "unclaim"})
+
+
+def _set_unread_flag(conn: sqlite3.Connection, aid: str, channel: str, *, dirty: bool) -> None:
+    if dirty:
+        conn.execute(
+            "UPDATE unread_flags SET dirty = 1 WHERE agent_id = ? AND channel = ?",
+            (aid, channel),
+        )
+    else:
+        conn.execute(
+            "UPDATE unread_flags SET dirty = 0, last_cleared_at = ? "
+            "WHERE agent_id = ? AND channel = ?",
+            (_now_iso(), aid, channel),
+        )
+
+
+def _advance_read_mark(
+    aid: str,
+    channel: str,
+    log: list[ChannelMessage],
+    now: str,
+    project_dir: Path | None = None,
+) -> None:
+    """Move the read mark to the newest message in ``log``.
+
+    Never past ``now`` (a post dated ahead must not hide later ones) and never
+    back: a slower reader of the same identity cannot undo a faster one.
+    """
+    now_dt = _parse_iso(now)
+    seen = [t for t in (_since_instant(str(m.timestamp)) for m in log) if t is not None]
+    newest = min(max(seen), now_dt) if seen else None
+    conn = _open_db(project_dir)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT last_read_at FROM cursors WHERE agent_id = ? AND channel = ?",
+            (aid, channel),
+        ).fetchone()
+        if newest is not None and (
+            row is None or newest > _since_or_epoch(row["last_read_at"])
+        ):
+            conn.execute(
+                "INSERT INTO cursors (agent_id, channel, last_read_at) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(agent_id, channel) DO UPDATE SET last_read_at = excluded.last_read_at",
+                (aid, channel, newest.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")),
+            )
+            conn.execute(
+                "DELETE FROM shown_unread WHERE agent_id = ? AND channel = ?", (aid, channel)
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def channel_read(
     channel: str = "dev",
     limit: int = 20,
@@ -2726,8 +2793,14 @@ def channel_read(
     max_body_chars: int = MAX_BODY_CHARS,
     max_read_chars: int = MAX_READ_CHARS,
     surface: str = "mcp",
+    _catch_up: bool = False,
 ) -> str:
     """Read recent messages from a channel.
+
+    The read mark moves only when this read showed every unread message; a
+    ``limit``, ``msg_type`` or ``since`` that hid one leaves it where it was.
+    ``_catch_up`` is for the ``unread`` action: the mark always moves, and a
+    first line says how many unread messages were left out.
 
     Every body is capped at ``max_body_chars`` and the read as a whole at
     ``max_read_chars`` (0 means unbounded); the rest is reachable through
@@ -2806,48 +2879,73 @@ def channel_read(
             (channel,),
         ).fetchall()
 
-        # Update read cursor and clear dirty flag
-        conn.execute(
-            "INSERT INTO cursors (agent_id, channel, last_read_at) "
-            "VALUES (?, ?, ?) "
-            "ON CONFLICT(agent_id, channel) DO UPDATE SET last_read_at = ?",
-            (aid, channel, now, now),
-        )
-        conn.execute(
-            "UPDATE unread_flags SET dirty = 0, last_cleared_at = ? "
-            "WHERE agent_id = ? AND channel = ?",
-            (now, aid, channel),
-        )
+        mark = conn.execute(
+            "SELECT last_read_at FROM cursors WHERE agent_id = ? AND channel = ?",
+            (aid, channel),
+        ).fetchone()
+        # Cleared before the log is read: a post landing after this sets it again.
+        _set_unread_flag(conn, aid, channel, dirty=False)
         conn.commit()
     finally:
         conn.close()
 
     path = _channel_path(channel, project_dir)
+    # One look at the log: what is shown, what counts as unread and where the
+    # mark goes all come from it, so a post landing meanwhile stays unread.
+    log = _read_messages(path)
+    messages = log
+    if since:
+        since_dt = _since_or_epoch(since)
+        messages = [m for m in log if _posted_after(m.timestamp, since_dt)]
+    selected = [
+        m for m in messages
+        if (not msg_type or m.type == msg_type) and m.from_agent not in muted
+    ]
+    shown = {id(m) for m in selected[-limit:]}
+    hidden = []
+    if mark:  # no mark: never joined, so nothing is unread yet
+        mark_dt = _since_or_epoch(mark["last_read_at"])
+        hidden = [
+            m for m in log
+            if id(m) not in shown
+            and m.type not in _ROOM_EVENT_TYPES
+            and m.from_agent not in muted
+            and _posted_after(m.timestamp, mark_dt)
+        ]
+    mark_stays = bool(hidden) and not _catch_up
+    if not mark_stays:
+        _advance_read_mark(aid, channel, log, now, project_dir)
+    else:
+        conn = _open_db(project_dir)
+        try:
+            _set_unread_flag(conn, aid, channel, dirty=True)
+            conn.commit()
+        finally:
+            conn.close()
+
     if not path.exists():
         return f"Channel #{channel} has no messages yet."
 
-    messages = _read_messages(path, since=since)
     if not messages:
         if since:
             return f"No messages in #{channel} since {since}."
         return f"Channel #{channel} has no messages yet."
 
-    # Filter by message type
-    if msg_type:
-        messages = [m for m in messages if m.type == msg_type]
-
-    # Filter muted agents
-    if muted:
-        messages = [m for m in messages if m.from_agent not in muted]
-
-    # Take last N messages
-    messages = messages[-limit:]
+    messages = selected[-limit:]
 
     # Zero-token response for empty polls (#441)
     if not messages and since:
         return ""
 
     lines = []
+    if _catch_up and hidden:
+        first = next(i for i, m in enumerate(selected) if m is hidden[0])
+        lines.append(
+            f"{len(hidden)} older unread in #{channel} not shown and now marked read; see them with "
+            f"action='read', channel='{channel}', limit={len(selected) - first}"
+            # The limit counts back from the newest, so a post landing before that read pushes the oldest out.
+            + (f". The oldest is {hidden[0].id}; if it is not in the list, raise the limit" if hidden[0].id else "")
+        )
 
     def _capped_len(m) -> int:
         n = len(m.body)
@@ -2918,6 +3016,7 @@ def channel_read(
     if own_display:
         self_names.add(own_display.casefold())
     truncated_messages: list[tuple[str, int]] = []
+    told: list[str] = []  # shown here in full, and check_directives would say them again
     for idx, msg in enumerate(messages):
         ts = _render_ts(msg.timestamp)
         display = msg.from_display or display_map.get(msg.from_agent, msg.from_agent)
@@ -2946,6 +3045,8 @@ def channel_read(
             for mention in _extract_mentions(body)
         )
         actionable = (msg.type == "directive" and msg.to in (aid, "*")) or mentions_self
+        if msg.id and (actionable or msg.type == "intent"):
+            told.append(msg.id)
         truncation_tag = ""
         if _truncate and not actionable and len(body) > _truncate:
             omitted_tokens = _estimate_token_count(body[_truncate:])
@@ -2966,7 +3067,7 @@ def channel_read(
         wt_tag = ""
         if _detail == "max" and msg.worktree:
             wt_tag = f" @{msg.worktree}"
-        if msg.type in ("join", "leave", "claim", "unclaim"):
+        if msg.type in _ROOM_EVENT_TYPES:
             if _one_line:
                 continue
             lines.append(f"  {ts}{inline_mid}  -- {body}{truncation_tag}")
@@ -2982,6 +3083,17 @@ def channel_read(
                 f"  {ts}{inline_mid}  {display}{role_tag}{wt_tag}: "
                 f"{body}{truncation_tag}{attachment_tag}{claim_tag}"
             )
+
+    if mark_stays and told:
+        conn = _open_db(project_dir)
+        try:
+            conn.executemany(
+                "INSERT OR IGNORE INTO shown_unread (agent_id, channel, message_id) VALUES (?, ?, ?)",
+                [(aid, channel, message_id) for message_id in told],
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
     if truncated_messages:
         total_omitted = sum(tokens for _, tokens in truncated_messages)
@@ -3265,6 +3377,7 @@ def channel_unread_read(
             project_dir=project_dir,
             show_pins=show_pins,
             detail=detail,
+            _catch_up=True,
         )
         sections.append(rendered)
 
@@ -4058,6 +4171,10 @@ def check_directives(
             (aid, *channels),
         ).fetchall()
         cursors = {r["channel"]: r["last_read_at"] for r in cursor_rows}
+        told = {
+            r["message_id"]
+            for r in conn.execute("SELECT message_id FROM shown_unread WHERE agent_id = ?", (aid,))
+        }
 
         # Also heartbeat while we're here (one UPDATE, already have the conn)
         now = _now_iso()
@@ -4120,6 +4237,8 @@ def check_directives(
         if not path.exists():
             continue
         for msg in _read_messages(path, since=since):
+            if msg.id in told:
+                continue
             if msg.type == "directive" and (msg.to == aid or msg.to == "*"):
                 # Skip broadcast directives claimed by another agent
                 claimer = all_claims.get(msg.id)
@@ -4151,7 +4270,7 @@ def check_directives(
         if not path.exists():
             continue
         for msg in _read_messages(path, since=since):
-            if msg.type == "intent" and msg.from_agent != aid:
+            if msg.type == "intent" and msg.from_agent != aid and msg.id not in told:
                 intents.append((ch, msg))
 
     seen_mentions: list[tuple[str, ChannelMessage]] = []
