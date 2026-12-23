@@ -2351,15 +2351,20 @@ def recall_setup(install_hooks: bool = False, no_hook: bool = False) -> str:
         _synapt_executable,
     )
 
-    # Two different concerns, two different roots. .gitignore (step 3) must
+    # Two different concerns, two different roots. .gitignore (step 1) must
     # stay tied to the ACTUAL cwd -- it belongs to the git repo standing
-    # here, regardless of where the store lives. The index build (step 1)
+    # here, regardless of where the store lives. The index build (step 2)
     # is store resolution and must honor an env override the same way
     # recall_build does: forward None, never a pre-resolved cwd.
     cwd = Path.cwd().resolve()
     steps: list[str] = []
 
-    # 1. Archive transcripts + build index
+    # 1. Add .synapt/ to .gitignore, before any transcript is put there
+    not_ignored = _ensure_gitignore(cwd, project_data_dir(None))
+    steps.append(f"NOT ignored by git: {not_ignored}"
+                 if not_ignored else ".synapt/ ensured in .gitignore")
+
+    # 2. Archive transcripts + build index
     try:
         phases: list[str] = []
         final_index = _archive_and_build(None, use_embeddings=True, progress=phases.append)
@@ -2381,7 +2386,7 @@ def recall_setup(install_hooks: bool = False, no_hook: bool = False) -> str:
             "No transcripts found yet. Start a session, then run recall_setup again to index."
         )
 
-    # 2. Install global hooks (user-level ~/.claude/settings.json), only when asked
+    # 3. Install global hooks (user-level ~/.claude/settings.json), only when asked
     hooks_done = False
     if install_hooks and not no_hook:
         exe = _synapt_executable()
@@ -2399,11 +2404,7 @@ def recall_setup(install_hooks: bool = False, no_hook: bool = False) -> str:
                 else:
                     steps.append("Global hooks already registered")
 
-    # 3. Add .synapt/ to .gitignore
-    _ensure_gitignore(cwd)
-    steps.append(".synapt/ ensured in .gitignore")
-
-    # Summary: same root as step 1's build -- forward None, never cwd.
+    # Summary: same root as step 2's build -- forward None, never cwd.
     index_dir = project_index_dir(None)
     if index_dir.exists() and any(index_dir.iterdir()):
         total_size = sum(fp.stat().st_size for fp in index_dir.iterdir() if fp.is_file())

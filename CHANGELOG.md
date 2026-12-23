@@ -42,6 +42,15 @@ All notable changes to synapt are documented here.
 
 - A build stopped part way for memory now says which case you are in: the old index is untouched, the new one is saved and only the later steps are missing, or no index was saved yet. It used to say nothing was recorded, then that no chunks were found. The next build does not read finished files again, a half-written copy of the index is removed, and `synapt resume` counts the stops. After a stopped `synapt recall rescrub` the message says to run rescrub again, since an ordinary build keeps the old text in the index.
 - New turns added to a transcript while a build is running are picked up by the next build; they used to stay out until the file changed again.
+- `synapt init` and `recall_setup` put `.synapt/` into `.gitignore` before any transcript
+  is copied there. It was the last step, so a stop in the first build left the
+  transcripts open to `git add`. Your own lines in that file are never rewritten in
+  place, and its line ends and bytes that are not UTF-8 stay as they are.
+- `.synapt/` holds a `.gitignore` of its own now, which leaves out the whole folder. So
+  transcripts stay out of git also where the project's own file does not reach: from a
+  linked worktree, whose store lies in the main checkout, and when the project's
+  `.gitignore` is a link, which git does not read. Setup asks git at the end and says so
+  when the folder is still not ignored.
 - `recall_stats` and `synapt recall stats` count from the store and no longer load the whole index, which kept a copy of it in the server's memory.
 - A chunk-embedding build embeds only the chunks that have no embedding, so an interrupted build resumes, and it copies each changed shard to the flat layout once at the end instead of every shard after every batch.
 - An index rebuild of a sharded store keeps the chunk embeddings of chunks whose text did not change; it used to drop them all. A chunk whose text changed under the same id no longer keeps its old embedding.
