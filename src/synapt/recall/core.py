@@ -2991,7 +2991,8 @@ class TranscriptIndex:
         # Hybrid search: RRF fusion between BM25/FTS and embedding similarity.
         # Unlike the old additive boost (score + sim * 3.0), RRF can surface
         # results that BM25 missed entirely — critical for paraphrased queries.
-        self._ensure_embeddings_loaded()
+        if self._embed_provider:  # a keyword-only search has nothing to compare the vectors with
+            self._ensure_embeddings_loaded()
         if self._embed_provider and self._has_chunk_embeddings():
             try:
                 from synapt.recall.hybrid import (
@@ -3506,7 +3507,8 @@ class TranscriptIndex:
         # search globally — semantic recall should be broader than keyword
         # recall, surfacing paraphrased matches from any session even when
         # max_sessions limits the BM25 search window.
-        self._ensure_embeddings_loaded()
+        if self._embed_provider:  # a keyword-only search has nothing to compare the vectors with
+            self._ensure_embeddings_loaded()
         if self._embed_provider and self._has_chunk_embeddings():
             try:
                 from synapt.recall.hybrid import (
@@ -3752,7 +3754,8 @@ class TranscriptIndex:
                             seen_kn.add(rowid)
 
             # Hybrid: also search knowledge embeddings
-            self._ensure_embeddings_loaded()
+            if self._embed_provider:  # a keyword-only search has nothing to compare the vectors with
+                self._ensure_embeddings_loaded()
             emb_hits: list[tuple[int, float]] = []
             if self._embed_provider and self._knowledge_embeddings:
                 try:
