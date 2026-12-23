@@ -73,7 +73,7 @@ from synapt.recall.core import (
     project_data_dir,
     project_index_dir,
     project_archive_dir,
-    project_slug,
+    separator_slug,
     project_transcript_dir,
     project_transcript_dirs,
     all_worktree_archive_dirs,
@@ -231,9 +231,9 @@ def _refuse_if_index_disagrees_with_source(
 
 def _check_legacy_index() -> Path | None:
     """Check for old ~/.synapse-recall/<slug>/ index location."""
-    slug = project_slug()
+    slug = separator_slug()
     legacy = Path.home() / ".synapse-recall" / slug
-    if legacy.exists() and (
+    if os.path.exists(legacy) and (  # not legacy.exists(): the name can be too long for a file
         (legacy / "recall.db").exists() or (legacy / "chunks.jsonl").exists()
     ):
         return legacy
