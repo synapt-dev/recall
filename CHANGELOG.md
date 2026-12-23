@@ -4,9 +4,64 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-24
+
+Minor release. Recall takes keys and passwords out of more of what it saves:
+every text of a Claude, Codex or ChatGPT session, channel messages on their way
+into the index, new saved facts, and the copies of transcripts it keeps, with
+about forty more key forms known. An export, an import and an upload that are
+stopped no longer cost you an archive, your index or the list of what was sent,
+and a full build keeps the sessions it cannot read again. Sessions that recall
+used to miss are found: those of a project with a dot, a space or an underscore
+in its path, and Codex sessions begun within about a minute of each other. Setup
+no longer edits anything outside your project unless you ask, and an import into
+a store that holds data asks whether to add or to replace. Those two changes
+to what a command does by default are why this is a minor release rather than a
+patch.
+
+After updating, run `synapt recall build --full --rescrub` once in each project.
+It cleans the copies of transcripts that recall keeps and reads every transcript
+again. Where the text of a session was cleaned, its old bytes can stay in the
+database file, so renew a key that may have been saved. A store that is split into
+several files also keeps the index from before the build until the next build that
+has something to read, or until you run the command again. The limits of the
+cleaning are listed below.
+
+After the full build, a saved fact can name the wrong turn as its source: an
+earlier one from the same talk. This happens in talks with long turns that used a
+tool. The fact itself is not changed.
+
+Did you once run `synapt recall split`? It kept your old index,
+`.synapt/recall/index/recall.db`, and this build does not clean that file. After
+it, close your agents, move the file out of that folder, with `recall.db-wal` and
+`recall.db-shm` if they lie beside it, and use `synapt recall search` to look for
+something from before the split. If it is found, delete what you moved. If not,
+move it back: the file still holds those sessions, and a key in them too.
+
+### Added
+
+- `synapt recall why FILE:LINE` (or `FILE:START-END`) prints the commits that last wrote
+  those lines, and for each the recorded sessions that touched the file within 48 hours
+  of it. `--window-hours` changes the 48.
+- `synapt recall redact --id NODE --value-file FILE` takes one value out of every stored
+  version of a saved fact. It prints counts and never the value, and exits 3 when the
+  value is still held somewhere it checked. It covers one store: transcripts in the
+  index and other copies of the store, such as the old `recall.db` that `synapt recall
+  split` keeps, are not touched. Run it while nothing is saving.
+  It keeps a copy of the saved facts with the value masked, in `redact-backups`. Renew a
+  real key all the same: old bytes can stay in the database file.
+- `synapt recall channel latest ID` prints the newest channel messages that name a post id
+  or a card number, across rooms.
+- `synapt resume` and the `recall_resume` tool say first what changed since your previous
+  session: saved facts that were corrected, messages to you, and news on the ids you named.
+- `recall_save` names the closest earlier fact of the same category, or the one that the
+  new fact repeats, and how to flag or update it.
+- `recall_contradict` with action `correct` takes `successor_node_id`, the saved fact that
+  replaces the wrong one, so that no second copy is made.
+
 ### Changed
 
-- **`synapt setup` (and `synapt init`) no longer edits anything outside the
+- **`synapt recall setup` (and `synapt init`) no longer edits anything outside the
   project by default.** It builds the project index and adds `.synapt/` to
   `.gitignore`, and its summary lists what it left undone with the command for
   each. The three edits it used to make unasked are now opt-in:
@@ -37,6 +92,19 @@ All notable changes to synapt are documented here.
   store inside a workspace now exports that store, the one recall uses there, and
   not the workspace's. A store with nothing to export is an error, not an empty
   archive.
+- `synapt recall consolidate` keeps the groups it could not read, says how many failed and
+  why, and exits 1. The next plain run tries them again; after three failed runs a group
+  is set aside until `--force`. When no model could run at all it says so and exits 1.
+  Before, both looked like a run that found nothing, and failed groups could be passed over
+  for good. `--dry-run` prints every entry whole, with where it is stored.
+- The `unread` action of `recall_channel` says how many older messages it left out and how
+  to read them. A plain read marks messages as read only when it showed every unread one.
+- `recall_quick` answers within 2 seconds. When the lookup needs longer it says `PARTIAL`
+  and why; the work goes on, and asking again gets the answer. `RECALL_QUICK_BUDGET_S`
+  changes the limit.
+- A server no longer reloads its index each time another program writes to the store. It
+  takes in such changes when its copy is five minutes old, or at once with
+  `recall_quick(fresh=True)`. Its own writes and a finished full build count at once.
 
 ### Fixed
 
@@ -110,11 +178,16 @@ All notable changes to synapt are documented here.
   is copied there. It was the last step, so a stop in the first build left the
   transcripts open to `git add`. Your own lines in that file are never rewritten in
   place, and its line ends and bytes that are not UTF-8 stay as they are.
-- `.synapt/` holds a `.gitignore` of its own now, which leaves out the whole folder. So
+- `.synapt/` holds a `.gitignore` of its own now, which leaves out the store in it. So
   transcripts stay out of git also where the project's own file does not reach: from a
   linked worktree, whose store lies in the main checkout, and when the project's
   `.gitignore` is a link, which git does not read. Setup asks git at the end and says so
   when the folder is still not ignored.
+- A hook, a build or an archive in a project where `synapt init` never ran leaves its
+  `.synapt/recall` out of git. Before, git could take in the transcripts it copied. If
+  you once committed them, git goes on taking them in: run `synapt init`, then
+  `git rm -r --cached .synapt/recall`, and commit. They stay in your history all the
+  same, so renew a key that stands there.
 - A search with a date that names no zone, such as `after="2026-08-01"`, finds registered source results. Such a date hid every one of them; it is now read as UTC. An empty date is no limit.
 - A project whose path holds a space, a dot, an underscore or any other sign than a
   letter, a digit or `-` has its Claude Code sessions and memory files found. Before,
@@ -123,11 +196,46 @@ All notable changes to synapt are documented here.
   Run `synapt recall build` once in such a project. Two projects whose paths differ only
   in such signs share one Claude Code folder; recall leaves it out for the one that none
   of its sessions was started in.
+- `recall_quick` finds a phrase that stands only in a transcript. It searched topic groups
+  and saved facts, and on a new index, which has no groups yet, it said there was no match.
+- A question that names a month, such as "in December", means the latest one that has
+  passed. When nothing is dated in that time, the best matches of all dates are shown, with
+  a line that says so, in place of an empty answer.
+- `after` and `before` bound saved facts too, by the sessions they came from.
+- The first vectors of a store that has none are built by themselves, in the background.
+- `synapt recall transcript` shows sessions that hold an answer; it stopped with an error on
+  them. A session whose original is gone is shown from the archive.
+- A new project gets an empty index from `synapt init`, so the first search says that it
+  found nothing instead of stopping with an error.
+- Compacting the journal keeps every entry that you or your agent wrote in one session. It
+  used to keep only the last.
+- A channel message that follows a half-written line can be read.
+- The server that clients start, `synapt server`, gives the memory of its index back after
+  ten minutes with no tool call and loads it again at the next search. 0.30.0 brought this,
+  but the timer did not start in that server.
 
 ### Removed
 
 - `synapt init` no longer copies the `dev-loop` Codex skill into `~/.codex`, and
   the package no longer ships it.
+
+## [0.30.2] - 2026-12-22
+
+Patch release with one change: Hugging Face sync uploads only to a private
+dataset repo. A sync repo that does not exist yet is created as private. Before
+every upload the repo's setting is read, and when it does not read private
+nothing is sent and the command says why; `synapt recall sync` then exits 1. If
+a background sync is refused, session start says so until a later check passes.
+An existing repo's setting is never changed; its owner does that on the repo's
+settings page. Nothing else changed from 0.30.1.
+
+## [0.30.1] - 2026-12-07
+
+Patch release with one fix. `tree-sitter-language-pack` 2.0.0 removed
+`get_parser`, which the code index imports, so a fresh install of the
+`code-index`, `all` or `full` extra resolved 2.0.0 and built an empty code
+index. Those extras, and the `test` extra, now ask for
+`tree-sitter-language-pack>=0.7,<2`. Nothing else changed from 0.30.0.
 
 ## [0.30.0] - 2026-10-23
 
