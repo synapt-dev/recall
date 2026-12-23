@@ -20,6 +20,7 @@ import io
 import json
 import os
 import secrets
+import shlex
 import shutil
 import sys
 import tarfile
@@ -77,6 +78,24 @@ def _resolve_project_dir(project_dir: Path | None) -> Path:
         f"resolved recall data dir has an unexpected shape: {data_dir} "
         f"(expected <root>/.synapt/recall); refusing to guess the root"
     )
+
+
+def _store_for_archive(project_dir: Path | None, verb: str, unchanged: str) -> tuple[Path, Path]:
+    """The root and the store an export reads or an import writes; the store is always inside that root.
+
+    A root passed by name from which recall uses another store raises ValueError.
+    """
+    root = _resolve_project_dir(project_dir).resolve()
+    if project_dir is not None:
+        used = store_used_from(root)
+        if used.resolve() != (root / ".synapt" / "recall").resolve():
+            raise ValueError(
+                f"with no root set, recall run in {root} uses the store at {used}, not one in that folder. "
+                f"{unchanged} "
+                f"To {verb} that store, name {used.parent.parent}. "
+                f"To {verb} the folder, set SYNAPT_RECALL_ROOT={shlex.quote(str(root))} and leave out --path."
+            )
+    return root, store_at_root(root)
 
 
 def _has_index(index_dir: Path) -> bool:
@@ -148,6 +167,7 @@ def _iter_export_paths(
 
 def _archive_manifest(
     project_dir: Path,
+    data_dir: Path,
     *,
     include_transcripts: bool,
     include_channels: bool,
@@ -156,7 +176,6 @@ def _archive_manifest(
     from synapt.recall import __version__ as synapt_version
     from synapt.recall.sharded_db import ShardedRecallDB
 
-    data_dir = _data_dir(project_dir)
     index_dir = data_dir / "index"
     worktrees_root = data_dir / "worktrees"
 
@@ -195,10 +214,9 @@ def _archive_manifest(
         "created_at": datetime.now(timezone.utc).isoformat(),
         # The RESOLVED data directory the bytes actually came from, recorded
         # after git-worktree and gripspace inference -- not the caller's
-        # argument. Reported by the CLI and MCP surfaces so a wrong-store
-        # export cannot hide behind plausible-looking counts, and so an
-        # explicit --path that inference redirects cannot hide behind a
-        # plausible-looking path either (recall#963 naming contract).
+        # folder. Reported by the CLI and MCP surfaces so a wrong-store
+        # export cannot hide behind plausible-looking counts (recall#963
+        # naming contract).
         "data_dir": str(data_dir),
         "source_project": project_dir.name,
         "chunk_count": chunk_count,
@@ -252,23 +270,26 @@ def export_recall_archive(
     the env override ONLY when no root is passed, so a caller that forwards
     ``Path.cwd()`` does not merely skip the override, it suppresses it. That
     is how ``recall export`` silently exported the wrong store.
+
+    The store read is the one inside that root, never one further up. An
+    explicit root from which recall uses another store raises ValueError, and a
+    store with nothing to export raises FileNotFoundError; neither writes a file.
     """
-    project_dir = _resolve_project_dir(project_dir)
-    data_dir = _data_dir(project_dir)
-    if not data_dir.exists():
-        raise FileNotFoundError(f"No recall data found at {data_dir}")
-
-    output_path = _archive_output_path(project_dir, output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
+    project_dir, data_dir = _store_for_archive(project_dir, "export", "Nothing was written.")
     include_transcripts = not exclude_transcripts
     include_channels = not exclude_channels
-    manifest = _archive_manifest(
-        project_dir,
+    members = _iter_export_paths(
+        data_dir,
         include_transcripts=include_transcripts,
         include_channels=include_channels,
     )
-    members = _iter_export_paths(
+    if not members:
+        raise FileNotFoundError(f"No recall data found at {data_dir}. Nothing was written.")
+
+    output_path = _archive_output_path(project_dir, output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest = _archive_manifest(
+        project_dir,
         data_dir,
         include_transcripts=include_transcripts,
         include_channels=include_channels,
@@ -716,21 +737,9 @@ def import_recall_archive(
     key is omitted rather than set to ``None``, so absent reads as absent.
     ``settings_skipped`` is True when the archive held a config file.
     """
-    by_name = project_dir is not None
-    project_dir = _resolve_project_dir(project_dir).resolve()
     if mode not in {None, "replace", "merge"}:
         raise ValueError("mode must be 'replace' or 'merge'")
-
-    if by_name:
-        used = store_used_from(project_dir)
-        if used.resolve() != (project_dir / ".synapt" / "recall").resolve():
-            raise ValueError(
-                f"with no root set, recall run in {project_dir} uses the store at {used}, not one in that folder. "
-                "Nothing was changed. "
-                f"To import into that store, name {used.parent.parent}. "
-                f"To import into the folder, set SYNAPT_RECALL_ROOT={project_dir} and leave out --path."
-            )
-    data_dir = store_at_root(project_dir)
+    project_dir, data_dir = _store_for_archive(project_dir, "import into", "Nothing was changed.")
     if mode is None:
         if store_holds_data(data_dir):
             raise ValueError(

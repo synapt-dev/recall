@@ -3,6 +3,7 @@
 import argparse
 import pytest
 import json
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
@@ -1325,13 +1326,13 @@ def test_import_omits_source_data_dir_when_the_archive_carries_no_provenance(tmp
     assert without["data_dir"] == dest_store, without
 
 
-def test_export_reports_the_data_dir_it_read_not_the_path_it_was_given(tmp_path, monkeypatch):
-    """The reported store must be the RESOLVED data dir, never the argument.
+def test_export_reports_the_data_dir_it_read_not_the_folder_it_ran_in(tmp_path, monkeypatch):
+    """The reported store must be the RESOLVED data dir, never the current folder.
 
-    ``--path`` hands the resolver an explicit root, but ``project_data_dir``
-    still runs git-worktree inference on it. If the manifest records the
-    argument, an operator who points ``--path`` at a linked worktree sees
-    ``store=<worktree>`` while the bytes come from ``<main>/.synapt/recall``.
+    ``project_data_dir`` runs git-worktree inference on the current folder. If
+    the manifest records the folder, an operator who exports from a linked
+    worktree sees ``store=<worktree>`` while the bytes come from
+    ``<main>/.synapt/recall``.
     A plausible path is the same defect as a plausible count.
 
     Fixture: a real git repo with a linked worktree, so inference is provably
@@ -1371,9 +1372,10 @@ def test_export_reports_the_data_dir_it_read_not_the_path_it_was_given(tmp_path,
     assert resolved != linked / ".synapt" / "recall"
 
     monkeypatch.delenv("SYNAPT_RECALL_ROOT", raising=False)
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GRIPSPACE_ROOT", raising=False)
+    monkeypatch.chdir(linked)
     out = tmp_path / "wt.synapt-archive"
-    args = argparse.Namespace(path=str(linked), output=str(out),
+    args = argparse.Namespace(path=None, output=str(out),
                               exclude_transcripts=False, exclude_channels=False)
     cli_mod.cmd_export(args)
 
@@ -1826,7 +1828,7 @@ def test_import_refuses_a_folder_named_from_which_recall_uses_another_store(tmp_
     used = project_data_dir()  # what recall really uses from there
     assert used.resolve() == above.resolve()
     assert f"uses the store at {used}," in said and f"name {used.parent.parent}." in said
-    assert f"SYNAPT_RECALL_ROOT={named.resolve()} " in said
+    assert f"SYNAPT_RECALL_ROOT={shlex.quote(str(named.resolve()))} " in said
     assert _files(above) == was and _beside(above) == beside
     assert not (named / ".synapt").exists()
 
@@ -1874,3 +1876,96 @@ def test_import_into_a_folder_named_works_when_recall_uses_its_own_store(tmp_pat
     _import(_archive_with(tmp_path, {"index/new.txt": "in"}), "replace", named)
     assert (store / "index" / "new.txt").read_text() == "in"
     assert _files(above / ".synapt" / "recall") == was
+
+
+# ---------------------------------------------------------------------------
+# Tests: export reads the store in the folder set or named
+# ---------------------------------------------------------------------------
+
+def _export(out, path=None):
+    from synapt.recall.cli import cmd_export
+
+    cmd_export(SimpleNamespace(output=str(out), path=str(path) if path else None,
+                               exclude_transcripts=False, exclude_channels=False))
+
+
+def _manifest_of(archive):
+    import tarfile
+
+    with tarfile.open(archive, "r:gz") as tf:
+        return json.load(tf.extractfile("manifest.json"))
+
+
+@BELOW
+@pytest.mark.parametrize("how", ["the variable names it", "run from the folder"])
+def test_export_reads_the_store_the_folder_itself_holds(tmp_path, monkeypatch, capsys, no_root_set, kind, how):
+    above, named = _folder_below_another_store(tmp_path, kind)
+    store = named / ".synapt" / "recall"
+    store.mkdir(parents=True)
+    (store / "knowledge.jsonl").write_text("")  # recall counts a store as begun from this file on
+    assert project_data_dir(named).resolve() == above.resolve()  # control: a second look at the folder goes up
+    if how == "run from the folder":
+        monkeypatch.chdir(named)
+    else:
+        monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(named))
+    assert project_data_dir().resolve() == store.resolve()  # control: recall itself uses the folder's own store
+    out = tmp_path / "out.synapt-archive"
+    _export(out)
+    assert sorted(_archive_member_names(out)) == ["knowledge.jsonl", "manifest.json"]
+    assert _manifest_of(out)["data_dir"] == str(store.resolve())
+    assert _manifest_of(out)["chunk_count"] == 0
+    assert f"store={store.resolve()}" in capsys.readouterr().out
+
+
+@BELOW
+def test_export_refuses_a_folder_named_from_which_recall_uses_another_store(tmp_path, monkeypatch, capsys, no_root_set,
+                                                                            kind):
+    above, named = _folder_below_another_store(tmp_path, kind)
+    was, out = _files(above), tmp_path / "new" / "out.synapt-archive"
+    with pytest.raises(SystemExit) as stop:
+        _export(out, named)
+    said = capsys.readouterr().err
+    assert stop.value.code == 1 and "Nothing was written" in said
+    monkeypatch.chdir(named)
+    used = project_data_dir()  # what recall really uses from there
+    assert used.resolve() == above.resolve()
+    assert f"uses the store at {used}," in said and f"name {used.parent.parent}." in said
+    assert not out.parent.exists() and not (named / ".synapt").exists() and _files(above) == was
+
+
+@BELOW
+@pytest.mark.parametrize("how", ["run from the folder below", "the root above is named"])
+def test_export_of_the_store_above_works_as_before(tmp_path, monkeypatch, no_root_set, kind, how):
+    above, named = _folder_below_another_store(tmp_path, kind)
+    out = tmp_path / "out.synapt-archive"
+    if how == "run from the folder below":
+        monkeypatch.chdir(named)
+        _export(out)
+    else:
+        _export(out, above.parent.parent)
+    assert Path(_manifest_of(out)["data_dir"]).resolve() == above.resolve()
+    assert "reminders.json" in _archive_member_names(out)
+
+
+@pytest.mark.parametrize("has", ["nothing", "settings only"])
+def test_export_of_a_folder_without_data_writes_no_archive(tmp_path, monkeypatch, capsys, no_root_set, has):
+    _, named = _folder_below_another_store(tmp_path, "a plain folder in a workspace")
+    if has == "settings only":
+        (named / ".synapt" / "recall").mkdir(parents=True)
+        (named / ".synapt" / "recall" / "config.json").write_text("{}")
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(named))
+    out = tmp_path / "out.synapt-archive"
+    with pytest.raises(SystemExit) as stop:
+        _export(out)
+    said = capsys.readouterr().err
+    assert stop.value.code == 1 and "No recall data found at" in said and "Nothing was written" in said
+    assert not out.exists()
+
+
+def test_the_root_in_a_refusal_can_be_pasted_when_the_folder_has_a_space(tmp_path, capsys, no_root_set):
+    above, _ = _folder_below_another_store(tmp_path, "a plain folder in a workspace")
+    named = above.parent.parent / "my drafts"
+    named.mkdir()
+    with pytest.raises(SystemExit):
+        _export(tmp_path / "out.synapt-archive", named)
+    assert f"SYNAPT_RECALL_ROOT='{named.resolve()}' and" in capsys.readouterr().err
