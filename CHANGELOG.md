@@ -244,6 +244,10 @@ excludes this changelog entry.
   (#1294, #1296)
 - **A posted body is stored as given.** Literal backslash-n and backslash-t
   pairs were rewritten to a newline and a tab before writing. (#1288, #1319)
+- **The first search no longer reads every text in the store.** Listing the chunks
+  read each row to its end, texts included, and threw the texts away. It reads two
+  indexes that the store has already. On a made-up store of 1 GB the load read
+  10 MB where it read 663 MB before. A store that lacks an index is read as before.
 - **A room name cannot reach outside the store.** A room named `../x` wrote one
   directory above the store; `/`, NUL and a backslash are now refused too, by
   post, read and watch alike, with exit 2 from the CLI. Names such as `a..b`
