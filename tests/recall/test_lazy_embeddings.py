@@ -170,6 +170,9 @@ class TestLazyEmbeddingLoading(unittest.TestCase):
             chunks, db=self.db, use_embeddings=True, lazy_chunks=True,
         )
 
+        # The load serves semantic search, so it needs a provider, whatever this machine has installed.
+        index._embed_provider = _FakeProvider()
+
         # Before lookup, embedding data should not be populated
         self.assertFalse(index._embeddings_loaded)
 

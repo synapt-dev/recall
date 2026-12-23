@@ -158,8 +158,8 @@ _own_refresh_in_flight: bool = False
 # RELOAD_MIN_AGE_S, whatever OTHER seats write to the shared store. Why: every seat writes that store all day, and
 # each write used to make every server reload the whole index (about 1 GB) on its next call, 183-210 s under swap;
 # a lookup of the team record minutes old is right far more often than a three-minute wait for the newest line.
-# It reloads at once only when THIS server wrote (its own save, build or journal: _note_own_write) or the caller
-# asks for fresh results (recall_quick fresh=True).
+# It reloads at once only when THIS server wrote (its own save, build or journal: _note_own_write), the caller
+# asks for fresh results (recall_quick fresh=True), or a full build was published (_new_build_published).
 RELOAD_MIN_AGE_S = 300.0
 # Every registered tool is one of these two, and a test holds the lists equal to what register_tools registers,
 # so a new tool cannot be added without deciding whether it writes the index.
@@ -308,6 +308,28 @@ def _cache_matches(index_dir: Path) -> bool:
     return _unheld(_index_cache_stamp(index_dir), _cached_index) == _unheld(_cached_mtime, _cached_index)
 
 
+def _new_build_published(index_dir: Path) -> bool:
+    """A full build has replaced the base chunks that the cached index reads.
+
+    In a store split into shards the build publishes new ones, moves the side table's turns into them and deletes
+    them from index.db, which every server shares, so an index on the older shards finds them in neither place.
+    In a store in one file it writes every chunk again under a new row number, so an index with the old numbers
+    finds no text and drops the hits. What the index opened is asked, not _cached_token: the token is taken at the
+    END of a load, and a build can publish during one.
+    """
+    from synapt.recall.sharded_db import ShardedRecallDB
+    from synapt.recall.sharding import list_shards
+
+    main, *shards = _held_dbs(_cached_index) or [None]
+    if main is None:
+        return False
+    if Path(main.path).name == "index.db":
+        current = list_shards(ShardedRecallDB._data_shard_dir(index_dir))
+        return bool(current) and (not shards or Path(shards[0].path) != current[0])
+    first = main.first_chunk_row()
+    return None not in (first, main.first_chunk_row_at_open) and first != main.first_chunk_row_at_open
+
+
 def _get_index(use_embeddings: bool = True) -> TranscriptIndex | None:
     """Load per-project index with caching. Reloads if recall.db was modified.
 
@@ -331,11 +353,14 @@ def _get_index(use_embeddings: bool = True) -> TranscriptIndex | None:
             or (use_embeddings and not _cached_has_embeddings)
             or (
                 not _own_refresh_in_flight
-                and not _cache_matches(index_dir)
                 and (
-                    _reload_requested
-                    or _cached_loaded_at is None
-                    or _time.monotonic() - _cached_loaded_at >= _reload_min_age_seconds()
+                    _new_build_published(index_dir)
+                    or not _cache_matches(index_dir)
+                    and (
+                        _reload_requested
+                        or _cached_loaded_at is None
+                        or _time.monotonic() - _cached_loaded_at >= _reload_min_age_seconds()
+                    )
                 )
             )
         )

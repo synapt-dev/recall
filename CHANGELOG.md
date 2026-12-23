@@ -55,6 +55,14 @@ All notable changes to synapt are documented here.
   first. The semantic retry in `recall_quick` does the same. While an embedding
   build is running, its thread keeps the old copy until it ends, so two are still
   held in that window.
+- Recall needs less memory, and less time for its first search, on a large store. A
+  search that uses keywords only no longer loads the stored vectors. Opening a store
+  reads the turns said since the last build without their text, as it already did for
+  the rest, and the text comes when a result is shown. When the vectors are needed,
+  they are read straight into one array instead of being held several times over. A turn
+  said since the last build is no longer shown as the line before another agent's result.
+  A server that is open when another process finishes a full build loads that build at
+  its next call instead of within five minutes.
 - `synapt recall export` and `import` carry a fixed list of known files. Settings
   and sync state stay with the store they are in: an import never changes either,
   and says so when the archive held settings.

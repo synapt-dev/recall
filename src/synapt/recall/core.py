@@ -1845,6 +1845,8 @@ class TranscriptIndex:
         if rowid is None:
             return chunk
         loaded = self._db.load_chunk_by_rowid(rowid)
+        if loaded is None and rowid < 0:
+            loaded = self._load_rows({rowid: idx}).get(rowid)
         if loaded is None:
             return chunk
         self.chunks[idx] = loaded
@@ -1857,8 +1859,21 @@ class TranscriptIndex:
             self._turn_lookup[(loaded.session_id, loaded.turn_index)] = loaded
         return loaded
 
-    def _materialize_all_chunks(self) -> list[TranscriptChunk]:
-        """Force hydration of all chunks when a full-scan path needs raw text.
+    def _load_rows(self, rows: dict[int, int]) -> dict[int, TranscriptChunk]:
+        """Read chunks by row number, given ``{row number: index into self.chunks}``.
+
+        Another process that refreshes a session deletes its last side-table turns and writes them again under
+        new numbers, and a full build moves them to the base. An index opened before that holds the old number,
+        so a side-table row that is gone is read by its id.
+        """
+        loaded = self._db.load_chunks_by_rowids(list(rows))
+        moved = {self.chunks[idx].id: rowid for rowid, idx in rows.items() if rowid < 0 and rowid not in loaded}
+        if moved:
+            loaded.update({moved[c.id]: c for c in self._db.load_chunks_by_ids(list(moved))})
+        return loaded
+
+    def _materialize_all_chunks(self, session_id: str | None = None) -> list[TranscriptChunk]:
+        """Force hydration of all chunks, or of one session's, when a full-scan path needs raw text.
 
         recall#435: this used to call _get_chunk(i) once per chunk, issuing one
         single-row DB query per chunk (the dominant cost of a cold `stats` run
@@ -1889,6 +1904,8 @@ class TranscriptIndex:
             sid = chunk.session_id
             session_position[i] = session_counts.get(sid, 0)
             session_counts[sid] = session_position[i] + 1
+            if session_id is not None and sid != session_id:
+                continue
             if chunk.user_text or chunk.assistant_text or chunk.tool_content or chunk.transcript_path:
                 continue
             rowid = self._idx_to_rowid.get(i)
@@ -1896,7 +1913,7 @@ class TranscriptIndex:
                 to_load[rowid] = i
         if not to_load:
             return self.chunks
-        loaded_by_rowid = self._db.load_chunks_by_rowids(list(to_load.keys()))
+        loaded_by_rowid = self._load_rows(to_load)
         for rowid, idx in to_load.items():
             loaded = loaded_by_rowid.get(rowid)
             if loaded is None:
@@ -2522,7 +2539,15 @@ class TranscriptIndex:
         """Find the chunk with turn_index - 1 in the same session (O(1) lookup)."""
         if chunk.turn_index == 0:
             return None
-        return self._turn_lookup.get((chunk.session_id, chunk.turn_index - 1))
+        prev = self._turn_lookup.get((chunk.session_id, chunk.turn_index - 1))
+        if prev is None or prev.agent_id not in (None, chunk.agent_id):
+            return None  # another agent's turn is not context for this one
+        if not self._lazy_chunks:
+            return prev
+        # The lookup holds headers. A side-table turn is read here, since the caller shows its text; a base turn
+        # shows only when something else has read it, as before the side table had headers.
+        idx = self._id_to_idx.get(prev.id)
+        return self._get_chunk(idx) if idx is not None and self._idx_to_rowid.get(idx, 0) < 0 else prev
 
     def lookup(
         self,
@@ -2991,7 +3016,8 @@ class TranscriptIndex:
         # Hybrid search: RRF fusion between BM25/FTS and embedding similarity.
         # Unlike the old additive boost (score + sim * 3.0), RRF can surface
         # results that BM25 missed entirely — critical for paraphrased queries.
-        self._ensure_embeddings_loaded()
+        if self._embed_provider:  # a keyword-only search has nothing to compare the vectors with
+            self._ensure_embeddings_loaded()
         if self._embed_provider and self._has_chunk_embeddings():
             try:
                 from synapt.recall.hybrid import (
@@ -3506,7 +3532,8 @@ class TranscriptIndex:
         # search globally — semantic recall should be broader than keyword
         # recall, surfacing paraphrased matches from any session even when
         # max_sessions limits the BM25 search window.
-        self._ensure_embeddings_loaded()
+        if self._embed_provider:  # a keyword-only search has nothing to compare the vectors with
+            self._ensure_embeddings_loaded()
         if self._embed_provider and self._has_chunk_embeddings():
             try:
                 from synapt.recall.hybrid import (
@@ -3752,7 +3779,8 @@ class TranscriptIndex:
                             seen_kn.add(rowid)
 
             # Hybrid: also search knowledge embeddings
-            self._ensure_embeddings_loaded()
+            if self._embed_provider:  # a keyword-only search has nothing to compare the vectors with
+                self._ensure_embeddings_loaded()
             emb_hits: list[tuple[int, float]] = []
             if self._embed_provider and self._knowledge_embeddings:
                 try:
@@ -5055,7 +5083,7 @@ class TranscriptIndex:
         """A new index over old's base chunks and the store's current query tail, or None to reload.
 
         A caller-tail refresh writes only the query-tail tables, so the base chunks a load would read
-        are the ones old already holds. The tail is small, so it is read again whole, and the merge is
+        are the ones old already holds. The tail's headers are read again, all of them, and the merge is
         the loader's own (sharded_db.ShardedRecallDB._merge_overlay_chunks): base chunks the tail
         replaces by id or suppresses by session drop out, the tail is added. old is not changed, so a
         reader still holding it sees one whole index. None when old cannot rebuild the merge: it is not
@@ -5065,7 +5093,7 @@ class TranscriptIndex:
         db = old._db
         if db is None or not old._lazy_chunks or not old._idx_to_rowid:
             return None
-        overlay = db.load_query_tail_chunks()
+        overlay = db.load_query_tail_chunk_headers()
         overlay_ids = {chunk.id for chunk in overlay}
         suppressed = db.query_tail_suppressed_sessions()
         old_overlay_ids = {old.chunks[i].id for i, rowid in old._idx_to_rowid.items() if rowid < 0}
@@ -5225,8 +5253,7 @@ class TranscriptIndex:
         pattern_lower = pattern.lower()
 
         hits: list[tuple[int, float]] = []
-        for i in range(len(self.chunks)):
-            chunk = self._get_chunk(i)
+        for i, chunk in enumerate(self._materialize_all_chunks()):  # read together, not one query a row
             if date_filter is not None and i not in date_filter:
                 continue
             if not chunk.files_touched:
@@ -5283,17 +5310,14 @@ class TranscriptIndex:
 
         hydrated_by_id: dict[str, TranscriptChunk] = {}
         if self._lazy_chunks and self._db is not None:
-            rowids = []
+            rows: dict[int, int] = {}
             for _, chunks, _, _ in candidates:
                 for chunk in chunks:
                     idx = self._id_to_idx.get(chunk.id)
                     rowid = self._idx_to_rowid.get(idx) if idx is not None else None
                     if rowid is not None:
-                        rowids.append(rowid)
-            hydrated_by_id = {
-                chunk.id: chunk
-                for chunk in self._db.load_chunks_by_rowids(rowids).values()
-            }
+                        rows[rowid] = idx
+            hydrated_by_id = {chunk.id: chunk for chunk in self._load_rows(rows).values()}
         else:
             hydrated_by_id = {
                 chunk.id: chunk
@@ -5340,6 +5364,7 @@ class TranscriptIndex:
         Chunks with a negative ``turn_index`` are excluded: that value is the
         sentinel for synthesized journal content, not conversation.
         """
+        self._materialize_all_chunks(session_id)
         turns = [
             self._get_chunk(self._id_to_idx[header.id])
             for header in self.sessions.get(session_id, [])
