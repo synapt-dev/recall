@@ -1374,6 +1374,8 @@ class TranscriptIndex:
     time-ordered retrieval.
     """
 
+    chunks_saved = False  # True once save() has put the chunks in the store, even if a later step of it stops
+
     def __init__(
         self,
         chunks: list[TranscriptChunk],
@@ -5040,6 +5042,7 @@ class TranscriptIndex:
         if self._db is not None:
             # SQLite path
             self._db.save_chunks(self._materialize_all_chunks())
+            self.chunks_saved = True
             self._db.retire_absorbed_query_tails()
             self._db.save_manifest(manifest)
             self._refresh_rowid_map()

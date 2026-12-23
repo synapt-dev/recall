@@ -5170,6 +5170,11 @@ class RecallDB:
         )
         self._conn.commit()
 
+    def delete_metadata(self, key: str) -> None:
+        """Remove a metadata key. ``save_manifest`` only adds or replaces, so leaving a key out keeps it."""
+        self._conn.execute("DELETE FROM metadata WHERE key = ?", (key,))
+        self._conn.commit()
+
     def save_manifest(self, manifest: dict) -> None:
         """Store manifest data as individual metadata keys."""
         cur = self._conn.cursor()

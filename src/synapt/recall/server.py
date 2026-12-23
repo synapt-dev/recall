@@ -1934,6 +1934,9 @@ _BUILD_RUNNING_PHASES = {
     "starting",
     "waiting_for_lock",
     "lock_timeout",
+    "stopped_before_save",
+    "stopped_first_build",
+    "stopped_after_save",
     "archiving",
     "parsing",
     "indexing",
@@ -2143,7 +2146,7 @@ def _index_file_snapshot(project: Path) -> dict[str, tuple[int, ...]]:
 
 
 def _run_build_job(project: Path, receipt: dict, incremental: bool) -> None:
-    from synapt.recall.cli import _archive_and_build
+    from synapt.recall.cli import BUILD_NOT_FINISHED, _archive_and_build
 
     before = _index_file_snapshot(project)
 
@@ -2166,6 +2169,11 @@ def _run_build_job(project: Path, receipt: dict, incremental: bool) -> None:
         )
         if receipt.get("phase") == "lock_timeout":
             raise RuntimeError("timed out waiting for the build lock")
+        if receipt.get("phase") in BUILD_NOT_FINISHED:
+            raise RuntimeError(
+                "the build was stopped because the computer ran short of memory. "
+                + BUILD_NOT_FINISHED[receipt["phase"]]
+            )
         after = _index_file_snapshot(project)
         receipt["state"] = "completed"
         receipt["phase"] = "completed"
@@ -2334,6 +2342,7 @@ def recall_setup(install_hooks: bool = False, no_hook: bool = False) -> str:
         no_hook: Accepted for older callers; hooks are off by default, so it changes nothing.
     """
     from synapt.recall.cli import (
+        BUILD_NOT_FINISHED,
         HookSettingsError,
         _archive_and_build,
         _ensure_gitignore,
@@ -2352,7 +2361,8 @@ def recall_setup(install_hooks: bool = False, no_hook: bool = False) -> str:
 
     # 1. Archive transcripts + build index
     try:
-        final_index = _archive_and_build(None, use_embeddings=True)
+        phases: list[str] = []
+        final_index = _archive_and_build(None, use_embeddings=True, progress=phases.append)
     except Exception as e:
         return f"Setup failed during index build: {e}"
     finally:
@@ -2364,6 +2374,8 @@ def recall_setup(install_hooks: bool = False, no_hook: bool = False) -> str:
             f"Index built: {stats['chunk_count']} chunks from "
             f"{stats['session_count']} sessions"
         )
+    elif phases and phases[-1] in BUILD_NOT_FINISHED:
+        steps.append(f"The index build did not finish. {BUILD_NOT_FINISHED[phases[-1]]}")
     else:
         steps.append(
             "No transcripts found yet. Start a session, then run recall_setup again to index."

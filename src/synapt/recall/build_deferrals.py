@@ -1,7 +1,8 @@
 """A memory-floor refusal of an automatic build leaves a trace a later reader can see.
 
-Two kinds of row share one file: a refusal (no ``event`` key) and a ``built`` row
-appended by every successful build. The count is refusals since the last ``built``
+Three kinds of row share one file: a refusal (no ``event`` key), a ``stopped`` row for a
+build that started and ran out of memory, and a ``built`` row appended by every
+successful build. Refusals and stops are counted apart, each since the last ``built``
 row, or since the CURRENT pointer's mtime when that is newer. A file's mtime is NOT
 used as a build time: a monolithic store (``recall.db`` only; a fresh store opens
 that way, measured) never publishes CURRENT, and its db file moves on any write, so
@@ -36,6 +37,8 @@ from pathlib import Path
 from synapt.recall.freshness import REMEDY_COMMAND
 
 DEFERRALS_FILENAME = "build-deferrals.jsonl"
+#: Named instead of the ordinary build after a rescrub that stopped before its new index was saved.
+RESCRUB_COMMAND = "synapt recall rescrub"
 _KEEP_LINES = 200
 # A ``built`` row now carries the caller's argv and its parent's command line, and a command
 # line is an unbounded place for a secret. So this file is owner-only, not umask-default.
@@ -96,6 +99,18 @@ def _append(data_dir: Path, row: dict) -> None:
 def record_deferral(data_dir: Path, site: str, numbers: str) -> None:
     """Append one refusal. Never raises: the trace must not break the hook it records."""
     _append(data_dir, {"ts": time.time(), "site": site, "verdict": "refuse", "numbers": numbers})
+
+
+def record_stop(data_dir: Path, numbers: str, *, saved: bool, rescrub: bool = False) -> None:
+    """Append one build that started and was stopped for memory. Never raises.
+
+    *saved* says whether its new index was already live when it stopped; *rescrub*, whether it was
+    the rebuild after a scrub, which an ordinary build does not replace.
+    """
+    row = {"ts": time.time(), "event": "stopped", "saved": saved, "numbers": numbers}
+    if rescrub:
+        row["rescrub"] = True
+    _append(data_dir, row)
 
 
 def _parent_command_line(ppid: int) -> str | None:
@@ -167,7 +182,7 @@ def _current_mtime(index_dir: Path) -> float | None:
 
 
 def deferral_notice(data_dir: Path, index_dir: Path) -> str | None:
-    """One sentence when automatic builds were refused since the index was last built."""
+    """One sentence when builds were refused, or stopped part way, since the index was last built."""
     try:
         path = Path(data_dir) / DEFERRALS_FILENAME
         if not path.exists():
@@ -183,12 +198,18 @@ def deferral_notice(data_dir: Path, index_dir: Path) -> str | None:
         if current is not None:
             stamps.append(current)
         built = max(stamps) if stamps else None
-        n = sum(1 for r in rows if r.get("event") != "built" and (built is None or float(r.get("ts", 0)) > built))
-        if n == 0:
+        since = [r for r in rows if r.get("event") != "built" and (built is None or float(r.get("ts", 0)) > built)]
+        stopped = sum(1 for r in since if r.get("event") == "stopped")
+        n = len(since) - stopped
+        if not since:
             return None
         when = datetime.fromtimestamp(built).strftime("%Y-%m-%d") if built else "(date not recorded)"
-        times = "time" if n == 1 else "times"
-        return (f"index last built {when}; automatic build deferred {n} {times} "
-                f"(memory floor); run {REMEDY_COMMAND}")
+        parts = []
+        if n:
+            parts.append(f"automatic build deferred {n} {'time' if n == 1 else 'times'} (memory floor)")
+        if stopped:
+            parts.append(f"build stopped part way {stopped} {'time' if stopped == 1 else 'times'} (memory)")
+        old_text = any(r.get("rescrub") and not r.get("saved") for r in since)
+        return f"index last built {when}; {'; '.join(parts)}; run {RESCRUB_COMMAND if old_text else REMEDY_COMMAND}"
     except Exception:  # noqa: BLE001 -- a notice must never break resume or the wake
         return None
