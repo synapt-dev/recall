@@ -528,9 +528,9 @@ synapt init
 ```
 
 It will:
-1. archive project-relevant Claude Code and Codex transcripts
-2. build the `.synapt/recall/index/recall.db` search index
-3. add `.synapt/` to `.gitignore`
+1. add `.synapt/` to `.gitignore`
+2. archive project-relevant Claude Code and Codex transcripts
+3. build the `.synapt/recall/index/recall.db` search index
 
 It writes nothing outside the project, and it prints what it left undone with the
 command for each. Two flags add the edits outside it, and each says what it will

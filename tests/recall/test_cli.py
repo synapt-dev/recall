@@ -12,7 +12,7 @@ import pytest
 from synapt.recall.core import project_slug, project_index_dir, project_archive_dir, project_worktree_dir, project_transcript_dir
 from synapt.recall.cli import (
     discover_transcript_dirs,
-    _ensure_gitignore,
+    _add_to_gitignore,
     _install_global_hooks,
     cmd_journal,
     cmd_rebuild,
@@ -632,33 +632,33 @@ def test_cmd_setup_narrates_every_announced_step(tmp_path, capsys):
 
 
 def test_ensure_gitignore_creates_file(tmp_path):
-    """_ensure_gitignore creates .gitignore with .synapt/ entry if missing."""
-    _ensure_gitignore(tmp_path)
+    """_add_to_gitignore creates .gitignore with .synapt/ entry if missing."""
+    _add_to_gitignore(tmp_path)
     content = (tmp_path / ".gitignore").read_text()
     assert ".synapt/" in content
 
 
 def test_ensure_gitignore_appends_to_existing(tmp_path):
-    """_ensure_gitignore appends .synapt/ to existing .gitignore."""
+    """_add_to_gitignore appends .synapt/ to existing .gitignore."""
     (tmp_path / ".gitignore").write_text("*.pyc\n__pycache__/\n")
-    _ensure_gitignore(tmp_path)
+    _add_to_gitignore(tmp_path)
     content = (tmp_path / ".gitignore").read_text()
     assert "*.pyc" in content
     assert ".synapt/" in content
 
 
 def test_ensure_gitignore_idempotent(tmp_path):
-    """_ensure_gitignore doesn't duplicate the .synapt/ entry."""
+    """_add_to_gitignore doesn't duplicate the .synapt/ entry."""
     (tmp_path / ".gitignore").write_text(".synapt/\n")
-    _ensure_gitignore(tmp_path)
+    _add_to_gitignore(tmp_path)
     content = (tmp_path / ".gitignore").read_text()
     assert content.count(".synapt/") == 1
 
 
 def test_ensure_gitignore_migrates_old_entry(tmp_path):
-    """_ensure_gitignore replaces .synapse-recall/ with .synapt/ in existing .gitignore."""
+    """_add_to_gitignore replaces .synapse-recall/ with .synapt/ in existing .gitignore."""
     (tmp_path / ".gitignore").write_text("*.pyc\n.synapse-recall/\n__pycache__/\n")
-    _ensure_gitignore(tmp_path)
+    _add_to_gitignore(tmp_path)
     content = (tmp_path / ".gitignore").read_text()
     assert ".synapt/" in content
     assert ".synapse-recall/" not in content
@@ -666,9 +666,9 @@ def test_ensure_gitignore_migrates_old_entry(tmp_path):
 
 
 def test_ensure_gitignore_migrates_synapse_entry(tmp_path):
-    """_ensure_gitignore replaces .synapse/ with .synapt/ in existing .gitignore."""
+    """_add_to_gitignore replaces .synapse/ with .synapt/ in existing .gitignore."""
     (tmp_path / ".gitignore").write_text("*.pyc\n.synapse/\n__pycache__/\n")
-    _ensure_gitignore(tmp_path)
+    _add_to_gitignore(tmp_path)
     content = (tmp_path / ".gitignore").read_text()
     assert ".synapt/" in content
     assert ".synapse/" not in content

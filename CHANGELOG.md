@@ -78,6 +78,15 @@ All notable changes to synapt are documented here.
 - `synapt recall import --path FOLDER` never writes to a store above that folder.
   When recall run there uses another store, the import is refused, nothing is
   changed, and both paths are printed.
+- `synapt init` and `recall_setup` put `.synapt/` into `.gitignore` before any transcript
+  is copied there. It was the last step, so a stop in the first build left the
+  transcripts open to `git add`. Your own lines in that file are never rewritten in
+  place, and its line ends and bytes that are not UTF-8 stay as they are.
+- `.synapt/` holds a `.gitignore` of its own now, which leaves out the whole folder. So
+  transcripts stay out of git also where the project's own file does not reach: from a
+  linked worktree, whose store lies in the main checkout, and when the project's
+  `.gitignore` is a link, which git does not read. Setup asks git at the end and says so
+  when the folder is still not ignored.
 - A search with a date that names no zone, such as `after="2026-08-01"`, finds registered source results. Such a date hid every one of them; it is now read as UTC. An empty date is no limit.
 
 ### Removed

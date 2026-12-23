@@ -48,6 +48,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import os
@@ -57,6 +58,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -238,32 +240,78 @@ def _check_legacy_index() -> Path | None:
     return None
 
 
-def _ensure_gitignore(project_dir: Path) -> None:
-    """Add .synapt/ to .gitignore if not already present."""
-    gitignore_path = project_dir / ".gitignore"
-    new_entry = ".synapt/"
-    old_entries = [".synapse-recall/", ".synapse/"]
+def _ensure_gitignore(project_dir: Path, store: Path) -> str:
+    """Keep *store*, ``<root>/.synapt/recall``, out of git. Returns "" when git leaves it out, else what is wrong and what to do.
 
-    if gitignore_path.exists():
-        content = gitignore_path.read_text(encoding="utf-8")
-        lines = content.splitlines()
-        # Migrate any old entries
-        changed = False
-        for old_entry in old_entries:
-            if old_entry in lines and new_entry not in lines:
-                lines = [new_entry if l == old_entry else l for l in lines]
-                changed = True
-        if changed:
-            gitignore_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            return
-        if new_entry in lines:
-            return
-        if not content.endswith("\n"):
-            content += "\n"
-        content += f"{new_entry}\n"
-        gitignore_path.write_text(content, encoding="utf-8")
-    else:
-        gitignore_path.write_text(f"{new_entry}\n", encoding="utf-8")
+    Two places say so. The one inside .synapt/ goes with the store: in a linked worktree that lies in the main checkout,
+    and git does not read a project's .gitignore that is a link. The entry in the project's own file is the one people see.
+    """
+    problems = [_ignore_from_inside(store.parent), _add_to_gitignore(project_dir)]
+    here = next(folder for folder in (store, *store.parents) if folder.is_dir())
+    try:
+        asked = subprocess.run(["git", "-C", str(here), "check-ignore", "-q", str(store / "x")], capture_output=True, timeout=10)
+        ignored = asked.returncode in (0, 128)  # 128: not in a repository
+    except (OSError, subprocess.SubprocessError):
+        ignored = not all(problems)
+    if ignored:
+        return ""
+    why = "; ".join(filter(None, problems)) or "a rule of yours takes it in"
+    return f"{store.parent}, which holds your transcripts ({why}). Add .synapt/ to .git/info/exclude of that checkout"
+
+
+def _ignore_from_inside(folder: Path) -> str:
+    """Give *folder* a .gitignore of its own that leaves out all of it. One that says something already stays."""
+    path = folder / ".gitignore"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        if not path.exists() or not path.read_bytes().strip():
+            path.write_bytes(b"# Written by synapt: this folder holds your transcripts.\n*\n")
+        return ""
+    except OSError as exc:
+        return f"could not write {path}: {exc.strerror or exc}"
+
+
+def _add_to_gitignore(project_dir: Path) -> str:
+    """Add .synapt/ to .gitignore if not already present. Returns "" when it is there, else why it is not.
+
+    The file is the user's: it is added to, never written anew in place, so a stop at any moment leaves their lines, and
+    its line ends and any byte that is not UTF-8 stay as they are.
+    """
+    path = project_dir / ".gitignore"
+    entry, old_entries = b".synapt/", (b".synapse-recall/", b".synapse/")
+    if path.is_symlink():
+        # An entry there would help nobody, and the file may serve other projects too: it is left alone.
+        return f"git does not read {path}, since it is a link"
+    try:
+        content = path.read_bytes() if path.exists() else b""
+        lines = content.splitlines(keepends=True)
+        names = [line.rstrip(b"\r\n") for line in lines]
+        if entry in names:
+            return ""
+        if any(name in old_entries for name in names):
+            _replace_file(path, b"".join(
+                entry + line[len(name):] if name in old_entries else line for name, line in zip(names, lines)))
+            return ""
+        end = b"\r\n" if b"\r\n" in content else b"\n"
+        with open(path, "ab") as f:
+            f.write((b"" if not content or content.endswith(b"\n") else end) + entry + end)
+        return ""
+    except OSError as exc:
+        return f"could not write {path}: {exc.strerror or exc}"
+
+
+def _replace_file(path: Path, content: bytes) -> None:
+    """Put *content* in the place of the file at *path* in one step, with the same mode."""
+    fd, part = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+        shutil.copymode(path, part)
+        os.replace(part, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(part)
+        raise
 
 
 def _build_lock_busy_message(data_dir: Path, name: str = "build.lock") -> str:
@@ -5124,9 +5172,21 @@ def cmd_setup(args: argparse.Namespace) -> None:
     )
 
     project = Path.cwd().resolve()
-    _configure_codex_cwd_cache(project_index_dir(project))
     print(f"[setup] Project: {project}")
     print()
+
+    register_mcp = bool(getattr(args, "register_mcp", False))
+    install_hooks = bool(getattr(args, "install_hooks", False))
+    total_steps = 2 + int(register_mcp) + int(install_hooks)
+
+    # First of all: from here on transcripts lie in .synapt/, and a stop in the build must not leave them open to git.
+    print(f"[setup] Step 1/{total_steps}: Ensuring .gitignore ...")
+    not_ignored = _ensure_gitignore(project, project_data_dir(project))
+    if not_ignored:
+        print(f"  NOT ignored by git: {not_ignored}.", file=sys.stderr)
+    print()
+
+    _configure_codex_cwd_cache(project_index_dir(project))
 
     # Warn about legacy index
     legacy = _check_legacy_index()
@@ -5136,10 +5196,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         print(f"  rm -rf {legacy}")
         print()
 
-    register_mcp = bool(getattr(args, "register_mcp", False))
-    install_hooks = bool(getattr(args, "install_hooks", False))
-    total_steps = 2 + int(register_mcp) + int(install_hooks)
-    step = 1
+    step = 2
     mcp_done = False
     hooks_done = False
 
@@ -5299,13 +5356,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
                     print("  Global hooks already registered")
         print()
 
-    # --- 5. Ensure .gitignore ---
-    print(f"[setup] Step {step}/{total_steps}: Ensuring .gitignore ...")
-    step += 1
-    _ensure_gitignore(project)
-    print()
-
-    # --- 6. Push to HF if sync configured ---
+    # --- 4. Push to HF if sync configured ---
     sync_refused = False
     if sync_repo:
         from synapt.recall.archive import SyncRefused, upload_to_hf
