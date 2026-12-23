@@ -1724,6 +1724,8 @@ class TranscriptIndex:
             base = self._base_positions()
             if not base:
                 self._build_knowledge_embeddings(db=db, provider=provider)
+                with self._embeddings_generation_lock:
+                    self._embeddings_generation += 1  # what a search loaded while this ran is not the whole any more
                 return
             total = len(base)
             if first:
@@ -2329,8 +2331,9 @@ class TranscriptIndex:
         self._start_embedding_thread(self._content_hash(), first=True)
 
     def _base_positions(self) -> list[int]:
-        """Positions of the chunks that can hold a vector: stored, and not in the side table (negative rowid)."""
-        return [i for i in range(len(self.chunks)) if self._idx_to_rowid.get(i, -1) >= 0]
+        """Positions of the chunks that can hold a vector: stored, and in a file that takes one."""
+        can_store = getattr(self._db, "can_store_vector", lambda rowid: rowid >= 0)
+        return [i for i in range(len(self.chunks)) if can_store(self._idx_to_rowid.get(i, -1))]
 
     def _start_embedding_thread(self, content_hash: str, first: bool = False) -> bool:
         # Resolve the build's provider HERE, in the caller's thread, and hand it over: the

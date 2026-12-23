@@ -1166,6 +1166,11 @@ class ShardedRecallDB:
             return any(db.has_embeddings() for db in self._data_dbs)
         return self._index.has_embeddings()
 
+    def can_store_vector(self, rowid: int) -> bool:
+        """Whether the chunk with this rowid has a place for a vector: not in the side table (a negative rowid), nor in
+        an old recall.db that is only read."""
+        return rowid >= 0 and self._decode_chunk_rowid(rowid)[0] not in self._read_only_shards
+
     def base_chunk_count(self) -> int:
         """How many stored chunks can carry an embedding: every base row, hidden ones too, and no side-table row."""
         return sum(db.chunk_count() for db in self._data_dbs) if self._data_dbs else self._index.chunk_count()

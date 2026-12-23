@@ -7,6 +7,7 @@ side-table rows was marked as built, with the hash of no content.
 
 from __future__ import annotations
 
+import threading
 from unittest.mock import patch
 
 import pytest
@@ -75,6 +76,47 @@ def test_a_store_with_only_side_table_rows_builds_nothing_and_gets_no_mark(tmp_p
     assert provider.texts == []
     assert _state(tmp_path)[0] is None
     assert index._embedding_status != "active"
+
+
+def test_a_fact_embedded_while_a_search_ran_is_seen_by_the_next_search(tmp_path):
+    db = ShardedRecallDB.open(_store(tmp_path, 0))
+    db.save_knowledge_nodes([{"id": "k1", "content": "owls like towers"}])
+    db.close()
+    inside, go = threading.Event(), threading.Event()
+
+    class _Held(_Provider):
+        def embed(self, texts):
+            inside.set()
+            assert go.wait(30)
+            return super().embed(texts)
+
+    with patch(_PROVIDER, return_value=_Held()):
+        index = TranscriptIndex.load(tmp_path, use_embeddings=True)
+        assert inside.wait(30)
+        index._ensure_embeddings_loaded()  # what a search does while the build still works
+        assert not index._knowledge_embeddings  # control: the fact has no vector yet
+        go.set()
+        index._embedding_build_thread.join(30)
+        assert not index._embedding_build_thread.is_alive()
+        index._ensure_embeddings_loaded()
+    assert len(index._knowledge_embeddings) == 1
+
+
+@pytest.mark.parametrize("side_table", [True, False])
+def test_an_old_recall_db_that_is_only_read_is_not_embedded(tmp_path, side_table):
+    if side_table:
+        _store(tmp_path, 0)
+    else:
+        RecallDB(tmp_path / "index.db").close()
+    old = RecallDB(tmp_path / "recall.db")
+    old.save_chunks([_chunk("old", 0), _chunk("old", 1)])
+    old.close()
+    for _ in range(2):
+        index, provider = _start(tmp_path)
+        assert len(index.chunks) == (4 if side_table else 2)  # control: the old rows are in the index
+        assert provider.texts == []
+        assert index._embedding_status != "active"
+        assert _state(tmp_path)[0] is None
 
 
 @pytest.mark.parametrize("shards", [1, 2])
