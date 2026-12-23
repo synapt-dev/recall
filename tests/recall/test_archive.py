@@ -1645,7 +1645,9 @@ def test_an_import_stopped_between_the_renames_is_put_back(tmp_path, capsys, bef
     _stopped(store, before=before)
     assert project_data_dir(dest) == store
     assert _files(store) == was
-    assert "Your earlier store is back" in capsys.readouterr().err
+    said = capsys.readouterr().err
+    assert f"Your earlier store is back at {store}." in said
+    assert f"What the import had copied is at {store.parent / 'recall.incoming-1-a'}." in said
     project_data_dir(dest)
     assert capsys.readouterr().err == ""  # said once
 
@@ -1691,7 +1693,7 @@ def test_a_stopped_import_in_a_nested_store_is_not_walked_past(tmp_path, monkeyp
     assert _files(store) == was
 
 
-@pytest.mark.parametrize("holds", ["everything", "one transcript", "the old flat layout"])
+@pytest.mark.parametrize("holds", ["everything", "one transcript", "the old flat layout", "a linked index"])
 def test_import_with_no_mode_refuses_a_store_that_holds_data(tmp_path, monkeypatch, capsys, holds):
     from synapt.recall.cli import cmd_import
     from synapt.recall.server import recall_import
@@ -1699,6 +1701,15 @@ def test_import_with_no_mode_refuses_a_store_that_holds_data(tmp_path, monkeypat
     dest = tmp_path / "dest"
     if holds == "everything":
         dest, store = _full_dest(tmp_path)
+    elif holds == "a linked index":
+        store, elsewhere = dest / ".synapt" / "recall", tmp_path / "elsewhere"
+        store.mkdir(parents=True)
+        elsewhere.mkdir()
+        (elsewhere / "recall.db").write_text("on another disk")
+        try:
+            (store / "index").symlink_to(elsewhere, target_is_directory=True)
+        except OSError:
+            pytest.skip("this system does not let the test make a link")
     else:
         folder = "worktrees/dest/transcripts" if holds == "one transcript" else "transcripts"
         store = dest / ".synapt" / "recall"
@@ -1712,6 +1723,7 @@ def test_import_with_no_mode_refuses_a_store_that_holds_data(tmp_path, monkeypat
     for text in (capsys.readouterr().err, recall_import(str(archive))):
         assert "already holds data. Nothing was changed" in text and "--merge or --replace" in text
     assert _files(store) == was and _beside(store) == []
+    assert (store / "index").is_symlink() is (holds == "a linked index")
 
 
 @pytest.mark.parametrize("has", ["no store", "settings only"])

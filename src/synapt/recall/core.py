@@ -5631,14 +5631,16 @@ def _repair_stopped_import(store: Path) -> None:
             f"Unfinished imports: {', '.join(map(str, incoming.values()))}. Nothing was changed. "
             f"To go back to an earlier store, rename it to {store}. To start empty, move all of these away."
         )
-    kept = before[pairs.pop()]
+    stamp = pairs.pop()
+    kept = before[stamp]
     try:
         kept.rename(store)
     except OSError:
         if not store.exists():
             raise
         return  # another process put it back first
-    print(f"synapt: an import stopped before it finished. Your earlier store is back at {store}.", file=sys.stderr)
+    print(f"synapt: an import stopped before it finished. Your earlier store is back at {store}. "
+          f"What the import had copied is at {incoming[stamp]}. You can delete it.", file=sys.stderr)
 
 
 def _nearest_existing_store_root(path: Path, stop_at: Path | None = None) -> Path | None:

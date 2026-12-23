@@ -609,12 +609,14 @@ def _rebuild_merged_index(
 
 
 def store_holds_data(store: Path) -> bool:
-    """True when *store* has any file besides locks, logs, settings and sync state."""
+    """True when *store* has any file besides locks, logs, settings and sync state. A linked folder counts as data."""
     if not store.is_dir():
         return False
     for path in store.rglob("*"):
         rel = path.relative_to(store)
-        if path.is_dir() or rel.parts[0].endswith(".lock.waiting") or path.name.endswith((".lock", ".log")):
+        if path.is_dir() and not path.is_symlink():
+            continue
+        if rel.parts[0].endswith(".lock.waiting") or path.name.endswith((".lock", ".log")):
             continue
         if rel.as_posix() not in _LOCAL_FILES + ("hook-runs.jsonl", "build-deferrals.jsonl", "spawn_state.json"):
             return True
