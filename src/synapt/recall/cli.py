@@ -6172,7 +6172,7 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     export_parser.add_argument("output", nargs="?", default=None, help="Output .synapt-archive path (default: <project>.synapt-archive)")
     export_parser.add_argument("--exclude-transcripts", action="store_true", help="Skip raw transcript archives")
     export_parser.add_argument("--exclude-channels", action="store_true", help="Skip channel history files")
-    export_parser.add_argument("--path", default=None, help="Workspace root to export (default: SYNAPT_RECALL_ROOT, else GRIPSPACE_ROOT, else inferred from git/gripspace, else the current directory; $HOME is refused, not used)")
+    export_parser.add_argument("--path", default=None, help="Workspace root to export; refused when recall uses another store from there (default: SYNAPT_RECALL_ROOT, else GRIPSPACE_ROOT, else inferred from git/gripspace, else the current directory; $HOME is refused, not used)")
 
     import_parser = subparsers.add_parser("import", help="Import portable recall data from a .synapt-archive file")
     import_parser.add_argument("archive", help="Path to a .synapt-archive file")

@@ -30,6 +30,13 @@ All notable changes to synapt are documented here.
   does in the archive takes the archive's, so merging an archive again fills in
   what an earlier merge left empty. A merge is refused while a build is running,
   as a replace is.
+- **`synapt recall export` reads the store in the folder you set or name.** With
+  `SYNAPT_RECALL_ROOT` set it reads the store in that folder. With `--path` it
+  refuses, and writes nothing, when recall run in that folder uses another store;
+  name that store's folder instead. With neither, a folder that holds its own
+  store inside a workspace now exports that store, the one recall uses there, and
+  not the workspace's. A store with nothing to export is an error, not an empty
+  archive.
 
 ### Fixed
 
