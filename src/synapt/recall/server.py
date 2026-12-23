@@ -4141,7 +4141,7 @@ def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
     import yaml
     from pathlib import Path
 
-    from synapt.recall.core import claude_projects_roots, project_slug
+    from synapt.recall.core import claude_project_folders, project_slug
 
     named = memory_dirs is not None
     failures: list[str] = []
@@ -4169,7 +4169,7 @@ def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
         # GRIPSPACE_ROOT names the coordinator's root read the coordinator's).
         project = Path.cwd()
         slug = project_slug(project)
-        candidates = [root / slug / "memory" for root in claude_projects_roots(relative_to=project)]
+        candidates = [folder / "memory" for folder in claude_project_folders(project)]
         for memory_dir in candidates:
             if memory_dir.is_dir() and memory_dir.resolve() not in seen:
                 seen.add(memory_dir.resolve())

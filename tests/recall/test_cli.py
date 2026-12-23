@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path, PureWindowsPath
@@ -301,8 +302,7 @@ def test_project_slug_converts_path(tmp_path):
     test_dir = tmp_path / "Development" / "synapse"
     test_dir.mkdir(parents=True)
     slug = project_slug(test_dir)
-    expected = str(test_dir.resolve()).replace("\\", "/").replace(":", "/").replace("/", "-")
-    assert slug == expected
+    assert slug == re.sub("[^A-Za-z0-9]", "-", str(test_dir.resolve()))
 
 
 def test_project_slug_converts_windows_drive_separator():
@@ -315,7 +315,7 @@ def test_project_slug_defaults_to_cwd(tmp_path):
     """project_slug uses cwd when no argument given."""
     with patch("synapt.recall.core.Path.cwd", return_value=tmp_path):
         slug = project_slug()
-    assert slug == str(tmp_path).replace("\\", "/").replace(":", "/").replace("/", "-")
+    assert slug == re.sub("[^A-Za-z0-9]", "-", str(tmp_path))
 
 
 def test_project_index_dir_returns_in_project_path(tmp_path):

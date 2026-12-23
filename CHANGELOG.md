@@ -77,6 +77,13 @@ All notable changes to synapt are documented here.
   When recall run there uses another store, the import is refused, nothing is
   changed, and both paths are printed.
 - A search with a date that names no zone, such as `after="2026-08-01"`, finds registered source results. Such a date hid every one of them; it is now read as UTC. An empty date is no limit.
+- A project whose path holds a space, a dot, an underscore or any other sign than a
+  letter, a digit or `-` has its Claude Code sessions and memory files found. Before,
+  `synapt init` said "No transcripts found yet" for it and ended in "setup complete!".
+  The same holds for a path longer than 200 characters, whose folder name Claude Code cuts.
+  Run `synapt recall build` once in such a project. Two projects whose paths differ only
+  in such signs share one Claude Code folder; recall leaves it out for the one that none
+  of its sessions was started in.
 
 ### Removed
 

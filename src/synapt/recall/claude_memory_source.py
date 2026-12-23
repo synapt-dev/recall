@@ -25,7 +25,11 @@ from synapt.recall.core import (
     _find_gripspace_root,
     _resolve_project_root_override,
     project_data_dir,
+    _CLAUDE_NAME_LIMIT,
+    claude_project_folders,
+    claude_projects_roots,
     project_slug,
+    separator_slug,
 )
 from synapt.recall.source_index import (
     SOURCE_INDEX_SUPPORTED,
@@ -64,15 +68,15 @@ def _claude_memory_dir(gripspace_root: Path) -> Path:
     is Claude Code's own path-to-directory-name convention (``project_slug``,
     already used for transcript discovery). With none, the first root's path,
     which the caller finds is not a directory."""
-    from synapt.recall.core import claude_projects_roots
-
-    slug = project_slug(gripspace_root)
-    candidates = [
-        root / slug / "memory" for root in claude_projects_roots(relative_to=gripspace_root)
-    ]
+    candidates = [folder / "memory" for folder in claude_project_folders(gripspace_root)]
     for candidate in candidates:
         if candidate.is_dir():
             return candidate
+    if not candidates:
+        # The one folder of a long path belongs to another project. Its memory
+        # is not ours, so the answer is a path that no project has.
+        cut = project_slug(gripspace_root)[:_CLAUDE_NAME_LIMIT]
+        return claude_projects_roots(relative_to=gripspace_root)[0] / cut / "memory"
     return candidates[0]
 
 
@@ -114,7 +118,7 @@ def admit_and_index_claude_memory(
             source_id=CLAUDE_MEMORY_SOURCE_ID,
             scope_capability=b"claude-memory-self",
             root_handle=root_fd,
-            root_handle_id=f"claude-memory:{project_slug(gripspace_root)}",
+            root_handle_id=f"claude-memory:{separator_slug(gripspace_root)}",
             admission_epoch=1,
             policy_epoch=1,
             path_disclosure="relative",
@@ -136,7 +140,7 @@ def admit_and_index_claude_memory(
         # own registry slot here, and search_registered_sources() already
         # unions every registered provider's results, so no caller-visible
         # change beyond this file.
-        registry_name = f"{CLAUDE_MEMORY_SOURCE_ID}:{project_slug(gripspace_root)}"
+        registry_name = f"{CLAUDE_MEMORY_SOURCE_ID}:{separator_slug(gripspace_root)}"
         try:
             register_source_search_provider(
                 registry_name,
