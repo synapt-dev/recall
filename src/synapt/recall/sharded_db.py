@@ -80,7 +80,7 @@ def _timestamp_activity(value: str) -> tuple[int, str]:
 INDEX_ONLY_FALLTHROUGH = frozenset({
     "access_log_count", "access_summary", "archive_cold_clusters", "chunk_link_count", "classify_all_clusters",
     "clear_query_tail", "clear_query_tail_session", "cluster_count", "cluster_fts_search", "clusters_for_chunk",
-    "compact_access_log", "decay_distribution", "find_summary_by_content_hash", "get_access_stats",
+    "compact_access_log", "decay_distribution", "delete_metadata", "find_summary_by_content_hash", "get_access_stats",
     "get_cached_shard_overview", "get_chunk_cluster_id", "get_chunk_cluster_map", "get_cluster",
     "get_cluster_chunks", "get_cluster_summary", "get_cross_links_batch", "get_knowledge_embeddings",
     "get_knowledge_embeddings_by_id", "get_knowledge_embeddings_by_ids", "get_knowledge_rowid",

@@ -719,8 +719,8 @@ class BuildStoppedByPressure(BaseException):
 
     **IT DERIVES FROM ``BaseException`` AND NOT ``Exception``, AND THAT IS LOAD-BEARING
     RATHER THAN STYLISTIC.** The stop is delivered by ``PyThreadState_SetAsyncExc``, which
-    raises an ORDINARY exception at an ORDINARY bytecode boundary -- so an ordinary
-    ``except Exception`` catches it, and the very function this watchdog wraps carries
+    raises it at an ORDINARY bytecode boundary -- so if it were an ``Exception``, an ordinary
+    ``except Exception`` would catch it, and the very function this watchdog wraps carries
     **seven** of them (1074, 1308, 1320, 1368, 1386, 1395, 1496). Line 1074 is a 37-line
     loop over every ``*.jsonl`` with per-file hashing, so with a 15-second sampling interval
     the main thread sits inside one of those regions for a large fraction of a multi-minute
@@ -922,6 +922,44 @@ def _store_has_embeddings(project: Path) -> bool:
     return False
 
 
+def _has_saved_chunks(index_dir: Path) -> bool:
+    """Whether a search has anything to read there. Read-only; a store that is there and will not open counts."""
+    import sqlite3
+    from synapt.recall.sharding import is_sharded
+    from synapt.recall.sharded_db import ShardedRecallDB
+    if (index_dir / "chunks.jsonl").exists():
+        return True
+    if not is_sharded(index_dir) and not (index_dir / "recall.db").exists():
+        return False
+    try:
+        db = ShardedRecallDB.open_readonly(index_dir)
+        try:
+            return db.has_chunks()
+        finally:
+            db.close()
+    except (sqlite3.Error, OSError):
+        return True
+
+
+#: What a build that returned no index says, by the phase it ended in. The stopped cases differ
+#: in what the user has: the old index untouched, or the new one live with the later steps missing.
+BUILD_NOT_FINISHED = {
+    "lock_timeout": "Another build is running, so this one did not start.",
+    "stopped_before_save": (
+        "The index was not changed: searches use the one from before. Run the same command again "
+        "when more memory is free."
+    ),
+    "stopped_first_build": (
+        "No index was saved yet, so there is nothing to search. Run the same command again when "
+        "more memory is free."
+    ),
+    "stopped_after_save": (
+        "The new index is saved and searchable. Topic groups and links may be incomplete until "
+        "the next build; run it again when more memory is free."
+    ),
+}
+
+
 def _archive_and_build(
     project_dir: Path,
     source_dirs: list[Path] | None = None,
@@ -930,6 +968,7 @@ def _archive_and_build(
     chatgpt_archive: str | None = None,
     progress: Callable[[str], None] | None = None,
     skip_clustering: bool = False,
+    rescrub: bool = False,
 ) -> TranscriptIndex | None:
     """Archive transcripts and build the index. Shared by build/rebuild/setup.
 
@@ -953,7 +992,11 @@ def _archive_and_build(
     unclustered until that maintenance op next runs, same tradeoff `maintain`'s
     own LLM-upgrade summaries already accept for the same reason.
 
-    Returns the final TranscriptIndex, or None if no chunks found.
+    *rescrub*: this rebuild follows a scrub of the archived files. If it is stopped before the
+    save, the notice names rescrub and not an ordinary build, which would keep the old text.
+
+    Returns the final TranscriptIndex, or None if no chunks were found or the build did not
+    finish. *progress* tells the two apart: its last phase is a BUILD_NOT_FINISHED key then.
     """
     data_dir = project_data_dir(project_dir)
     if progress:
@@ -965,12 +1008,17 @@ def _archive_and_build(
         print(f"  Warning: another build is in progress (timed out waiting for lock; {_build_lock_busy_message(data_dir)})")
         return None
 
+    saved: list[bool] = []
     watchdog: "_PressureWatchdog | None" = None
     try:
+        # Inside the try: whatever fails from here on, the lock is released.
+        from synapt.recall.generations import read_current_generation
+        index_dir = data_dir / "index"
+        live_before = read_current_generation(index_dir)
         with _PressureWatchdog() as watchdog:
             built = _archive_and_build_locked(
                 project_dir, source_dirs, use_embeddings, incremental, chatgpt_archive,
-                progress, skip_clustering=skip_clustering,
+                progress, skip_clustering=skip_clustering, on_saved=lambda: saved.append(True),
             )
         # THE WATCHDOG'S FLAG DECIDES THE OUTCOME, NOT THE EXCEPTION -- and the difference is
         # a real hole rather than a style choice.
@@ -1002,11 +1050,22 @@ def _archive_and_build(
         # `finally` below releases the lock, which is the whole reason this stop is an
         # exception rather than an os._exit -- a killed holder leaves a lock no one clears.
         why = watchdog.stop_reason() if watchdog is not None else "pressure"
+        # The pointer is asked too: a stop can land after the new index went live and before
+        # the save returned.
+        kept = bool(saved) or read_current_generation(index_dir) != live_before
+        if kept:
+            phase_name = "stopped_after_save"
+        else:
+            phase_name = "stopped_before_save" if _has_saved_chunks(index_dir) else "stopped_first_build"
         print(
             f"  Build STOPPED mid-run: the host went under memory pressure while this build "
-            f"ran ({why}). Nothing was recorded; re-run it when the host is quieter.",
+            f"ran ({why}). {BUILD_NOT_FINISHED[phase_name]}",
             file=sys.stderr,
         )
+        from synapt.recall.build_deferrals import record_stop
+        record_stop(data_dir, why, saved=kept, rescrub=rescrub)
+        if progress:
+            progress(phase_name)
         return None
     finally:
         _release_build_lock(lock_fd)
@@ -1021,6 +1080,7 @@ def _archive_and_build_locked(
     progress: Callable[[str], None] | None = None,
     source_dir: Path | None = None,
     skip_clustering: bool = False,
+    on_saved: Callable[[], None] | None = None,
 ) -> TranscriptIndex | None:
     """Inner build logic — caller must hold the build lock.
 
@@ -1034,6 +1094,7 @@ def _archive_and_build_locked(
     (this change's R2 (Atlas)).
 
     *skip_clustering*: see _archive_and_build's docstring (recall#435).
+    *on_saved*: called once the new index is live, before the steps that follow it.
     """
     import time as _time
 
@@ -1111,6 +1172,7 @@ def _archive_and_build_locked(
     # "changed" costs one unnecessary build, while a wrong "unchanged" leaves
     # real content unindexed and prints a reassuring line about it.
     from synapt.recall.build_delta import (
+        MANIFEST_KEY as SIGNATURE_KEY,
         compute_input_signature,
         is_noop,
         signature_from_manifest,
@@ -1207,6 +1269,13 @@ def _archive_and_build_locked(
     skipped_oversize: list[dict] = []
     skipped_lines: list[dict] = []
     config_warnings: list[str] = []
+    # Each file's stamp is taken BEFORE it is read. The next build skips a file whose stamp matches,
+    # so a stamp taken afterwards would cover words added since the read, and they would stay out.
+    stamps = [
+        (build_source, fp, fp.stat())
+        for build_source in build_sources
+        for fp in sorted(build_source.glob("*.jsonl"))
+    ]
     for build_source in build_sources:
         index = build_index(
             build_source,
@@ -1374,8 +1443,76 @@ def _archive_and_build_locked(
     final_index.skipped_oversize = skipped_oversize
     final_index.config_warnings = config_warnings
     final_index.skipped_lines = skipped_lines
-    final_index.save(index_dir)
+    # The old "nothing changed" mark goes before the save and comes back only at the very end, so a
+    # build that stops anywhere in between is never followed by one that says "Up to date".
+    db.delete_metadata(SIGNATURE_KEY)
+    try:
+        final_index.save(index_dir)
+    finally:
+        if on_saved and final_index.chunks_saved:
+            on_saved()
     logger.info("build: FTS5 save complete in %.1fs", _time.monotonic() - save_t0)
+
+    # The file list is saved HERE, as soon as the chunks are live, and not at the end: a build stopped
+    # in the later steps would otherwise read every finished file again. The compaction summaries go
+    # first, because their step reads the same list to decide which files it has already handled.
+    # Compaction handoffs get an explicit continuity-metadata projection, so
+    # SessionStart need not rely on their incidental ordinary-turn shape or
+    # reopen and scan a transcript.
+    compaction_indexed = True
+    try:
+        from synapt.recall.compaction import update_compaction_summary_index
+        update_compaction_summary_index(
+            build_sources,
+            project=project_dir,
+            previous_manifest=incremental_manifest,
+        )
+    except Exception as exc:
+        compaction_indexed = False
+        logger.warning("Compaction summary indexing failed: %s", exc)
+
+    # Store source file info in DB metadata
+    #
+    # Oversize-skipped files are EXCLUDED from source_files
+    # deliberately: this list is what the next incremental build's
+    # already_indexed stamp-match reads (core.py build_index), and a stamp
+    # match there means "unchanged since a successful parse" -- true for
+    # every entry here except an oversize file, which was never parsed at
+    # all. Including it would make it match its own stamp on the very next
+    # build and vanish into the ordinary "already indexed" skip path forever,
+    # indistinguishable from content that WAS successfully searched. Leaving
+    # it out means the ceiling check re-runs (one cheap stat) and re-reports
+    # it every build instead.
+    #
+    # A file with a SKIPPED LINE is not excluded the same way: its other
+    # lines DID parse successfully, so its stamp genuinely reflects what is
+    # in the index (minus the one line, which will be skipped again on the
+    # next build regardless of the stamp match). skipped_lines is threaded
+    # through as its own manifest key purely for visibility, not staleness.
+    oversize_names = {(s["dir"], s["name"]) for s in skipped_oversize}
+    source_files = []
+    for build_source, fp, st in stamps:
+        if (build_source.name, fp.name) in oversize_names:
+            continue
+        source_files.append({
+            "name": fp.name,
+            # Exact identity for sidecar projections such as compaction
+            # summaries. ``dir`` remains for the transcript parser's
+            # backwards-compatible incremental key.
+            "source_path": str(fp),
+            # The source dir scopes the name. This list is FLAT across every
+            # build source, so two worktrees archiving the same session name
+            # produce two entries that are indistinguishable without it, and
+            # a basename-keyed reader silently keeps only one of them.
+            "dir": build_source.name,
+            "mtime": st.st_mtime,
+            "size": st.st_size,
+        })
+    db.save_manifest({
+        "source_files": source_files,
+        "skipped_oversize": skipped_oversize,
+        "skipped_lines": skipped_lines,
+    })
 
     # Cluster chunks by topic similarity. recall#435: full-corpus, O(store
     # size) not O(what changed) -- skipped for the automatic, silent rebuild
@@ -1609,49 +1746,10 @@ def _archive_and_build_locked(
         except Exception as exc:
             logger.debug("Cross-session linking failed: %s", exc)
 
-    # Store source file info in DB metadata
-    #
-    # Oversize-skipped files are EXCLUDED from source_files
-    # deliberately: this list is what the next incremental build's
-    # already_indexed stamp-match reads (core.py build_index), and a stamp
-    # match there means "unchanged since a successful parse" -- true for
-    # every entry here except an oversize file, which was never parsed at
-    # all. Including it would make it match its own stamp on the very next
-    # build and vanish into the ordinary "already indexed" skip path forever,
-    # indistinguishable from content that WAS successfully searched. Leaving
-    # it out means the ceiling check re-runs (one cheap stat) and re-reports
-    # it every build instead.
-    #
-    # A file with a SKIPPED LINE is not excluded the same way: its other
-    # lines DID parse successfully, so its stamp genuinely reflects what is
-    # in the index (minus the one line, which will be skipped again on the
-    # next build regardless of the stamp match). skipped_lines is threaded
-    # through as its own manifest key purely for visibility, not staleness.
-    oversize_names = {(s["dir"], s["name"]) for s in skipped_oversize}
-    source_files = []
-    for build_source in build_sources:
-        for fp in sorted(build_source.glob("*.jsonl")):
-            if (build_source.name, fp.name) in oversize_names:
-                continue
-            st = fp.stat()
-            source_files.append({
-                "name": fp.name,
-                # Exact identity for sidecar projections such as compaction
-                # summaries. ``dir`` remains for the transcript parser's
-                # backwards-compatible incremental key.
-                "source_path": str(fp),
-                # The source dir scopes the name. This list is FLAT across every
-                # build source, so two worktrees archiving the same session name
-                # produce two entries that are indistinguishable without it, and
-                # a basename-keyed reader silently keeps only one of them.
-                "dir": build_source.name,
-                "mtime": st.st_mtime,
-                "size": st.st_size,
-            })
-    # Persist the signature alongside the file list so the NEXT run can tell
-    # "nothing changed" from "no idea". Written in the same call, because a
-    # manifest that has the file list but not the signature is a state where
-    # the no-op check silently never fires.
+    # Persist the signature so the NEXT run can tell "nothing changed" from "no
+    # idea". Written last and alone: the file list was saved right after the
+    # chunks, and a list without a signature is exactly what a stopped build must
+    # leave, since the next run then does the work instead of skipping it.
     # RECOMPUTED, not the pre-build value. The build MUTATES ONE OF ITS OWN
     # SIGNED INPUTS: it synthesizes auto-journal stubs, so the journal on disk
     # after a build differs from the journal it read. Storing the pre-build
@@ -1696,26 +1794,6 @@ def _archive_and_build_locked(
     # Its witness pins store resolution through the explicit env seam rather
     # than inferring it from cwd -- an earlier attempt inferred, was defeated by
     # its own inference, and was wrongly reported as blocked by test isolation.
-    # Compaction handoffs get an explicit continuity-metadata projection, so
-    # SessionStart need not rely on their incidental ordinary-turn shape or
-    # reopen and scan a transcript.
-    compaction_indexed = True
-    try:
-        from synapt.recall.compaction import update_compaction_summary_index
-        update_compaction_summary_index(
-            build_sources,
-            project=project_dir,
-            previous_manifest=incremental_manifest,
-        )
-    except Exception as exc:
-        compaction_indexed = False
-        logger.warning("Compaction summary indexing failed: %s", exc)
-
-    manifest_payload = {
-        "source_files": source_files,
-        "skipped_oversize": skipped_oversize,
-        "skipped_lines": skipped_lines,
-    }
     if skipped_oversize:
         total_skipped_bytes = sum(s["size"] for s in skipped_oversize)
         print(
@@ -1740,12 +1818,11 @@ def _archive_and_build_locked(
         ).digest == signature_at_read.digest
     )
     if inputs_stable and compaction_indexed:
-        manifest_payload.update(signature_to_manifest(signature_at_read))
+        db.save_manifest(signature_to_manifest(signature_at_read))
     elif not compaction_indexed:
         print("  Note: compaction summary indexing failed; next run will not skip")
     else:
         print("  Note: input changed during the build; next run will not skip")
-    db.save_manifest(manifest_payload)
 
     if progress:
         progress("finalizing")
@@ -1855,6 +1932,7 @@ def cmd_build(args: argparse.Namespace) -> None:
     use_emb = not args.no_embeddings
 
     # Re-scrub archives if requested
+    rescrubbed = False
     if getattr(args, "rescrub", False):
         from synapt.recall.scrub import scrub_jsonl as _rescrub_jsonl
 
@@ -1871,6 +1949,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         if total:
             print(f"[build] Re-scrubbed {total} archived transcript(s)")
             args.incremental = False  # Force full rebuild after rescrub
+            rescrubbed = True
 
     # Check for legacy index
     legacy = _check_legacy_index()
@@ -1915,6 +1994,7 @@ def cmd_build(args: argparse.Namespace) -> None:
     elif use_emb:
         print("[build] Computing embeddings (this may take a moment) ...")
 
+    phases: list[str] = []
     try:
         final_index = _archive_and_build(
             project,
@@ -1922,13 +2002,17 @@ def cmd_build(args: argparse.Namespace) -> None:
             use_embeddings=use_emb,
             incremental=args.incremental,
             chatgpt_archive=args.chatgpt_archive,
+            progress=phases.append,
+            rescrub=rescrubbed,
         )
     except CorruptRecallDBError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)
 
     if not final_index:
-        print("Error: no chunks found.", file=sys.stderr)
+        # A build that was stopped, or never got the lock, has already said so.
+        if not (phases and phases[-1] in BUILD_NOT_FINISHED):
+            print("Error: no chunks found.", file=sys.stderr)
         sys.exit(1)
 
     _wait_for_embeddings(final_index)
@@ -2966,18 +3050,32 @@ def cmd_rescrub(args: argparse.Namespace) -> None:
         _configure_codex_cwd_cache(project_index_dir(project))
         print("[rescrub] Rebuilding index from scrubbed transcripts ...")
         use_emb = not getattr(args, "no_embeddings", False)
+        phases: list[str] = []
         final_index = _archive_and_build(
             project,
             use_embeddings=use_emb,
             incremental=False,  # Full rebuild — must re-index everything
+            progress=phases.append,
+            rescrub=True,
         )
         if final_index:
             stats = final_index.stats()
             print(f"[rescrub] Done! {stats['chunk_count']} chunks, {stats['session_count']} sessions")
+        elif phases and phases[-1] in BUILD_NOT_FINISHED:
+            words = BUILD_NOT_FINISHED[phases[-1]]
+            if phases[-1] in ("stopped_before_save", "lock_timeout") and _has_saved_chunks(project_index_dir(project)):
+                # An ordinary build keeps the text the index already holds for a turn, so it is no way out here.
+                when = "the other build has ended" if phases[-1] == "lock_timeout" else "more memory is free"
+                words = (
+                    "The archived files are scrubbed, but the index still holds the old text. Run `synapt recall "
+                    f"rescrub` again when {when}; `synapt recall build` keeps the old text."
+                )
+            print(f"[rescrub] Warning: the rebuild did not finish. {words}", file=sys.stderr)
         else:
             print("[rescrub] Warning: rebuild produced no chunks", file=sys.stderr)
     else:
-        print("[rescrub] Skipping rebuild (--no-rebuild). Run 'synapt recall build' manually.")
+        print("[rescrub] Skipping rebuild (--no-rebuild). The index still holds the old text until you run "
+              "'synapt recall rescrub' without this flag; 'synapt recall build' keeps it.")
 
 
 def _sync_after_rebuild(project: Path) -> None:
@@ -5126,9 +5224,11 @@ def cmd_setup(args: argparse.Namespace) -> None:
         elif use_emb:
             print("  Computing embeddings ...")
 
+        phases: list[str] = []
         final_index = _archive_and_build(
             project,
             use_embeddings=use_emb,
+            progress=phases.append,
         )
 
         if final_index:
@@ -5139,6 +5239,8 @@ def cmd_setup(args: argparse.Namespace) -> None:
             if stats.get("date_range"):
                 dr = stats["date_range"]
                 print(f"  Date range: {dr['earliest'][:10]} to {dr['latest'][:10]}")
+        elif phases and phases[-1] in BUILD_NOT_FINISHED:
+            print(f"  The build did not finish. {BUILD_NOT_FINISHED[phases[-1]]}")
         else:
             print(f"  No chunks parsed from transcripts. Index not built.")
     print()

@@ -345,11 +345,29 @@ def rebuild_and_publish(
     starved by a stream of competing publishes, rather than retrying
     forever.
 
+    A stop (memory pressure, Ctrl-C) or an error removes the part copy it
+    interrupts: no reader can see it, and each one is the size of the store.
+
     On a successful publish, also garbage-collects every generation
     except the new CURRENT and the one it superseded (see
     ``gc_old_generations``) -- a full rebuild every session start must
     not accumulate one full-size generation per rebuild forever.
     """
+    part: dict = {}
+    try:
+        return _rebuild_and_publish(index_dir, chunks, max_retries, part)
+    except BaseException:
+        # Asked of CURRENT and not of a flag: the stop can land just after the switch, and then this
+        # copy is the live one.
+        if part and read_current_generation(index_dir) != part["name"]:
+            if part.get("db") is not None:
+                part["db"].close()  # Windows cannot delete an open file
+            shutil.rmtree(generation_dir(index_dir, part["name"]), ignore_errors=True)
+        raise
+
+
+def _rebuild_and_publish(index_dir: Path, chunks: list, max_retries: int, part: dict) -> str:
+    """The body of ``rebuild_and_publish``; *part* names the copy being written, for its cleanup."""
     from synapt.recall.sharding import (
         SHARD_CHUNK_THRESHOLD,
         list_shards,
@@ -365,6 +383,7 @@ def rebuild_and_publish(
         parent = read_current_generation(index_dir)
         new_name = new_generation_name()
         gen_path = generation_dir(index_dir, new_name)
+        part.update(name=new_name, db=None)
         gen_path.mkdir(parents=True, exist_ok=False)
 
         # The new shards start empty, so the vectors of unchanged chunks come from the shards being replaced.
@@ -386,7 +405,7 @@ def rebuild_and_publish(
         for offset in range(0, len(sorted_chunks), SHARD_CHUNK_THRESHOLD):
             batch = sorted_chunks[offset:offset + SHARD_CHUNK_THRESHOLD]
             shard_path = gen_path / shard_name_for_index(shard_idx)
-            shard_db = RecallDB(shard_path)
+            shard_db = part["db"] = RecallDB(shard_path)
             lost += shard_db.save_chunks(batch, carried=carried)
             # Force everything out of the WAL into the main file before
             # closing: RecallDB.close() does not checkpoint on its own,
