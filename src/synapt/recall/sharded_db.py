@@ -1166,6 +1166,10 @@ class ShardedRecallDB:
             return any(db.has_embeddings() for db in self._data_dbs)
         return self._index.has_embeddings()
 
+    def base_chunk_count(self) -> int:
+        """How many stored chunks can carry an embedding: every base row, hidden ones too, and no side-table row."""
+        return sum(db.chunk_count() for db in self._data_dbs) if self._data_dbs else self._index.chunk_count()
+
     def embedded_chunk_count(self) -> int:
         """How many chunks carry a stored embedding, summed over the chunk-bearing databases."""
         if self._data_dbs:

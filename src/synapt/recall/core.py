@@ -1538,7 +1538,7 @@ class TranscriptIndex:
         building_elsewhere = bool(use_embeddings and self._db is not None and self._building_elsewhere())
         if building_elsewhere:
             self._embedding_status = "building"
-            self._embedding_progress = (self._db.embedded_chunk_count(), len(self._idx_to_rowid))
+            self._embedding_progress = (self._db.embedded_chunk_count(), len(self._base_positions()))
             self._embedding_reason = (
                 "Chunk embeddings are being built by another process; "
                 "search is keyword-only for this session until it finishes."

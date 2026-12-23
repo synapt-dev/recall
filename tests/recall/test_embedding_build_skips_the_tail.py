@@ -107,3 +107,63 @@ def test_a_vector_for_a_side_table_row_is_not_written(tmp_path, shards):
         assert db.embedded_chunk_count() == 0
     finally:
         db.close()
+
+
+def test_a_build_started_by_a_save_leaves_the_side_table_out(tmp_path):
+    """`synapt build` makes the index before it saves the chunks, so the save starts the first vector build."""
+    db = ShardedRecallDB.open(_store(tmp_path, 0))
+    provider = _Provider()
+    with patch(_PROVIDER, return_value=provider):
+        index = TranscriptIndex([_chunk("base1", 0), _chunk("base1", 1)], use_embeddings=True, cache_dir=tmp_path, db=db)
+        assert getattr(index, "_embedding_build_thread", None) is None  # control: nothing stored yet, nothing started
+        index.save(tmp_path)
+        index._embedding_build_thread.join(30)
+        assert not index._embedding_build_thread.is_alive()
+    assert len(provider.texts) == 2 and not [t for t in provider.texts if "tail" in t]
+    assert index._embedding_progress == (2, 2)
+    db.close()
+
+
+@pytest.mark.parametrize("elsewhere", [True, False])
+def test_the_progress_counts_the_base_from_the_first_moment(tmp_path, elsewhere):
+    _store(tmp_path, 2)
+    if elsewhere:
+        db = ShardedRecallDB.open(tmp_path)
+        assert db.claim_embedding_build("another process", 3600)
+        db.close()
+    with patch(_PROVIDER, return_value=_Provider()), \
+            patch.object(TranscriptIndex, "_start_embedding_thread", return_value=False) as start:
+        index = TranscriptIndex.load(tmp_path, use_embeddings=True)
+    assert start.called is not elsewhere  # control: the case is the one it says
+    assert index._embedding_status == "building"
+    assert index._embedding_progress == (0, 4)
+
+
+@pytest.mark.parametrize("shards, built, line", [
+    (2, True, "Embeddings: 4 of 4 chunks; 2 newer ones get theirs after the next build"),
+    (2, False, "Embeddings: not built (0 of 4 chunks; 2 newer ones get theirs after the next build); search is"),
+    (0, False, "Embeddings: none yet; 2 newer ones get theirs after the next build"),
+])
+def test_the_stats_line_counts_the_chunks_that_can_hold_a_vector(tmp_path, monkeypatch, shards, built, line):
+    from synapt.recall import server
+
+    _store(tmp_path, shards)
+    if built:
+        _start(tmp_path)
+    monkeypatch.setattr(server, "project_index_dir", lambda *a, **k: tmp_path)
+    with patch(_PROVIDER, return_value=None):
+        said = server.recall_stats()
+    assert f"Chunks: {2 * shards + 2}\n" in said  # control: the count of chunks still holds the side table
+    assert [row for row in said.splitlines() if row.startswith(line)], said
+
+
+def test_the_stats_line_names_the_newer_ones_while_a_build_runs(tmp_path, monkeypatch):
+    from synapt.recall import server
+
+    db = ShardedRecallDB.open(_store(tmp_path, 2))
+    assert db.claim_embedding_build("another process", 3600)
+    db.close()
+    monkeypatch.setattr(server, "project_index_dir", lambda *a, **k: tmp_path)
+    with patch(_PROVIDER, return_value=None):
+        said = server.recall_stats()
+    assert "Embeddings: building, 0 of 4 chunks; 2 newer ones get theirs after the next build" in said.splitlines(), said
