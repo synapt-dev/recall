@@ -14,6 +14,7 @@ Data flow:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import io
 import json
@@ -453,13 +454,18 @@ def _merge_knowledge_nodes(local_nodes: list[dict], imported_nodes: list[dict]) 
     return list(merged.values())
 
 
+def _is_empty(chunk) -> bool:
+    return not (chunk.user_text or chunk.assistant_text or chunk.tool_content)
+
+
 def _merge_chunks(local_chunks, imported_chunks):
-    """Merge transcript chunks by stable chunk ID."""
+    """Merge transcript chunks by stable chunk ID. The local chunk wins, unless it is empty and the other is not."""
     merged: dict[str, object] = {}
     for chunk in local_chunks:
         merged[chunk.id] = chunk
     for chunk in imported_chunks:
-        merged.setdefault(chunk.id, chunk)
+        if chunk.id not in merged or (_is_empty(merged[chunk.id]) and not _is_empty(chunk)):
+            merged[chunk.id] = chunk
     chunks = list(merged.values())
     chunks.sort(key=lambda c: (c.timestamp, c.session_id, c.turn_index, c.id))
     return chunks
@@ -513,8 +519,12 @@ def _manifest_from_chunks(chunks: list, extra_manifests: list[dict]) -> dict:
     return result
 
 
-def _load_index_state(index_dir: Path) -> tuple[list, dict, list[dict], list[dict]]:
-    """Load chunks, manifest, knowledge, and pending contradictions from *index_dir*."""
+def _load_index_state(index_dir: Path, *, with_text: bool) -> tuple[list, dict, list[dict], list[dict]]:
+    """Load chunks, manifest, knowledge, and pending contradictions from *index_dir*.
+
+    A loaded index holds its chunks without their text until something asks for it. Pass with_text=True when the
+    chunks are saved again: it is read here, before the store closes.
+    """
     if not _has_index(index_dir):
         return [], {}, [], []
 
@@ -526,7 +536,14 @@ def _load_index_state(index_dir: Path) -> tuple[list, dict, list[dict], list[dic
         manifest = db.load_manifest() if db else {}
         knowledge = db.load_knowledge_nodes(status=None) if db else []
         pending = db.list_pending_contradictions() if db else []
-        return index.chunks, manifest, knowledge, pending
+        chunks = headers = list(index.chunks)
+        if with_text:
+            chunks = index._materialize_all_chunks()
+            # A chunk that was not read is still its header: the same object, with no text and no transcript path.
+            unread = [c for c, h in zip(chunks, headers) if c is h and _is_empty(c) and not c.transcript_path]
+            if index._lazy_chunks and unread:
+                raise RuntimeError(f"some chunks in {index_dir} could not be read. Nothing was changed.")
+        return chunks, manifest, knowledge, pending
     finally:
         if index._db is not None:
             index._db.close()
@@ -541,8 +558,9 @@ def _rebuild_merged_index(
     from synapt.recall.core import TranscriptIndex
     from synapt.recall.storage import RecallDB
 
-    local_chunks, local_manifest, local_nodes, local_pending = _load_index_state(local_index_dir)
-    imported_chunks, imported_manifest, imported_nodes, imported_pending = _load_index_state(imported_index_dir)
+    local_chunks, local_manifest, local_nodes, local_pending = _load_index_state(local_index_dir, with_text=True)
+    imported_chunks, imported_manifest, imported_nodes, imported_pending = _load_index_state(
+        imported_index_dir, with_text=True)
 
     merged_chunks = _merge_chunks(local_chunks, imported_chunks)
     merged_nodes = _merge_knowledge_nodes(local_nodes, imported_nodes)
@@ -591,16 +609,29 @@ def _rebuild_merged_index(
 
 
 def store_holds_data(store: Path) -> bool:
-    """True when *store* has any file besides locks, logs, settings and sync state."""
+    """True when *store* has any file besides locks, logs, settings and sync state. A linked folder counts as data."""
     if not store.is_dir():
         return False
     for path in store.rglob("*"):
         rel = path.relative_to(store)
-        if path.is_dir() or rel.parts[0].endswith(".lock.waiting") or path.name.endswith((".lock", ".log")):
+        if path.is_dir() and not path.is_symlink():
+            continue
+        if rel.parts[0].endswith(".lock.waiting") or path.name.endswith((".lock", ".log")):
             continue
         if rel.as_posix() not in _LOCAL_FILES + ("hook-runs.jsonl", "build-deferrals.jsonl", "spawn_state.json"):
             return True
     return False
+
+
+def _take_build_lock(store: Path) -> int:
+    """The build lock of *store*, or RuntimeError when a build holds it."""
+    from synapt.recall.cli import _acquire_build_lock, _build_lock_busy_message
+
+    lock = _acquire_build_lock(store, timeout=0)
+    if lock is None:
+        raise RuntimeError(f"a build is using {store} ({_build_lock_busy_message(store)}). "
+                           "Nothing was changed. Try again when it ends.")
+    return lock
 
 
 def _swap_in_store(new_store: Path, store: Path) -> Path | None:
@@ -609,18 +640,13 @@ def _swap_in_store(new_store: Path, store: Path) -> Path | None:
     The copy is made beside the live store and swapped in by two renames, so a failed copy never touches the live
     one. A stop between the renames is repaired by ``core._repair_stopped_import``.
     """
-    from synapt.recall.cli import _acquire_build_lock, _build_lock_busy_message, _release_build_lock
+    from synapt.recall.cli import _release_build_lock
 
     stamp = f"{int(time.time())}-{secrets.token_hex(4)}"
     incoming = store.with_name(INCOMING_PREFIX + stamp)
     before = store.with_name(BEFORE_IMPORT_PREFIX + stamp)
     store.parent.mkdir(parents=True, exist_ok=True)
-    lock = None
-    if store.exists():
-        lock = _acquire_build_lock(store, timeout=0)
-        if lock is None:
-            raise RuntimeError(f"a build is using {store} ({_build_lock_busy_message(store)}). "
-                               "Nothing was changed. Try again when it ends.")
+    lock = _take_build_lock(store) if store.exists() else None
     try:
         shutil.copytree(new_store, incoming)
         if store.exists():
@@ -716,7 +742,7 @@ def import_recall_archive(
     archive_path = archive_path.expanduser().resolve()
     manifest = _load_archive_manifest(archive_path)
 
-    with tempfile.TemporaryDirectory(prefix="synapt-recall-import-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="synapt-recall-import-") as tmp, contextlib.ExitStack() as at_end:
         extracted_dir = Path(tmp) / "archive"
         extracted_dir.mkdir(parents=True, exist_ok=True)
         settings_skipped = _safe_extract_archive(archive_path, extracted_dir)
@@ -747,7 +773,17 @@ def import_recall_archive(
             return summary
 
         # Merge mode
+        from synapt.recall.cli import _release_build_lock
+
         data_dir.mkdir(parents=True, exist_ok=True)
+        at_end.callback(_release_build_lock, _take_build_lock(data_dir))  # held to the end of the merge
+
+        # The index first: it reads every chunk of both stores, and refuses before anything is written.
+        merged_index_stats = _rebuild_merged_index(
+            data_dir / "index",
+            data_dir / "index",
+            extracted_dir / "index",
+        )
 
         # Merge per-worktree transcripts and journals
         imported_worktrees = extracted_dir / "worktrees"
@@ -786,14 +822,8 @@ def import_recall_archive(
         if imported_summaries.is_file() and not (data_dir / imported_summaries.name).exists():
             shutil.copy2(imported_summaries, data_dir / imported_summaries.name)
 
-        merged_index_stats = _rebuild_merged_index(
-            data_dir / "index",
-            data_dir / "index",
-            extracted_dir / "index",
-        )
-
         # Regenerate knowledge.jsonl from merged DB state if we have one.
-        merged_chunks, _manifest, merged_nodes, _pending = _load_index_state(data_dir / "index")
+        merged_chunks, _manifest, merged_nodes, _pending = _load_index_state(data_dir / "index", with_text=False)
         if merged_nodes:
             _write_knowledge_jsonl(merged_nodes, data_dir / "knowledge.jsonl")
 

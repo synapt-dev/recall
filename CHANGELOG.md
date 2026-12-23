@@ -25,6 +25,11 @@ All notable changes to synapt are documented here.
   keeps your earlier store beside the new one and prints its path, so it takes the
   room of both until you delete the earlier one. The `recall_import` tool does the
   same.
+- **`synapt recall import --merge` carries the full text of every chunk** from
+  both stores into the merged index. A chunk that holds no text in your store and
+  does in the archive takes the archive's, so merging an archive again fills in
+  what an earlier merge left empty. A merge is refused while a build is running,
+  as a replace is.
 
 ### Fixed
 
@@ -43,8 +48,8 @@ All notable changes to synapt are documented here.
   build is running, its thread keeps the old copy until it ends, so two are still
   held in that window.
 - `synapt recall export` and `import` carry a fixed list of known files. Settings
-  and sync state stay with the store they are in: an import never changes them,
-  and says so when the archive held some.
+  and sync state stay with the store they are in: an import never changes either,
+  and says so when the archive held settings.
 - `synapt recall import --path FOLDER` never writes to a store above that folder.
   When recall run there uses another store, the import is refused, nothing is
   changed, and both paths are printed.

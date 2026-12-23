@@ -460,6 +460,159 @@ def test_import_merge_unions_chunks_knowledge_journal_and_channels(tmp_path):
     assert reminder_ids == {"rem-local", "rem-imported"}
 
 
+def _chunk(word, turn=0, **more):
+    return TranscriptChunk(id=f"{word}:t{turn}", session_id=word, timestamp=f"2026-03-20T09:0{turn}:00+00:00",
+                           turn_index=turn, user_text=f"{word} asked", assistant_text=f"{word} answered", **more)
+
+
+def _store_of(project, chunks):
+    index_dir = project_index_dir(project)
+    index_dir.mkdir(parents=True)
+    db = RecallDB(index_dir / "recall.db")
+    try:
+        TranscriptIndex(chunks, use_embeddings=False, cache_dir=index_dir, db=db).save(index_dir)
+    finally:
+        db.close()
+    return index_dir
+
+
+def _add_tail(index_dir, chunk):
+    """Put *chunk* where a search between two builds keeps the newest turns."""
+    db = RecallDB(index_dir / "recall.db")
+    try:
+        db.replace_query_tail(source_key=chunk.id, session_id=chunk.session_id, rewind_offset=0, chunks=[chunk], cursor={
+            "transcript_path": chunk.transcript_path, "observed_complete_offset": 1, "rewind_offset": 0,
+            "rewind_turn_index": 0, "source_size": 1, "source_mtime_ns": 1, "observed_prefix_sha256": "",
+            "last_attempt_at": "", "last_success_at": ""})
+    finally:
+        db.close()
+
+
+def _found(project, word):
+    index = TranscriptIndex.load(project_index_dir(project), use_embeddings=False)
+    try:
+        return word in index.lookup(word)
+    finally:
+        index._db.close()
+
+
+def test_a_merge_keeps_every_field_of_every_chunk_from_both_sides(tmp_path):
+    """Local and imported chunks, the ones in the side table too, are the same after a merge and are found."""
+    local, other = tmp_path / "local", tmp_path / "other"
+    chunks = {w: _chunk(w, tools_used=["Edit"], files_touched=[f"{w}.py"], tool_content=f"{w} printed",
+                        transcript_path=f"{w}.jsonl", byte_offset=0, byte_length=9)
+              for w in ("harbour", "lantern", "meadow", "quarry")}
+    _add_tail(_store_of(local, [chunks["harbour"]]), chunks["meadow"])
+    _add_tail(_store_of(other, [chunks["lantern"]]), chunks["quarry"])
+    archive, _ = export_recall_archive(other, tmp_path / "a.synapt-archive")
+
+    assert import_recall_archive(local, archive, mode="merge")["chunk_count"] == 4
+
+    db = RecallDB(project_index_dir(local) / "recall.db")
+    try:
+        after = {c.session_id: c.to_dict() for c in db.load_chunks()}
+    finally:
+        db.close()
+    assert {w: c.to_dict() for w, c in chunks.items()} == after
+    assert [w for w in chunks if not _found(local, w)] == []
+
+
+def _chunks_in(project):
+    db = RecallDB(project_index_dir(project) / "recall.db")
+    try:
+        return {c.id: c.to_dict() for c in db.load_chunks()}
+    finally:
+        db.close()
+
+
+def test_a_merge_fills_an_empty_chunk_and_leaves_one_with_text(tmp_path):
+    local, other = tmp_path / "local", tmp_path / "other"
+    whole = [_chunk(w, tools_used=["Edit"], tool_content=f"{w} printed", transcript_path=f"{w}.jsonl", byte_length=9)
+             for w in ("harbour", "lantern", "meadow")]
+    mine = [TranscriptChunk(id=c.id, session_id=c.session_id, timestamp=c.timestamp, turn_index=c.turn_index,
+                            user_text=said, assistant_text="", tool_content=tool)
+            for c, said, tool in zip(whole, ("", "", "my own words"), ("", "only a tool", ""))]
+    _store_of(local, mine)
+    _store_of(other, whole)
+    before = _chunks_in(local)
+    archive, _ = export_recall_archive(other, tmp_path / "a.synapt-archive")
+
+    import_recall_archive(local, archive, mode="merge")
+
+    after = _chunks_in(local)
+    assert after["harbour:t0"] == _chunks_in(other)["harbour:t0"] and _found(local, "harbour")
+    assert [after[i] for i in ("lantern:t0", "meadow:t0")] == [before[i] for i in ("lantern:t0", "meadow:t0")]
+
+
+def test_a_merge_takes_a_newest_turn_that_holds_no_text(tmp_path):
+    local, archive = tmp_path / "local", _archive_with(tmp_path, {})
+    empty = TranscriptChunk(id="harbour:t1", session_id="harbour", timestamp="2026-03-20T09:01:00+00:00", turn_index=1,
+                            user_text="", assistant_text="", tools_used=["Edit"], transcript_path="harbour.jsonl")
+    _add_tail(_store_of(local, [_chunk("harbour")]), empty)
+
+    import_recall_archive(local, archive, mode="merge")
+
+    assert _chunks_in(local)["harbour:t1"]["tools_used"] == ["Edit"]
+
+
+@pytest.mark.parametrize("side", ["local", "other"])
+def test_a_merge_refuses_when_a_chunk_cannot_be_read(tmp_path, monkeypatch, side):
+    local, archive = tmp_path / "local", _archive_with(tmp_path, {})  # the archive holds journals and channels too
+    _store_of(local, [_chunk("harbour"), _chunk("lantern")])
+    store, real = local / ".synapt" / "recall", RecallDB.load_chunks_by_rowids
+    was, lost = _files(store), {"local": "lantern:t0", "other": "sess-a:t0"}[side]
+    with monkeypatch.context() as m:
+        m.setattr(RecallDB, "load_chunks_by_rowids",
+                  lambda db, ids: {r: c for r, c in real(db, ids).items() if c.id != lost})
+        with pytest.raises(RuntimeError, match="could not be read. Nothing was changed"):
+            import_recall_archive(local, archive, mode="merge")
+    assert _files(store) == was
+    import_recall_archive(local, archive, mode="merge")  # control: it works when every chunk is read
+
+
+def _said(project):
+    """What each turn in the store says, without the journal entries a build adds."""
+    index = TranscriptIndex.load(project_index_dir(project), use_embeddings=False)
+    try:
+        return sorted((c.session_id, c.user_text, c.assistant_text) for c in index._materialize_all_chunks()
+                      if c.turn_index >= 0)
+    finally:
+        index._db.close()
+
+
+@pytest.mark.parametrize("incremental", [True, False], ids=["a normal build", "a full build"])
+def test_a_build_after_a_merge_keeps_the_text_of_both_sides(tmp_path, monkeypatch, incremental):
+    from synapt.recall.cli import _archive_and_build_locked
+
+    monkeypatch.delenv("SYNAPT_RECALL_ROOT", raising=False)
+    monkeypatch.delenv("GRIPSPACE_ROOT", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+
+    def build(project, word, incremental=True):
+        source = tmp_path / f"from-{word}"
+        source.mkdir(exist_ok=True)
+        said = [{"type": role, "uuid": f"{word}-{role}", "sessionId": word, "timestamp": "2026-03-20T09:00:00.000Z",
+                 "message": {"role": role, "content": [{"type": "text", "text": f"{word} {role}"}]}}
+                for role in ("user", "assistant")]
+        path = source / f"{word}.jsonl"
+        if not path.exists():
+            path.write_text("".join(json.dumps(line) + "\n" for line in said))
+        project.mkdir(exist_ok=True)
+        monkeypatch.chdir(project)
+        _archive_and_build_locked(
+            project, [source], use_embeddings=False, incremental=incremental, chatgpt_archive=None)
+
+    local, other = tmp_path / "local", tmp_path / "other"
+    build(local, "harbour")
+    build(other, "lantern")
+    both = _said(local) + _said(other)
+    assert both == [(w, f"{w} user", f"{w} assistant") for w in ("harbour", "lantern")]  # control
+    archive, _ = export_recall_archive(other, tmp_path / "a.synapt-archive")
+    import_recall_archive(local, archive, mode="merge")
+    build(local, "harbour", incremental)
+    assert _said(local) == both
+
+
 # ---------------------------------------------------------------------------
 # Tests: sync config
 # ---------------------------------------------------------------------------
@@ -1391,8 +1544,9 @@ def test_a_refusal_note_that_cannot_be_deleted_does_not_stop_the_sync(tmp_path):
 
 
 def _files(folder):
+    """Every file and its bytes, without the locks and SQLite's scratch file, which a read may write again."""
     return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*")
-            if p.is_file() and not p.name.endswith(".lock")}
+            if p.is_file() and not p.name.endswith((".lock", "-shm"))}
 
 
 def _beside(store):
@@ -1491,7 +1645,9 @@ def test_an_import_stopped_between_the_renames_is_put_back(tmp_path, capsys, bef
     _stopped(store, before=before)
     assert project_data_dir(dest) == store
     assert _files(store) == was
-    assert "Your earlier store is back" in capsys.readouterr().err
+    said = capsys.readouterr().err
+    assert f"Your earlier store is back at {store}." in said
+    assert f"What the import had copied is at {store.parent / 'recall.incoming-1-a'}." in said
     project_data_dir(dest)
     assert capsys.readouterr().err == ""  # said once
 
@@ -1537,7 +1693,7 @@ def test_a_stopped_import_in_a_nested_store_is_not_walked_past(tmp_path, monkeyp
     assert _files(store) == was
 
 
-@pytest.mark.parametrize("holds", ["everything", "one transcript", "the old flat layout"])
+@pytest.mark.parametrize("holds", ["everything", "one transcript", "the old flat layout", "a linked index"])
 def test_import_with_no_mode_refuses_a_store_that_holds_data(tmp_path, monkeypatch, capsys, holds):
     from synapt.recall.cli import cmd_import
     from synapt.recall.server import recall_import
@@ -1545,6 +1701,15 @@ def test_import_with_no_mode_refuses_a_store_that_holds_data(tmp_path, monkeypat
     dest = tmp_path / "dest"
     if holds == "everything":
         dest, store = _full_dest(tmp_path)
+    elif holds == "a linked index":
+        store, elsewhere = dest / ".synapt" / "recall", tmp_path / "elsewhere"
+        store.mkdir(parents=True)
+        elsewhere.mkdir()
+        (elsewhere / "recall.db").write_text("on another disk")
+        try:
+            (store / "index").symlink_to(elsewhere, target_is_directory=True)
+        except OSError:
+            pytest.skip("this system does not let the test make a link")
     else:
         folder = "worktrees/dest/transcripts" if holds == "one transcript" else "transcripts"
         store = dest / ".synapt" / "recall"
@@ -1558,6 +1723,7 @@ def test_import_with_no_mode_refuses_a_store_that_holds_data(tmp_path, monkeypat
     for text in (capsys.readouterr().err, recall_import(str(archive))):
         assert "already holds data. Nothing was changed" in text and "--merge or --replace" in text
     assert _files(store) == was and _beside(store) == []
+    assert (store / "index").is_symlink() is (holds == "a linked index")
 
 
 @pytest.mark.parametrize("has", ["no store", "settings only"])
@@ -1574,7 +1740,8 @@ def test_import_with_no_mode_fills_a_store_without_data(tmp_path, has):
     assert _beside(store) == []
 
 
-def test_replace_refuses_while_a_build_holds_the_lock(tmp_path):
+@pytest.mark.parametrize("mode", ["replace", "merge"])
+def test_import_refuses_while_a_build_holds_the_lock(tmp_path, mode):
     from synapt.recall.cli import _acquire_build_lock, _release_build_lock
 
     dest, store = _full_dest(tmp_path)
@@ -1582,11 +1749,30 @@ def test_replace_refuses_while_a_build_holds_the_lock(tmp_path):
     lock = _acquire_build_lock(store, timeout=0)
     try:
         with pytest.raises(RuntimeError, match="a build is using"):
-            import_recall_archive(dest, archive, mode="replace")
+            import_recall_archive(dest, archive, mode=mode)
     finally:
         _release_build_lock(lock)
     assert _files(store) == was and _beside(store) == []
-    import_recall_archive(dest, archive, mode="replace")  # control: it works once the lock is free
+    import_recall_archive(dest, archive, mode=mode)  # control: it works once the lock is free
+
+
+def test_a_merge_holds_the_build_lock_while_it_writes_and_lets_it_go(tmp_path, monkeypatch):
+    from synapt.recall import archive as mod
+    from synapt.recall.cli import _acquire_build_lock, _release_build_lock
+
+    dest, store = _full_dest(tmp_path)
+    archive, held, real = _archive_with(tmp_path, {}), [], mod._write_knowledge_jsonl
+
+    def last_write(*a):
+        held.append(_acquire_build_lock(store, timeout=0))
+        return real(*a)
+
+    monkeypatch.setattr(mod, "_write_knowledge_jsonl", last_write)
+    import_recall_archive(dest, archive, mode="merge")
+    assert held == [None]
+    lock = _acquire_build_lock(store, timeout=0)
+    assert lock is not None
+    _release_build_lock(lock)
 
 
 def _folder_below_another_store(tmp_path, kind):
