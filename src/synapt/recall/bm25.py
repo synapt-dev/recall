@@ -109,6 +109,26 @@ def _tokenize(text: str) -> List[str]:
     return result
 
 
+def _search_tokens(text: str) -> List[str]:
+    """``_tokenize`` for matching a query with a text: the full stop that ends a sentence is no part of the word."""
+    return _tokenize(re.sub(r"\.+(?![a-zA-Z0-9_.])", " ", text))
+
+
+def _word_forms(word: str) -> str:
+    """The FTS5 group for *word* and for it at the end of a sentence: ``("release" OR "release." OR "releases.")``
+
+    The search tables keep a full stop as part of the word before it, and do not cut such a word to
+    its root, so the plain plural, or the singular of one, is named too.
+    """
+    ends = [word]
+    if word.isalpha():
+        if not word.endswith("s"):
+            ends.append(word + "s")
+        elif not word.endswith("ss") and len(word) > 3:
+            ends.append(word[:-1])
+    return "(" + " OR ".join([f'"{word}"', *(f'"{end}."' for end in ends)]) + ")"
+
+
 class BM25:
     """Lightweight BM25 index."""
 

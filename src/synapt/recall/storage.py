@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from synapt.recall.bm25 import _word_forms
 from synapt.recall.progress import ProgressLog, note, phase
 
 if TYPE_CHECKING:
@@ -834,6 +835,34 @@ def _escape_fts_query(query: str, use_or: bool = False) -> str:
         return ""
     joiner = " OR " if use_or else " "
     return joiner.join(tokens)
+
+
+def _sentence_end_rows(run, query: str, limit: int, use_or: bool = False) -> list[tuple]:
+    """What *query* finds only with a word at the end of a sentence, best first; no row its own search finds.
+
+    *run(expression, limit)* searches one table. As in the search itself, any word will do when no row holds them all.
+    """
+    words = [t.strip('"').rstrip(".") for t in _escape_fts_tokens(query)]
+    groups = [_word_forms(w) for w in words if len(w) > 1 and w not in _FTS_STOP_WORDS]
+    if not groups or limit < 1:
+        return []
+    for any_word in ((True,) if use_or or len(groups) == 1 else (False, True)):
+        plain = _escape_fts_query(query, use_or=any_word)
+        rows = run(f"({(' OR ' if any_word else ' AND ').join(groups)}) NOT ({plain})", limit)
+        if rows or (not any_word and run(plain, 1)):
+            return rows
+    return []
+
+
+def _placed_after(rows: list[tuple], more: list[tuple]) -> list[tuple]:
+    """*rows*, then *more* in its own order, scored below the lowest of *rows* so that a later sort keeps them there."""
+    shown = {key for key, _ in rows}
+    more = [row for row in more if row[0] not in shown]
+    if not rows or not more:
+        return [*rows, *more]
+    floor, top = min(s for _, s in rows), max(s for _, s in more)
+    # age can take a very old line's score down to exactly zero
+    return [*rows, *((key, floor * s / (s + top) if s else 0.0) for key, s in more)]
 
 
 def _build_entity_anchored_query(
@@ -3583,11 +3612,14 @@ class RecallDB:
         query: str,
         limit: int = 20,
         include_historical: bool = False,
+        sentence_ends: bool = True,
     ) -> list[tuple[int, float]]:
         """Full-text search over knowledge nodes via FTS5.
 
         Returns list of (rowid, score) sorted by relevance.
         If include_historical is True, also returns contradicted/superseded nodes.
+        While there is room, nodes that hold a word only at the end of a sentence come after the others;
+        sentence_ends=False leaves them out.
         """
         fts_query = _escape_fts_query(query)
         if not fts_query:
@@ -3610,7 +3642,11 @@ class RecallDB:
             fts_or = _escape_fts_query(query, use_or=True)
             rows = self._conn.execute(sql, (fts_or, limit)).fetchall()
 
-        return [(r[0], r[1]) for r in rows]
+        hits = [(r[0], r[1]) for r in rows]
+        if not sentence_ends:
+            return hits
+        more = _sentence_end_rows(lambda q, n: self._conn.execute(sql, (q, n)).fetchall(), query, limit - len(rows))
+        return _placed_after(hits, [(r[0], r[1]) for r in more])
 
     def knowledge_lineage(self, lineage_id: str) -> list[dict]:
         """Load all knowledge nodes sharing a lineage, ordered by version."""
@@ -4678,27 +4714,35 @@ class RecallDB:
         query: str,
         limit: int = 20,
         include_archived: bool = False,
+        sentence_ends: bool = True,
     ) -> list[tuple[str, float]]:
         """Search clusters via FTS5 on topic + search_text.
 
         Returns list of (cluster_id, score) sorted by relevance.
         If include_archived is True, also returns archived clusters.
+        With *sentence_ends* off, only what the plain search finds.
         """
         escaped = _escape_fts_query(query, use_or=True)
         if not escaped:
             return []
         try:
             status_clause = "" if include_archived else "AND c.status = 'active' "
-            rows = self._conn.execute(
+            sql = (
                 "SELECT c.cluster_id, bm25(clusters_fts, 2.0, 1.0) as score "
                 "FROM clusters_fts "
                 "JOIN clusters c ON c.id = clusters_fts.rowid "
                 f"WHERE clusters_fts MATCH ? {status_clause}"
                 "AND c.cluster_type != 'timeline' "
-                "ORDER BY score ASC LIMIT ?",
-                (escaped, limit),
-            ).fetchall()
-            return [(r["cluster_id"], -r["score"]) for r in rows]
+                "ORDER BY score ASC LIMIT ?"
+            )
+
+            def run(expression: str, n: int) -> list[tuple]:
+                return [(r["cluster_id"], -r["score"]) for r in self._conn.execute(sql, (expression, n))]
+
+            rows = run(escaped, limit)
+            if not sentence_ends:
+                return rows
+            return _placed_after(rows, _sentence_end_rows(run, query, limit - len(rows), use_or=True))
         except Exception:
             return []
 

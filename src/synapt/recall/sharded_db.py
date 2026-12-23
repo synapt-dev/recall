@@ -301,8 +301,8 @@ class ShardedRecallDB:
         self._index.upsert_knowledge_node(node)
 
     def knowledge_fts_search(self, query: str, limit: int = 20,
-                             include_historical: bool = False) -> list[tuple]:
-        return self._index.knowledge_fts_search(query, limit, include_historical)
+                             include_historical: bool = False, sentence_ends: bool = True) -> list[tuple]:
+        return self._index.knowledge_fts_search(query, limit, include_historical, sentence_ends)
 
     def knowledge_by_rowid(self, rowids: list[int]) -> dict[int, dict]:
         return self._index.knowledge_by_rowid(rowids)

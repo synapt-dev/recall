@@ -3117,7 +3117,8 @@ def _handle_flag(
     # Search for matching knowledge nodes via FTS
     search_text = effective_claim or effective_content
     try:
-        fts_results = index._db.knowledge_fts_search(search_text, limit=3)
+        # The claim is flagged against the first match, so a match by the end of a sentence alone is not enough
+        fts_results = index._db.knowledge_fts_search(search_text, limit=3, sentence_ends=False)
         if fts_results:
             rowids = [r[0] for r in fts_results]
             node_map = index._db.knowledge_by_rowid(rowids)
