@@ -25,6 +25,10 @@ All notable changes to synapt are documented here.
   keeps your earlier store beside the new one and prints its path, so it takes the
   room of both until you delete the earlier one. The `recall_import` tool does the
   same.
+- **`synapt recall import --merge` carries the full text of every chunk** from
+  both stores into the merged index. A chunk that holds no text in your store and
+  does in the archive takes the archive's, so merging an archive again fills in
+  what an earlier merge left empty.
 
 ### Fixed
 
