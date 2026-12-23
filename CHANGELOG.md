@@ -237,6 +237,11 @@ excludes this changelog entry.
   the empty WAL its own load creates, made the next call reload the whole index,
   which took 9 to 50 seconds on a 275,000-chunk index. A change by another
   writer still reloads. (#1298, #1306)
+- **A channel read no longer marks messages as read without a word.** With more
+  than 20 unread, `recall_channel(action="unread")` showed the newest 20 and marked
+  all of them read. It now says first how many older ones it left out, and which
+  read shows them. A plain read moves the mark only when it showed every unread
+  message, so one with a small `limit`, a `msg_type` or a `since` leaves it.
 - **A channel post that landed reports success.** When the state store was
   locked after the post was written, the post came back as `database is locked`
   and callers posted again. It now returns its id with a note that channel state
