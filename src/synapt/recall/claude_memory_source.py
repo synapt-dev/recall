@@ -96,7 +96,7 @@ def admit_and_index_claude_memory(
     if not memory_dir.is_dir():
         return None
 
-    db_path = project_data_dir(gripspace_root) / "source_index" / "claude_memory.db"
+    db_path = project_data_dir(project_dir) / "source_index" / "claude_memory.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
     def open_store() -> sqlite3.Connection:

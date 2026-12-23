@@ -23,6 +23,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -5595,6 +5596,51 @@ def _is_initialized_store(recall_dir: Path) -> bool:
     return False
 
 
+BEFORE_IMPORT_PREFIX = "recall.before-import-"
+INCOMING_PREFIX = "recall.incoming-"
+
+
+def _import_leftovers(store: Path) -> tuple[dict[str, Path], dict[str, Path]]:
+    """The earlier stores and the incoming copies beside *store*, each keyed by the stamp in its name."""
+    def by_stamp(prefix: str) -> dict[str, Path]:
+        return {p.name[len(prefix):]: p for p in sorted(store.parent.glob(prefix + "*")) if p.is_dir()}
+    return by_stamp(BEFORE_IMPORT_PREFIX), by_stamp(INCOMING_PREFIX)
+
+
+def _import_stopped_midway(store: Path) -> bool:
+    """True when *store* is missing and an earlier store sits beside an incoming copy."""
+    if store.exists():
+        return False
+    before, incoming = _import_leftovers(store)
+    return bool(before and incoming)
+
+
+def _repair_stopped_import(store: Path) -> None:
+    """Put the earlier store back when a replace import stopped between its two renames.
+
+    Only a pair with one stamp says so. An earlier store alone is a finished import whose new store was removed
+    later, maybe on purpose, so it is left where it is. Anything else is refused, never answered with an empty store.
+    """
+    before, incoming = _import_leftovers(store)
+    if not before or not incoming:
+        return
+    pairs = before.keys() & incoming.keys()
+    if len(pairs) != 1:
+        raise ValueError(
+            f"No recall store at {store}. Earlier stores: {', '.join(map(str, before.values()))}. "
+            f"Unfinished imports: {', '.join(map(str, incoming.values()))}. Nothing was changed. "
+            f"To go back to an earlier store, rename it to {store}. To start empty, move all of these away."
+        )
+    kept = before[pairs.pop()]
+    try:
+        kept.rename(store)
+    except OSError:
+        if not store.exists():
+            raise
+        return  # another process put it back first
+    print(f"synapt: an import stopped before it finished. Your earlier store is back at {store}.", file=sys.stderr)
+
+
 def _nearest_existing_store_root(path: Path, stop_at: Path | None = None) -> Path | None:
     """Walk up from *path* and return the NEAREST ancestor (including
     *path* itself) that already has an initialized ``.synapt/recall``
@@ -5631,7 +5677,8 @@ def _nearest_existing_store_root(path: Path, stop_at: Path | None = None) -> Pat
     limit = stop_at.resolve() if stop_at is not None else home
     current = path.resolve()
     while True:
-        if _is_initialized_store(current / ".synapt" / "recall"):
+        store = current / ".synapt" / "recall"
+        if _is_initialized_store(store) or _import_stopped_midway(store):
             return current
         if current == limit or current == home or current == current.parent:
             return None
@@ -6217,6 +6264,46 @@ def describe_root_source(project_dir: Path | None = None) -> str:
     return _resolve_root_and_source(project_dir)[1]
 
 
+def _root_around(root: Path, *, nearest_store: bool) -> Path | None:
+    """The root whose store recall uses from *root*, or None when nothing around it says so."""
+    # Priority 1: git worktree → resolve to main worktree root
+    main_root = _git_main_worktree_root(root)
+    boundary = main_root
+
+    # Priority 2: GitGrip gripspace → resolve to gripspace root
+    # If CWD (or resolved root) is inside a gripspace, prefer the
+    # gripspace root so all constituent repos share one recall index.
+    grip_root = _find_gripspace_root(boundary if boundary is not None else root)
+    if grip_root is not None:
+        boundary = grip_root
+
+    # Priority 0c (ambient only): an already-initialized store nested
+    # strictly between `root` and `boundary` (inclusive of both ends)
+    # wins over the boundary -- it is the more specific, already-
+    # established coordinate, and the walk-up must not skip past it to
+    # an enclosing desk's root. Bounded at `boundary` on purpose: a
+    # store existing further out, between the boundary and $HOME, is
+    # not nested under this project and must never hijack resolution --
+    # see _nearest_existing_store_root's docstring for the leaked-store
+    # incident that made this bound load-bearing rather than cosmetic.
+    # Skipped when project_data_dir was passed a project_dir: a deliberate
+    # root is the caller's own choice, same as its env-override suppression.
+    nearest_store_root = (
+        _nearest_existing_store_root(
+            root, stop_at=boundary if boundary is not None else root
+        )
+        if nearest_store
+        else None
+    )
+    return nearest_store_root if nearest_store_root is not None else boundary
+
+
+def store_used_from(folder: Path) -> Path:
+    """The store recall uses when run in *folder* with no root set. Only looks; nothing is made or moved."""
+    folder = folder.resolve()
+    return (_root_around(folder, nearest_store=True) or folder) / ".synapt" / "recall"
+
+
 def project_data_dir(project_dir: Path | None = None) -> Path:
     """Return the root synapt recall data directory.
 
@@ -6261,40 +6348,9 @@ def project_data_dir(project_dir: Path | None = None) -> Path:
     else:
         root = (project_dir or Path.cwd()).resolve()
 
-        # Priority 1: git worktree → resolve to main worktree root
-        main_root = _git_main_worktree_root(root)
-        boundary = main_root
-
-        # Priority 2: GitGrip gripspace → resolve to gripspace root
-        # If CWD (or resolved root) is inside a gripspace, prefer the
-        # gripspace root so all constituent repos share one recall index.
-        grip_root = _find_gripspace_root(boundary if boundary is not None else root)
-        if grip_root is not None:
-            boundary = grip_root
-
-        # Priority 0c (ambient only): an already-initialized store nested
-        # strictly between `root` and `boundary` (inclusive of both ends)
-        # wins over the boundary -- it is the more specific, already-
-        # established coordinate, and the walk-up must not skip past it to
-        # an enclosing desk's root. Bounded at `boundary` on purpose: a
-        # store existing further out, between the boundary and $HOME, is
-        # not nested under this project and must never hijack resolution --
-        # see _nearest_existing_store_root's docstring for the leaked-store
-        # incident that made this bound load-bearing rather than cosmetic.
-        # Skipped when project_dir was explicitly passed: a deliberate root
-        # is the caller's own choice, same as the env-override suppression
-        # above.
-        nearest_store_root = (
-            _nearest_existing_store_root(
-                root, stop_at=boundary if boundary is not None else root
-            )
-            if project_dir is None
-            else None
-        )
-        if nearest_store_root is not None:
-            root = nearest_store_root
-        elif boundary is not None:
-            root = boundary
+        around = _root_around(root, nearest_store=project_dir is None)
+        if around is not None:
+            root = around
         elif project_dir is None and root == Path.home().resolve():
             # AMBIENT inference (no project_dir passed) that falls all the way to
             # $HOME — a store sitting above every project on the machine — is
@@ -6310,12 +6366,24 @@ def project_data_dir(project_dir: Path | None = None) -> Path:
                 "spawn) or SYNAPT_RECALL_ROOT, or run from inside the workspace."
             )
 
+    return store_at_root(root)
+
+
+def store_at_root(root: Path) -> Path:
+    """The store inside *root* itself, for a root that is already worked out.
+
+    Never walks up, so a plain folder inside a workspace or a checkout keeps its own store. Moves a store from its
+    two older places when the new one does not exist.
+    """
     new_dir = root / ".synapt" / "recall"
 
     # Guarded before the legacy-migration tail below, which renames real
     # directories on disk. A consumer may install a policy that refuses a
     # resolved data root; with none installed this is a no-op.
     _guard_data_root("project_data_dir", new_dir)
+
+    if not new_dir.exists():
+        _repair_stopped_import(new_dir)
 
     if not new_dir.exists():
         # Tier 1: .synapse/recall/ (intermediate rename era)

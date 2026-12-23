@@ -326,8 +326,7 @@ def test_export_import_replace_roundtrip_carries_compaction_summaries(tmp_path):
 def test_import_merge_carries_compaction_summaries_when_absent_and_preserves_when_present(tmp_path):
     """Merge-mode copy-if-absent semantics for compaction-summaries.json.
 
-    Mirrors the existing coverage for config.json/upload_manifest.json/
-    last_sync_time: merge import copies the archive's file only when the
+    Merge import copies the archive's file only when the
     destination doesn't already have one -- never a content merge of the
     two summaries lists. Two cases in one test because they are the two
     branches of the same `if src.is_file() and not dst.exists()` guard:
@@ -1235,3 +1234,457 @@ def test_export_reports_the_data_dir_it_read_not_the_path_it_was_given(tmp_path,
     )
     with tarfile.open(out, "r:gz") as tf:
         assert any("sess-main" in n for n in tf.getnames()), "export did not carry main's store"
+
+
+# ---------------------------------------------------------------------------
+# Tests: settings and sync state do not travel in an archive
+# ---------------------------------------------------------------------------
+
+THEIRS = {
+    "config.json": json.dumps({"note": "from the archive"}),
+    "upload_manifest.json": json.dumps({"dest/sess-a.jsonl": 1}),
+    "last_sync_time": "1.0",
+}
+OURS = {
+    "config.json": json.dumps({"note": "from this store"}),
+    "upload_manifest.json": json.dumps({"dest/mine.jsonl": 2}),
+    "last_sync_time": "2.0",
+    "no-auto-capture": "",
+    "sync-refused.txt": "refused\n",
+}
+
+
+def _seeded(project):
+    project.mkdir()
+    _seed_recall_project(project, session_id="sess-a", chunk_id="sess-a:t0", knowledge_id="know-a",
+                         journal_focus="focus", channel_id="msg-a", reminder_id="rem-a")
+    return project
+
+
+def _store_with(project, files):
+    store = project / ".synapt" / "recall"
+    store.mkdir(parents=True, exist_ok=True)
+    for name, text in files.items():
+        (store / name).write_text(text)
+    return store
+
+
+def _archive_with(tmp_path, extra):
+    """A real export, plus the members an older or foreign archive may carry."""
+    import io
+    import tarfile
+
+    plain, _ = export_recall_archive(_seeded(tmp_path / "source"), tmp_path / "plain.synapt-archive")
+    out = tmp_path / "foreign.synapt-archive"
+    with tarfile.open(plain, "r:*") as src, tarfile.open(out, "w:gz") as dst:
+        for member in src.getmembers():
+            dst.addfile(member, src.extractfile(member))
+        for name, text in extra.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(text.encode())
+            dst.addfile(info, io.BytesIO(text.encode()))
+    return out
+
+
+def test_export_holds_no_settings_or_sync_state(tmp_path):
+    import tarfile
+
+    source = _seeded(tmp_path / "source")
+    _store_with(source, {**OURS, **THEIRS})
+    archive, _ = export_recall_archive(source, tmp_path / "a.synapt-archive")
+    with tarfile.open(archive) as tf:
+        names = set(tf.getnames())
+    assert "reminders.json" in names  # control: root files are exported
+    assert not names & set(OURS)
+
+
+@pytest.mark.parametrize("mode", ["replace", "merge"])
+def test_import_brings_no_settings(tmp_path, mode):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    summary = import_recall_archive(dest, _archive_with(tmp_path, THEIRS), mode=mode)
+    store = dest / ".synapt" / "recall"
+    assert summary["settings_skipped"] is True
+    assert (store / "reminders.json").exists()  # control: the import did run
+    assert not [n for n in THEIRS if (store / n).exists()]
+
+
+@pytest.mark.parametrize("mode", ["replace", "merge"])
+def test_import_keeps_this_stores_own_settings_and_sync_state(tmp_path, mode):
+    dest = tmp_path / "dest"
+    store = _store_with(dest, OURS)
+    import_recall_archive(dest, _archive_with(tmp_path, THEIRS), mode=mode)
+    assert {n: (store / n).read_text() for n in OURS} == OURS
+
+
+@pytest.mark.parametrize("mode", ["replace", "merge"])
+@pytest.mark.parametrize("name", ["Config.json", "index/../config.json", "no-auto-capture", "notes.txt", "other/x.json"])
+def test_import_skips_a_name_it_does_not_know(tmp_path, mode, name):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    summary = import_recall_archive(dest, _archive_with(tmp_path, {name: "{}"}), mode=mode)
+    left = {p.name.lower() for p in (dest / ".synapt" / "recall").iterdir()}
+    assert "reminders.json" in left
+    assert not left & {"config.json", "no-auto-capture", "notes.txt", "other"}
+    assert summary["settings_skipped"] is name.lower().endswith("config.json")
+
+
+def test_import_refuses_a_member_beside_the_extract_folder(tmp_path):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with pytest.raises(ValueError, match="Unsafe archive member path"):
+        import_recall_archive(dest, _archive_with(tmp_path, {"../archive-2/x": "{}"}), mode="replace")
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_command_and_tool_say_settings_were_not_imported(tmp_path, monkeypatch, capsys, held):
+    from synapt.recall.cli import cmd_import
+    from synapt.recall.server import recall_import
+
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(dest))
+    archive = _archive_with(tmp_path, THEIRS if held else {})
+    line = "Settings in the archive were not imported. Yours are unchanged."
+    cmd_import(SimpleNamespace(archive=str(archive), merge=False, replace=True, path=None))
+    assert (line in capsys.readouterr().out) is held
+    assert (line in recall_import(str(archive), mode="merge")) is held
+
+
+def test_sync_push_sends_no_extra_file_from_outside_the_project(tmp_path, monkeypatch, capsys):
+    from synapt.recall.cli import cmd_sync
+
+    api, modules = _sync_api(return_value=PRIVATE)
+    project = _sync_project(tmp_path)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x")
+    extra = ["audit.jsonl", "../outside.txt", str(outside)]
+    try:
+        (project / "link.txt").symlink_to(outside)
+        extra.append("link.txt")
+    except OSError:
+        pass  # Windows without the symlink right
+    _store_with(project, {"config.json": json.dumps(
+        {"sync": {"provider": "hf", "repo_id": "me/logs", "auto_sync": True, "extra_files": extra}})})
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("HF_TOKEN", "fake-token")
+    with patch.dict("sys.modules", modules):
+        cmd_sync(SimpleNamespace(repo=None, direction="push"))
+    sent = {c.kwargs["path_in_repo"] for c in api.upload_file.call_args_list}
+    assert "audit.jsonl" in sent
+    assert not sent & {"outside.txt", "link.txt"}
+    err = capsys.readouterr().err
+    for name in extra[1:]:
+        assert f"Not sent: {name} is outside the project." in err
+
+
+def test_a_refusal_note_that_cannot_be_deleted_does_not_stop_the_sync(tmp_path):
+    api, modules = _sync_api(return_value=PRIVATE)
+    project = _sync_project(tmp_path)
+    (_store_with(project, {}) / "sync-refused.txt").mkdir()  # unlink on a folder raises on every platform
+    assert _send(project, modules) == 2
+
+
+# ---------------------------------------------------------------------------
+# Tests: a replace keeps the earlier store
+# ---------------------------------------------------------------------------
+
+
+def _files(folder):
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*")
+            if p.is_file() and not p.name.endswith(".lock")}
+
+
+def _beside(store):
+    return sorted(p.name for p in store.parent.iterdir() if p != store)
+
+
+def _full_dest(tmp_path):
+    """A destination store with data that no archive holds."""
+    dest = _seeded(tmp_path / "dest")
+    return dest, _store_with(dest, {**OURS, "mine.db": "only here"})
+
+
+def test_replace_keeps_the_earlier_store_whole_and_says_where(tmp_path, capsys):
+    from synapt.recall.cli import cmd_import
+
+    dest, store = _full_dest(tmp_path)
+    was = _files(store)
+    archive = _archive_with(tmp_path, {})
+    for n in (1, 2):  # two in one second must not share a name
+        cmd_import(SimpleNamespace(archive=str(archive), merge=False, replace=True, path=str(dest)))
+        out = capsys.readouterr().out
+        kept = [store.parent / name for name in _beside(store)]
+        assert len(kept) == n
+        assert sum(str(k) in out for k in kept) == 1 and "Restart your agent" in out
+    assert was in [_files(k) for k in kept]
+    assert not (store / "mine.db").exists()
+
+
+@pytest.mark.parametrize("fails", ["copy", "first rename", "second rename"])
+def test_a_replace_that_fails_leaves_the_store_as_it_was(tmp_path, monkeypatch, fails):
+    from synapt.recall import archive as mod
+
+    dest, store = _full_dest(tmp_path)
+    archive, was, real = _archive_with(tmp_path, {}), _files(store), Path.rename
+
+    def copytree(src, dst):
+        Path(dst).mkdir()
+        (Path(dst) / "part").write_text("x")
+        raise OSError("no space left")
+
+    def rename(self, target):
+        if self.name == "recall" and fails == "first rename" or self.name.startswith("recall.incoming-"):
+            raise OSError("rename failed")
+        return real(self, target)
+
+    if fails == "copy":
+        monkeypatch.setattr(mod.shutil, "copytree", copytree)
+    else:
+        monkeypatch.setattr(Path, "rename", rename)
+    with pytest.raises(OSError):
+        import_recall_archive(dest, archive, mode="replace")
+    assert _files(store) == was
+    assert _beside(store) == []
+
+
+@pytest.mark.parametrize("in_the_gap", ["a new store appears", "another command repairs it"])
+def test_a_store_that_appears_between_the_renames_does_not_cost_the_earlier_one(tmp_path, monkeypatch, in_the_gap):
+    from synapt.recall.core import project_data_dir
+
+    dest, store = _full_dest(tmp_path)
+    archive, was, real = _archive_with(tmp_path, {}), _files(store), Path.rename
+
+    def rename(self, target):
+        if self.name.startswith("recall.incoming-"):
+            if in_the_gap == "a new store appears":
+                store.mkdir()
+                (store / "new").write_text("x")
+            else:
+                project_data_dir(dest)
+        return real(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+    with pytest.raises(OSError):
+        import_recall_archive(dest, archive, mode="replace")
+    assert _files(store) == was
+    aside = _beside(store)
+    assert [n.rsplit("-", 2)[0] for n in aside] == (
+        ["recall.made-during-import"] if in_the_gap == "a new store appears" else [])
+
+
+def _stopped(store, before=("1-a",), incoming=("1-a",)):
+    """The folders a stopped import leaves: no live store, earlier ones and unfinished ones."""
+    for stamp in before[1:]:
+        (store.parent / f"recall.before-import-{stamp}").mkdir()
+    store.rename(store.parent / f"recall.before-import-{before[0]}")
+    for stamp in incoming:
+        (store.parent / f"recall.incoming-{stamp}").mkdir()
+
+
+@pytest.mark.parametrize("before", [("1-a",), ("1-a", "0-z")])
+def test_an_import_stopped_between_the_renames_is_put_back(tmp_path, capsys, before):
+    from synapt.recall.core import project_data_dir
+
+    dest, store = _full_dest(tmp_path)
+    was = _files(store)
+    _stopped(store, before=before)
+    assert project_data_dir(dest) == store
+    assert _files(store) == was
+    assert "Your earlier store is back" in capsys.readouterr().err
+    project_data_dir(dest)
+    assert capsys.readouterr().err == ""  # said once
+
+
+@pytest.mark.parametrize("before, incoming", [(("1-a",), ("2-b",)), (("1-a", "2-b"), ("1-a", "2-b"))])
+def test_leftovers_that_do_not_say_which_store_are_refused(tmp_path, before, incoming):
+    from synapt.recall.core import project_data_dir
+
+    dest, store = _full_dest(tmp_path)
+    _stopped(store, before, incoming)
+    was = _beside(store)
+    with pytest.raises(ValueError, match="No recall store at") as refused:
+        project_data_dir(dest)
+    assert not store.exists() and _beside(store) == was
+    for name in was:
+        assert name in str(refused.value)
+
+
+def test_an_earlier_store_alone_does_not_come_back(tmp_path):
+    from synapt.recall.core import project_data_dir
+
+    dest, store = _full_dest(tmp_path)
+    _stopped(store, incoming=())
+    assert project_data_dir(dest) == store
+    assert not store.exists()
+
+
+def test_a_stopped_import_in_a_nested_store_is_not_walked_past(tmp_path, monkeypatch):
+    from synapt.recall.core import _gripspace_cache, project_data_dir
+
+    outer = _seeded(tmp_path / "outer")
+    nested = _seeded(outer / "nested")  # before the marker: seeding a folder in a workspace fills the workspace's store
+    (outer / ".grip").mkdir()
+    _gripspace_cache.clear()
+    monkeypatch.delenv("SYNAPT_RECALL_ROOT", raising=False)
+    monkeypatch.delenv("GRIPSPACE_ROOT", raising=False)
+    monkeypatch.chdir(nested)
+    store = nested / ".synapt" / "recall"
+    assert project_data_dir().resolve() == store.resolve()  # control: the nested store is the one in use
+    was = _files(store)
+    _stopped(store)
+    assert project_data_dir().resolve() == store.resolve()
+    assert _files(store) == was
+
+
+@pytest.mark.parametrize("holds", ["everything", "one transcript", "the old flat layout"])
+def test_import_with_no_mode_refuses_a_store_that_holds_data(tmp_path, monkeypatch, capsys, holds):
+    from synapt.recall.cli import cmd_import
+    from synapt.recall.server import recall_import
+
+    dest = tmp_path / "dest"
+    if holds == "everything":
+        dest, store = _full_dest(tmp_path)
+    else:
+        folder = "worktrees/dest/transcripts" if holds == "one transcript" else "transcripts"
+        store = dest / ".synapt" / "recall"
+        (store / folder).mkdir(parents=True)
+        (store / folder / "s.jsonl").write_text("{}\n")
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(dest))
+    archive, was = _archive_with(tmp_path, {}), _files(store)
+    with pytest.raises(SystemExit) as stop:
+        cmd_import(SimpleNamespace(archive=str(archive), merge=False, replace=False, path=None))
+    assert stop.value.code == 1
+    for text in (capsys.readouterr().err, recall_import(str(archive))):
+        assert "already holds data. Nothing was changed" in text and "--merge or --replace" in text
+    assert _files(store) == was and _beside(store) == []
+
+
+@pytest.mark.parametrize("has", ["no store", "settings only"])
+def test_import_with_no_mode_fills_a_store_without_data(tmp_path, has):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    store = dest / ".synapt" / "recall"
+    if has == "settings only":
+        _store_with(dest, {**OURS, "build.lock": ""})
+    summary = import_recall_archive(dest, _archive_with(tmp_path, {}))
+    assert summary["mode"] == "replace" and summary["kept_store"] is None
+    assert (store / "reminders.json").exists()
+    assert (store / "config.json").exists() is (has == "settings only")
+    assert _beside(store) == []
+
+
+def test_replace_refuses_while_a_build_holds_the_lock(tmp_path):
+    from synapt.recall.cli import _acquire_build_lock, _release_build_lock
+
+    dest, store = _full_dest(tmp_path)
+    archive, was = _archive_with(tmp_path, {}), _files(store)
+    lock = _acquire_build_lock(store, timeout=0)
+    try:
+        with pytest.raises(RuntimeError, match="a build is using"):
+            import_recall_archive(dest, archive, mode="replace")
+    finally:
+        _release_build_lock(lock)
+    assert _files(store) == was and _beside(store) == []
+    import_recall_archive(dest, archive, mode="replace")  # control: it works once the lock is free
+
+
+def _folder_below_another_store(tmp_path, kind):
+    """A seeded store, and a folder without one from which recall uses that store."""
+    import subprocess
+
+    above = _seeded(tmp_path / "above")
+    if kind == "a plain folder in a workspace":
+        (above / ".grip").mkdir()
+        named = above / "drafts"
+        named.mkdir()
+    else:
+        who = ["-c", "user.name=t", "-c", "user.email=t@t"]
+        named = tmp_path / "linked"
+        for args in (["init", "-q"], [*who, "commit", "-q", "--allow-empty", "-m", "init"],
+                     ["worktree", "add", "-q", str(named), "-b", "side"]):
+            subprocess.run(["git", "-C", str(above), *args], check=True)
+    return above / ".synapt" / "recall", named
+
+
+def _import(archive, mode, path=None):
+    from synapt.recall.cli import cmd_import
+
+    cmd_import(SimpleNamespace(archive=str(archive), merge=mode == "merge", replace=mode == "replace",
+                               path=str(path) if path else None))
+
+
+@pytest.fixture
+def no_root_set(tmp_path, monkeypatch):
+    monkeypatch.delenv("SYNAPT_RECALL_ROOT", raising=False)
+    monkeypatch.delenv("GRIPSPACE_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+
+BELOW = pytest.mark.parametrize("kind", ["a plain folder in a workspace", "a linked worktree"])
+MODES = pytest.mark.parametrize("mode", ["replace", "merge", None])
+
+
+@MODES
+@BELOW
+def test_import_refuses_a_folder_named_from_which_recall_uses_another_store(tmp_path, monkeypatch, capsys, no_root_set,
+                                                                            kind, mode):
+    above, named = _folder_below_another_store(tmp_path, kind)
+    archive = _archive_with(tmp_path, {})
+    was, beside = _files(above), _beside(above)
+    with pytest.raises(SystemExit) as stop:
+        _import(archive, mode, named)
+    said = capsys.readouterr().err
+    assert stop.value.code == 1 and "Nothing was changed" in said
+    monkeypatch.chdir(named)
+    used = project_data_dir()  # what recall really uses from there
+    assert used.resolve() == above.resolve()
+    assert f"uses the store at {used}," in said and f"name {used.parent.parent}." in said
+    assert f"SYNAPT_RECALL_ROOT={named.resolve()} " in said
+    assert _files(above) == was and _beside(above) == beside
+    assert not (named / ".synapt").exists()
+
+
+@MODES
+@BELOW
+def test_import_with_the_root_variable_lands_in_that_folder(tmp_path, monkeypatch, capsys, no_root_set, kind, mode):
+    above, named = _folder_below_another_store(tmp_path, kind)
+    archive = _archive_with(tmp_path, {})
+    assert project_data_dir(named).resolve() == above.resolve()  # control: a second look at the folder goes up
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(named))
+    was, beside = _files(above), _beside(above)
+    _import(archive, mode)
+    store = named / ".synapt" / "recall"
+    assert f"store={store.resolve()}" in capsys.readouterr().out
+    assert project_data_dir().resolve() == store.resolve()  # recall with the variable set reads what was imported
+    assert (store / "reminders.json").exists() and (store / "index").is_dir()
+    assert _files(above) == was and _beside(above) == beside
+
+
+@BELOW
+def test_import_into_the_root_above_works_when_it_is_named(tmp_path, no_root_set, kind):
+    above, _ = _folder_below_another_store(tmp_path, kind)
+    (above / "mine.db").write_text("only here")
+    _import(_archive_with(tmp_path, {}), "replace", above.parent.parent)
+    assert (above / "reminders.json").exists() and not (above / "mine.db").exists()
+
+
+@pytest.mark.parametrize("own", ["its own store", "a plain checkout around it"])
+def test_import_into_a_folder_named_works_when_recall_uses_its_own_store(tmp_path, no_root_set, own):
+    from synapt.recall.core import _gripspace_cache
+
+    above = _seeded(tmp_path / "above")
+    named = above / "drafts"
+    if own == "its own store":
+        _seeded(named)  # before the marker: seeding a folder in a workspace fills the workspace's store
+        (above / ".grip").mkdir()
+        _gripspace_cache.clear()
+        assert project_data_dir(named).resolve() == (above / ".synapt" / "recall").resolve()  # control: it goes up
+    else:
+        named.mkdir()
+        (above / ".git").mkdir()
+    store = named / ".synapt" / "recall"
+    was = _files(above / ".synapt" / "recall")
+    _import(_archive_with(tmp_path, {"index/new.txt": "in"}), "replace", named)
+    assert (store / "index" / "new.txt").read_text() == "in"
+    assert _files(above / ".synapt" / "recall") == was

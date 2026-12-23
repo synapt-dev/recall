@@ -18,24 +18,35 @@ import copy
 import io
 import json
 import os
+import secrets
 import shutil
+import sys
 import tarfile
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from synapt.recall.core import project_data_dir, project_archive_dir
+from synapt.recall.core import (
+    BEFORE_IMPORT_PREFIX, INCOMING_PREFIX, project_archive_dir, project_data_dir, store_at_root, store_used_from,
+)
 
 ARCHIVE_FORMAT_VERSION = "1"
 ARCHIVE_EXTENSION = ".synapt-archive"
+# What an archive may hold. Export writes these and import reads these, matched exactly; any other name is skipped.
 _ROOT_EXPORT_FILES = (
     "compaction-summaries.json",
-    "config.json",
     "dedup_decisions.jsonl",
     "knowledge.jsonl",
-    "last_sync_time",
     "reminders.json",
+)
+_EXPORT_DIRS = ("channels", "index", "worktrees")
+# Settings and sync state belong to the machine they are on: never exported, never imported, kept by a replace.
+_LOCAL_FILES = (
+    "config.json",
+    "last_sync_time",
+    "no-auto-capture",
+    "sync-refused.txt",
     "upload_manifest.json",
 )
 
@@ -65,11 +76,6 @@ def _resolve_project_dir(project_dir: Path | None) -> Path:
         f"resolved recall data dir has an unexpected shape: {data_dir} "
         f"(expected <root>/.synapt/recall); refusing to guess the root"
     )
-
-
-def _index_dir(project_dir: Path) -> Path:
-    """Return the recall index directory for *project_dir*."""
-    return _data_dir(project_dir) / "index"
 
 
 def _has_index(index_dir: Path) -> bool:
@@ -291,22 +297,33 @@ def _load_archive_manifest(archive_path: Path) -> dict:
     return manifest
 
 
-def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> None:
-    """Extract archive members under *dest_dir* with path traversal protection."""
+def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> bool:
+    """Extract the known archive members under *dest_dir* with path traversal protection.
+
+    Returns True when the archive held a config file, which is never extracted.
+    """
     root = dest_dir.resolve()
+    held_config = False
     with tarfile.open(archive_path, "r:*") as tf:
         for member in tf.getmembers():
             if member.name == "manifest.json" or not member.isfile():
                 continue
             target = (root / member.name).resolve()
-            if not str(target).startswith(str(root)):
+            if not target.is_relative_to(root):
                 raise ValueError(f"Unsafe archive member path: {member.name}")
+            # Judge the resolved path: "index/../config.json" is config.json.
+            parts = target.relative_to(root).parts
+            known = parts[0] in _EXPORT_DIRS if len(parts) > 1 else parts in {(n,) for n in _ROOT_EXPORT_FILES}
+            if not known:
+                held_config = held_config or [p.lower() for p in parts] == ["config.json"]
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             extracted = tf.extractfile(member)
             if extracted is None:
                 continue
             with open(target, "wb") as f:
                 shutil.copyfileobj(extracted, f)
+    return held_config
 
 
 def _worktree_name_map(extracted_dir: Path, project_dir: Path) -> dict[str, str]:
@@ -573,22 +590,96 @@ def _rebuild_merged_index(
     }
 
 
+def store_holds_data(store: Path) -> bool:
+    """True when *store* has any file besides locks, logs, settings and sync state."""
+    if not store.is_dir():
+        return False
+    for path in store.rglob("*"):
+        rel = path.relative_to(store)
+        if path.is_dir() or rel.parts[0].endswith(".lock.waiting") or path.name.endswith((".lock", ".log")):
+            continue
+        if rel.as_posix() not in _LOCAL_FILES + ("hook-runs.jsonl", "build-deferrals.jsonl", "spawn_state.json"):
+            return True
+    return False
+
+
+def _swap_in_store(new_store: Path, store: Path) -> Path | None:
+    """Put a copy of *new_store* at *store*; return where the earlier store is kept, or None if it held no data.
+
+    The copy is made beside the live store and swapped in by two renames, so a failed copy never touches the live
+    one. A stop between the renames is repaired by ``core._repair_stopped_import``.
+    """
+    from synapt.recall.cli import _acquire_build_lock, _build_lock_busy_message, _release_build_lock
+
+    stamp = f"{int(time.time())}-{secrets.token_hex(4)}"
+    incoming = store.with_name(INCOMING_PREFIX + stamp)
+    before = store.with_name(BEFORE_IMPORT_PREFIX + stamp)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    lock = None
+    if store.exists():
+        lock = _acquire_build_lock(store, timeout=0)
+        if lock is None:
+            raise RuntimeError(f"a build is using {store} ({_build_lock_busy_message(store)}). "
+                               "Nothing was changed. Try again when it ends.")
+    try:
+        shutil.copytree(new_store, incoming)
+        if store.exists():
+            if os.name == "nt" and lock is not None:  # Windows does not rename a folder with an open file in it
+                _release_build_lock(lock)
+                lock = None
+            store.rename(before)
+        incoming.rename(store)
+    except BaseException:
+        if before.exists():
+            if store.exists():  # something made a new store in the gap; keep it, out of the way
+                store.rename(store.with_name(f"recall.made-during-import-{stamp}"))
+            before.rename(store)
+        shutil.rmtree(incoming, ignore_errors=True)
+        raise
+    finally:
+        if lock is not None:
+            _release_build_lock(lock)
+    if store_holds_data(before):
+        return before
+    shutil.rmtree(before, ignore_errors=True)
+    return None
+
+
+def import_notes(summary: dict) -> list[str]:
+    """The lines a person needs after an import, for the command and the tool."""
+    notes = []
+    if summary.get("settings_skipped"):
+        notes.append("Settings in the archive were not imported. Yours are unchanged.")
+    if summary.get("kept_store"):
+        notes.append(f"Your earlier store is kept at {summary['kept_store']} "
+                     f"({summary.get('kept_bytes', 0) / 1e6:.1f} MB). Delete it when you no longer need it.")
+        notes.append("Restart your agent so it opens the new store.")
+    return notes
+
+
 def import_recall_archive(
     project_dir: Path | None,
     archive_path: Path,
     *,
-    mode: str = "replace",
+    mode: str | None = None,
 ) -> dict:
     """Import a portable recall archive into *project_dir*.
 
-    ``mode="replace"`` fully restores the archived data directory.
+    ``mode="replace"`` restores the archived data and keeps this store's own
+    settings and sync state (``_LOCAL_FILES``). The earlier store is kept beside
+    the new one; the summary carries it as ``kept_store`` and ``kept_bytes``.
     ``mode="merge"`` merges transcripts, journals, channels, reminders,
     and reconstructs a merged monolithic recall index from both sources.
+
+    With no mode, an import into a store without data is a replace, and one into
+    a store that holds data raises ValueError and changes nothing.
 
     *project_dir* follows the same rule as :func:`export_recall_archive`:
     ``None`` resolves via ``SYNAPT_RECALL_ROOT`` / ``GRIPSPACE_ROOT`` and
     inference; an explicit root suppresses the override, so pass one only when
-    you truly know it.
+    you truly know it. The root is worked out once and the archive lands in the
+    store inside it, never in one further up. An explicit root from which recall
+    uses another store raises ValueError and changes nothing.
 
     The returned summary's ``data_dir`` is the RESOLVED destination store
     this import wrote into, recorded after inference. The archive's own
@@ -597,21 +688,39 @@ def import_recall_archive(
     bytes came from, the other where they landed. Archives written before
     the manifest carried ``data_dir`` have no provenance to report, and the
     key is omitted rather than set to ``None``, so absent reads as absent.
+    ``settings_skipped`` is True when the archive held a config file.
     """
-    project_dir = _resolve_project_dir(project_dir)
-    if mode not in {"replace", "merge"}:
+    by_name = project_dir is not None
+    project_dir = _resolve_project_dir(project_dir).resolve()
+    if mode not in {None, "replace", "merge"}:
         raise ValueError("mode must be 'replace' or 'merge'")
 
-    project_dir = project_dir.resolve()
+    if by_name:
+        used = store_used_from(project_dir)
+        if used.resolve() != (project_dir / ".synapt" / "recall").resolve():
+            raise ValueError(
+                f"with no root set, recall run in {project_dir} uses the store at {used}, not one in that folder. "
+                "Nothing was changed. "
+                f"To import into that store, name {used.parent.parent}. "
+                f"To import into the folder, set SYNAPT_RECALL_ROOT={project_dir} and leave out --path."
+            )
+    data_dir = store_at_root(project_dir)
+    if mode is None:
+        if store_holds_data(data_dir):
+            raise ValueError(
+                f"the store at {data_dir} already holds data. Nothing was changed. Choose merge to add the archive to "
+                "it, or replace to swap it for the archive (your earlier store is kept beside it). "
+                "On the command line: --merge or --replace."
+            )
+        mode = "replace"
     archive_path = archive_path.expanduser().resolve()
     manifest = _load_archive_manifest(archive_path)
 
     with tempfile.TemporaryDirectory(prefix="synapt-recall-import-") as tmp:
         extracted_dir = Path(tmp) / "archive"
         extracted_dir.mkdir(parents=True, exist_ok=True)
-        _safe_extract_archive(archive_path, extracted_dir)
+        settings_skipped = _safe_extract_archive(archive_path, extracted_dir)
 
-        data_dir = _data_dir(project_dir)
         if mode == "replace":
             wt_map = _worktree_name_map(extracted_dir, project_dir)
             for src_name, dst_name in wt_map.items():
@@ -622,16 +731,19 @@ def import_recall_archive(
                 if src_wt.exists() and not dst_wt.exists():
                     src_wt.rename(dst_wt)
 
-            if data_dir.exists():
-                shutil.rmtree(data_dir)
-            data_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(extracted_dir, data_dir)
+            for name in _LOCAL_FILES:
+                if (data_dir / name).is_file():
+                    shutil.copy2(data_dir / name, extracted_dir / name)
+            kept = _swap_in_store(extracted_dir, data_dir)
             summary = dict(manifest)
+            summary["kept_store"] = str(kept) if kept else None
+            summary["kept_bytes"] = sum(p.stat().st_size for p in kept.rglob("*") if p.is_file()) if kept else 0
             source_store = summary.pop("data_dir", None)
             if source_store is not None:
                 summary["source_data_dir"] = source_store
             summary["data_dir"] = str(data_dir)
             summary["mode"] = "replace"
+            summary["settings_skipped"] = settings_skipped
             return summary
 
         # Merge mode
@@ -670,21 +782,13 @@ def import_recall_archive(
         if imported_dedup.is_file():
             _merge_jsonl_lines(imported_dedup, data_dir / "dedup_decisions.jsonl")
 
-        for name in (
-            "compaction-summaries.json",
-            "config.json",
-            "upload_manifest.json",
-            "last_sync_time",
-        ):
-            src = extracted_dir / name
-            dst = data_dir / name
-            if src.is_file() and not dst.exists():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
+        imported_summaries = extracted_dir / "compaction-summaries.json"
+        if imported_summaries.is_file() and not (data_dir / imported_summaries.name).exists():
+            shutil.copy2(imported_summaries, data_dir / imported_summaries.name)
 
         merged_index_stats = _rebuild_merged_index(
             data_dir / "index",
-            _index_dir(project_dir),
+            data_dir / "index",
             extracted_dir / "index",
         )
 
@@ -700,6 +804,7 @@ def import_recall_archive(
             summary["source_data_dir"] = source_store
         summary["data_dir"] = str(data_dir)
         summary["mode"] = "merge"
+        summary["settings_skipped"] = settings_skipped
         summary["session_count"] = len({c.session_id for c in merged_chunks})
         return summary
 
@@ -891,7 +996,8 @@ def upload_to_hf(
         repo_id: HuggingFace dataset repo ID (e.g., "user/synapt-session-logs").
         token: HF API token. Falls back to _get_hf_token().
         extra_files: Project-relative paths to upload alongside transcripts
-            (e.g., ["docs/audit.jsonl"]).  Uploaded unscrubbed.
+            (e.g., ["docs/audit.jsonl"]).  Uploaded unscrubbed. One that
+            resolves outside the project is skipped with a printed line.
 
     Returns:
         Number of files uploaded.
@@ -921,7 +1027,10 @@ def upload_to_hf(
         except OSError:
             pass
         raise
-    note.unlink(missing_ok=True)
+    try:
+        note.unlink(missing_ok=True)
+    except OSError:
+        pass
 
     # --- Transcript upload from all worktrees ---
     from synapt.recall.core import all_worktree_archive_dirs
@@ -982,6 +1091,9 @@ def upload_to_hf(
     for rel_path in (extra_files or []):
         fp = project_dir / rel_path
         if not fp.exists():
+            continue
+        if not fp.resolve().is_relative_to(project_dir.resolve()):
+            print(f"synapt: Not sent: {rel_path} is outside the project.", file=sys.stderr)
             continue
         try:
             api.upload_file(

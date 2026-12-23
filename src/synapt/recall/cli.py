@@ -3052,12 +3052,12 @@ def cmd_export(args: argparse.Namespace) -> None:
 
 def cmd_import(args: argparse.Namespace) -> None:
     """Import portable recall state from a .synapt-archive file."""
-    from synapt.recall.archive import import_recall_archive
+    from synapt.recall.archive import import_notes, import_recall_archive
 
     # Same rule as export: None resolves via SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT
     # + inference.
     project = Path(args.path).expanduser().resolve() if getattr(args, "path", None) else None
-    mode = "merge" if args.merge else "replace"
+    mode = "merge" if args.merge else "replace" if args.replace else None
     try:
         summary = import_recall_archive(
             project,
@@ -3070,11 +3070,13 @@ def cmd_import(args: argparse.Namespace) -> None:
 
     print(f"Imported recall archive from {Path(args.archive).expanduser().resolve()}")
     print(
-        f"  mode={summary.get('mode', mode)} "
+        f"  mode={summary.get('mode')} "
         f"chunks={summary.get('chunk_count', 0)} "
         f"knowledge={summary.get('knowledge_count', 0)} "
         f"store={summary.get('data_dir', '?')}"
     )
+    for line in import_notes(summary):
+        print(f"  {line}")
 
 
 def _find_live_transcript(project: Path, session_id: str) -> Path | None:
@@ -4753,6 +4755,16 @@ def cmd_hook(args: argparse.Namespace) -> None:
             except Exception:
                 pass
 
+        with run.phase("earlier_store_notice"):
+            try:
+                from synapt.recall.core import _import_leftovers, _is_initialized_store
+                store = project_data_dir(project)
+                earlier = _import_leftovers(store)[0]
+                if earlier and not _is_initialized_store(store):
+                    banners.append(f"INFO: this store is empty. An earlier one is at {', '.join(map(str, earlier.values()))}")
+            except Exception:
+                pass
+
         # 2. Compact journal (dedup + sort) before surfacing context. Cheap
         #    (tens of ms on a 5 MB journal) and it keeps the read consistent.
         with run.phase("compact_journal"):
@@ -6166,8 +6178,8 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     import_parser.add_argument("archive", help="Path to a .synapt-archive file")
     import_mode = import_parser.add_mutually_exclusive_group()
     import_mode.add_argument("--merge", action="store_true", help="Merge imported data into existing recall state")
-    import_mode.add_argument("--replace", action="store_true", help="Replace existing recall state (default)")
-    import_parser.add_argument("--path", default=None, help="Workspace root to import into (default: SYNAPT_RECALL_ROOT, else GRIPSPACE_ROOT, else inferred from git/gripspace, else the current directory; $HOME is refused, not used)")
+    import_mode.add_argument("--replace", action="store_true", help="Replace existing recall state; the earlier store is kept beside it")
+    import_parser.add_argument("--path", default=None, help="Workspace root to import into; refused when recall uses another store from there (default: SYNAPT_RECALL_ROOT, else GRIPSPACE_ROOT, else inferred from git/gripspace, else the current directory; $HOME is refused, not used)")
 
     # Transcript (display/save a session)
     transcript_parser = subparsers.add_parser("transcript", help="Display or save a session transcript")
