@@ -293,6 +293,7 @@ class TestColdRefreshStoreSplit(unittest.TestCase):
             b = tmp / "agent-desk"     # cwd, a filesystem SIBLING of A (B)
             (a / ".synapt" / "recall" / "index").mkdir(parents=True)
             b.mkdir()
+            (a / ".synapt" / ".gitignore").write_text("*\n")  # as after setup: the lock then asks git nothing
             index_dir = a / ".synapt" / "recall" / "index"
 
             spawn_calls = []

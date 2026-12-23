@@ -36,6 +36,7 @@ from synapt.recall.core import (
     project_data_dir, repair_stopped_merge, store_at_root, store_used_from,
 )
 from synapt.recall.scrub import scrub_jsonl
+from synapt.out_of_git import keep_out_of_git
 from synapt.recall.transcript_copy import CopyBudget, take_in, update_copies
 
 ARCHIVE_FORMAT_VERSION = "1"
@@ -1104,6 +1105,7 @@ def archive_transcripts(project_dir: Path, source_dir: Path, budget: CopyBudget 
         List of newly copied file paths in the archive.
     """
     archive_dir = project_archive_dir(project_dir)
+    keep_out_of_git(project_data_dir(project_dir))
     archive_dir.mkdir(parents=True, exist_ok=True)
 
     return update_copies(

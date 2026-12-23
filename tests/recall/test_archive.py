@@ -1552,7 +1552,7 @@ def _files(folder):
 
 
 def _beside(store):
-    return sorted(p.name for p in store.parent.iterdir() if p != store)
+    return sorted(p.name for p in store.parent.iterdir() if p != store and p.name != ".gitignore")
 
 
 def _full_dest(tmp_path):

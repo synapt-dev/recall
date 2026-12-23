@@ -86,6 +86,7 @@ from synapt.recall.chatgpt import parse_chatgpt_archive
 from synapt.recall.progress import ProgressLog, phase
 from synapt.recall.storage import _schema_reads_alone  # noqa: F401  (moved; cli callers and tests import it here)
 from synapt.recall.embeddings import get_embedding_provider
+from synapt.out_of_git import keep_out_of_git
 from synapt.recall.transcript_copy import CopyBudget
 from synapt.recall.journal import (
     latest_transcript_path,
@@ -412,6 +413,7 @@ def _acquire_build_lock(data_dir: Path, timeout: float = 60.0, name: str = "buil
     from synapt.recall._filelock import lock_exclusive_nb
 
     lock_path = data_dir / name
+    keep_out_of_git(data_dir)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
 

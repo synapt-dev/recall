@@ -29,6 +29,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from synapt.out_of_git import keep_out_of_git
 from synapt.recall.core import project_data_dir, project_worktree_dir
 
 # Total bytes the hook may print. The harness preview is ~2 KB; the rest is
@@ -146,6 +147,8 @@ def _log_lock(path: Path):
     """
     from synapt.recall._filelock import lock_exclusive, unlock
 
+    if not path.parent.exists():  # an older store is asked about at the next build or archive: that starts git
+        keep_out_of_git(path.parent)
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_suffix(path.suffix + ".lock")
     with open(lock_path, "a+") as lf:
