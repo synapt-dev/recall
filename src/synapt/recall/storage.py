@@ -2598,13 +2598,63 @@ class RecallDB:
         """The same metadata for the side table's chunks: on a store long without a build that table is large."""
         return self._chunk_headers("query_tail_chunks")
 
+    def _header_rows_from_indexes(self) -> list[dict] | None:
+        """The header columns of ``chunks``, read from two indexes and not from the rows.
+
+        date_text and agent_id lie behind the texts in a row, so reading them there makes SQLite
+        walk every page of every text: the whole store, for a list of names. Both indexes exist
+        already, and date_text is made from the timestamp again, once a day. None when an index is
+        missing (an old store opened read-only); the caller then reads the rows.
+        """
+        from synapt.recall.core import _build_date_text
+
+        # One view for both reads: a build that lands between them writes every row anew under other rowids.
+        own_view = not self._conn.in_transaction
+        if own_view:
+            self._conn.execute("BEGIN")
+        try:
+            ids = dict(self._conn.execute(
+                "SELECT rowid, id FROM chunks INDEXED BY sqlite_autoindex_chunks_1"
+            ).fetchall())
+            heads = self._conn.execute(
+                "SELECT rowid, session_id, timestamp, turn_index, agent_id "
+                "FROM chunks INDEXED BY idx_chunks_overview_covering"
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such index" not in str(exc):
+                raise
+            return None
+        finally:
+            if own_view:
+                self._conn.execute("COMMIT")
+        heads.sort(key=lambda r: r[0])
+
+        texts: dict[str, str] = {}
+
+        def date_text(timestamp: str) -> str:
+            utc = timestamp[10:11] == "T" and timestamp.endswith(("Z", "+00:00"))
+            day = timestamp[:10] if utc else timestamp
+            if day not in texts:
+                texts[day] = _build_date_text(timestamp)
+            return texts[day]
+
+        return [
+            {
+                "id": ids[r[0]], "session_id": r[1], "timestamp": r[2], "turn_index": r[3],
+                "date_text": date_text(r[2]), "agent_id": r[4],
+            }
+            for r in heads
+        ]
+
     def _chunk_headers(self, table: str) -> list[TranscriptChunk]:
         from synapt.recall.core import TranscriptChunk
 
-        rows = self._conn.execute(
-            "SELECT id, session_id, timestamp, turn_index, date_text, agent_id "
-            f"FROM {table} ORDER BY rowid"
-        ).fetchall()
+        rows = self._header_rows_from_indexes() if table == "chunks" else None
+        if rows is None:
+            rows = self._conn.execute(
+                "SELECT id, session_id, timestamp, turn_index, date_text, agent_id "
+                f"FROM {table} ORDER BY rowid"
+            ).fetchall()
 
         return [
             TranscriptChunk(
