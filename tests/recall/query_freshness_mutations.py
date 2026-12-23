@@ -133,11 +133,9 @@ MUTATIONS = {
         "test_sharded_layout_reads_overlay_without_rewriting_base",
         (
             (
-                "    def _merge_overlay_chunks(self, chunks):  # noqa: ANN001, ANN201\n"
-                "        overlay = self._index.load_query_tail_chunks()",
-                "    def _merge_overlay_chunks(self, chunks):  # noqa: ANN001, ANN201\n"
+                "        overlay = self._index.load_query_tail_chunk_headers()",
                 "        overlay = (\n"
-                "            [] if self._data_dbs else self._index.load_query_tail_chunks()\n"
+                "            [] if self._data_dbs else self._index.load_query_tail_chunk_headers()\n"
                 "        )",
             ),
         ),
@@ -179,11 +177,9 @@ MUTATIONS = {
         "test_empty_replacement_suppresses_stale_base_but_empty_without_base_is_clean",
         (
             (
-                "    def _merge_overlay_chunks(self, chunks):  # noqa: ANN001, ANN201\n"
-                "        overlay = self._index.load_query_tail_chunks()\n"
+                "    def _merge_overlay_chunks(self, chunks, overlay):  # noqa: ANN001, ANN201\n"
                 "        overlay_ids = {chunk.id for chunk in overlay}",
-                "    def _merge_overlay_chunks(self, chunks):  # noqa: ANN001, ANN201\n"
-                "        overlay = self._index.load_query_tail_chunks()\n"
+                "    def _merge_overlay_chunks(self, chunks, overlay):  # noqa: ANN001, ANN201\n"
                 "        if not overlay:\n"
                 "            return chunks\n"
                 "        overlay_ids = {chunk.id for chunk in overlay}",

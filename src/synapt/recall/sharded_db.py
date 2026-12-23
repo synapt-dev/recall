@@ -84,7 +84,8 @@ INDEX_ONLY_FALLTHROUGH = frozenset({
     "get_cluster_chunks", "get_cluster_summary", "get_cross_links_batch", "get_knowledge_embeddings",
     "get_knowledge_embeddings_by_id", "get_knowledge_embeddings_by_ids", "get_knowledge_rowid",
     "get_knowledge_rowids_without_embeddings", "get_metadata", "has_chunk_links", "items_at_tier", "knowledge_count",
-    "knowledge_lineage", "load_clusters", "load_query_tail_chunk_by_rowid", "load_query_tail_chunks",
+    "knowledge_lineage", "load_clusters", "load_query_tail_chunk_by_rowid",
+    "load_query_tail_chunk_headers", "load_query_tail_chunks",
     "load_query_tail_chunks_by_rowids", "load_query_tail_chunks_for_source", "load_query_tail_cursor",
     "load_query_tail_cursor_for_session", "load_query_tail_cursors", "load_query_tail_overview_rows",
     "load_timeline_clusters", "mtime", "path", "query_tail_chunk_count", "query_tail_chunk_refs",
@@ -170,8 +171,7 @@ class ShardedRecallDB:
                 visible.append((rowid, score))
         return visible
 
-    def _merge_overlay_chunks(self, chunks):  # noqa: ANN001, ANN201
-        overlay = self._index.load_query_tail_chunks()
+    def _merge_overlay_chunks(self, chunks, overlay):  # noqa: ANN001, ANN201
         overlay_ids = {chunk.id for chunk in overlay}
         suppressed = self._suppressed_base_sessions()
         return [
@@ -375,8 +375,8 @@ class ShardedRecallDB:
             all_chunks = []
             for db in self._data_dbs:
                 all_chunks.extend(db.load_chunks())
-            return self._merge_overlay_chunks(all_chunks)
-        return self._merge_overlay_chunks(self._index.load_chunks())
+            return self._merge_overlay_chunks(all_chunks, self._index.load_query_tail_chunks())
+        return self._merge_overlay_chunks(self._index.load_chunks(), self._index.load_query_tail_chunks())
 
     def session_indexed_extent(self, session_id: str) -> dict | None:
         """Return the furthest base-only byte extent across chunk shards."""
@@ -390,13 +390,17 @@ class ShardedRecallDB:
         return max(extents, key=lambda item: item["observed_complete_offset"])
 
     def load_chunk_headers(self) -> list["TranscriptChunk"]:  # noqa: F821
-        """Load lightweight chunk metadata from all shards."""
+        """Load lightweight chunk metadata from all shards, the side table's rows included.
+
+        A side-table row's text is read when a hit needs it, by its negative rowid, as a shard row's is.
+        """
+        overlay = self._index.load_query_tail_chunk_headers()
         if self._data_dbs:
             all_chunks = []
             for db in self._data_dbs:
                 all_chunks.extend(db.load_chunk_headers())
-            return self._merge_overlay_chunks(all_chunks)
-        return self._merge_overlay_chunks(self._index.load_chunk_headers())
+            return self._merge_overlay_chunks(all_chunks, overlay)
+        return self._merge_overlay_chunks(self._index.load_chunk_headers(), overlay)
 
     def distinct_tools_files(self) -> tuple[set[str], set[str]]:
         """Distinct tools/files over the visible chunk population, no hydration.
@@ -509,6 +513,20 @@ class ShardedRecallDB:
             for rowid, chunk in loaded.items()
             if rowid < 0 or chunk.session_id not in suppressed
         }
+
+    def load_chunks_by_ids(self, ids: list[str]) -> list["TranscriptChunk"]:  # noqa: F821
+        """The chunks with these ids from the overlay, then the shards; a base chunk of a session the overlay
+        suppresses is not visible."""
+        chunks = self._index.load_query_tail_chunks_by_ids(ids)
+        found = {c.id for c in chunks}
+        for _, db in self._iter_data_shards():
+            missing = [i for i in ids if i not in found]
+            if not missing:
+                break
+            visible = [c for c in db.load_chunks_by_ids(missing) if self._base_chunk_visible(c)]
+            chunks.extend(visible)
+            found.update(c.id for c in visible)
+        return chunks
 
     def _shard_overview(
         self, db: RecallDB, generation_name: str | None, schema_version: int

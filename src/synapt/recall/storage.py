@@ -2250,6 +2250,20 @@ class RecallDB:
                 loaded[row["rowid"]] = self._query_tail_chunk_from_row(row)
         return loaded
 
+    def load_query_tail_chunks_by_ids(self, ids: list[str]) -> list[TranscriptChunk]:
+        """The query-tail chunks with these ids, read through the unique index on ``id``."""
+        found: list[TranscriptChunk] = []
+        for offset in range(0, len(ids), 900):
+            batch = ids[offset:offset + 900]
+            placeholders = ",".join("?" for _ in batch)
+            found.extend(
+                self._query_tail_chunk_from_row(row)
+                for row in self._conn.execute(
+                    "SELECT * FROM query_tail_chunks WHERE id IN (" + placeholders + ")", batch,
+                ).fetchall()
+            )
+        return found
+
     def query_tail_ids_among(self, ids: list[str]) -> set[str]:
         """The subset of ``ids`` that the query tail holds, read through the unique index on ``id``.
 
@@ -2464,11 +2478,18 @@ class RecallDB:
 
     def load_chunk_headers(self) -> list[TranscriptChunk]:
         """Load lightweight chunk metadata, ordered by rowid."""
+        return self._chunk_headers("chunks")
+
+    def load_query_tail_chunk_headers(self) -> list[TranscriptChunk]:
+        """The same metadata for the side table's chunks: on a store long without a build that table is large."""
+        return self._chunk_headers("query_tail_chunks")
+
+    def _chunk_headers(self, table: str) -> list[TranscriptChunk]:
         from synapt.recall.core import TranscriptChunk
 
         rows = self._conn.execute(
-            "SELECT id, session_id, timestamp, turn_index, date_text "
-            "FROM chunks ORDER BY rowid"
+            "SELECT id, session_id, timestamp, turn_index, date_text, agent_id "
+            f"FROM {table} ORDER BY rowid"
         ).fetchall()
 
         return [
@@ -2486,6 +2507,7 @@ class RecallDB:
                 transcript_path="",
                 byte_offset=-1,
                 byte_length=0,
+                agent_id=r["agent_id"],  # a header without its owner would pass the per-agent filter
             )
             for r in rows
         ]
@@ -2624,6 +2646,17 @@ class RecallDB:
                     agent_id=r["agent_id"],
                 )
         return loaded
+
+    def load_chunks_by_ids(self, ids: list[str]) -> list[TranscriptChunk]:
+        """The base chunks with these ids, in no order."""
+        rowids: list[int] = []
+        for offset in range(0, len(ids), 900):
+            batch = ids[offset:offset + 900]
+            placeholders = ",".join("?" for _ in batch)
+            rowids.extend(r[0] for r in self._conn.execute(
+                "SELECT rowid FROM chunks WHERE id IN (" + placeholders + ")", batch,
+            ).fetchall())
+        return list(self.load_chunks_by_rowids(rowids).values())
 
     @property
     def index_conn(self) -> sqlite3.Connection:
