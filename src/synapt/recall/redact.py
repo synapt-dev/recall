@@ -272,6 +272,9 @@ def redact_db(db_path: Path, node_id: str, value: str) -> None:
                         continue
                     sets = ", ".join(f"{c} = ?" for c, _ in changed) + (", embedding = NULL" if table == "knowledge" else "")
                     con.execute(f"UPDATE {table} SET {sets} WHERE rowid = ?", [n for _, n in changed] + [row[0]])
+            # A fact saved again leaves the words of its earlier row in the word index; only a rebuild takes them out.
+            if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'knowledge_fts'").fetchone():
+                con.execute("INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild')")
     finally:
         con.close()
 
