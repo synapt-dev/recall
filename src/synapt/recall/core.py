@@ -802,6 +802,53 @@ def _short_sid(session_id: str) -> str:
     return session_id[:8] if len(session_id) >= 16 else session_id
 
 
+def _name_owner(prefix: str, named: dict[str, str]) -> str:
+    """The session that holds *prefix* as its name: the one with the lowest stored turn under it."""
+    if f"{prefix}:t0" in named:
+        return named[f"{prefix}:t0"]
+    turns = []
+    for chunk_id, session_id in named.items():
+        head, _, turn = chunk_id.rpartition(":t")
+        if head == prefix and turn.isdigit():
+            turns.append((int(turn), session_id))
+    return min(turns)[1] if turns else ""
+
+
+def settle_turn_names(chunks: list[TranscriptChunk], named: dict[str, str]) -> None:
+    """Give every turn an id no other session has, in place.
+
+    A turn is named ``<first 8 characters of the session id>:t<n>``. Codex ids start with the clock, so
+    sessions begun within about a minute share those 8. *named* is what the store already holds, id to
+    session id: a stored turn keeps its name. Otherwise the session that holds the short name gets it,
+    and any other gets its whole session id in front. With nothing stored the smallest id holds it.
+    Reading order never decides.
+    """
+    sessions: dict[str, set[str]] = {}
+    for chunk in chunks:
+        sessions.setdefault(_short_sid(chunk.session_id), set()).add(chunk.session_id)
+    owners: dict[str, str] = {}
+    for chunk in chunks:
+        sid = chunk.session_id
+        prefix = _short_sid(sid)
+        short, whole = f"{prefix}:t{chunk.turn_index}", f"{sid}:t{chunk.turn_index}"
+        if chunk.id not in (short, whole):
+            continue  # a journal or channel chunk: named another way
+        if prefix not in owners:
+            owners[prefix] = _name_owner(prefix, named) or min(sessions[prefix])
+        if named.get(whole) == sid:
+            chunk.id = whole
+        elif short in named:
+            chunk.id = short if named[short] == sid else whole
+        else:
+            chunk.id = short if owners[prefix] == sid else whole
+
+
+def _shown_sid(chunk: TranscriptChunk) -> str:
+    """The session name to print: with the turn number it is the id ``recall_context`` takes."""
+    head = chunk.id.rpartition(":t")[0]
+    return head if head == chunk.session_id else _short_sid(chunk.session_id)
+
+
 def _extract_snippet(text: str, query: str, context_lines: int = 1) -> str:
     """Extract the most query-relevant sentence from *text* with surrounding context.
 
@@ -4458,7 +4505,7 @@ class TranscriptIndex:
                         fname = Path(fpath).name
                         source_label = f"{fname} turn {tidx}"
                     else:
-                        source_label = f"{_short_sid(sid)} turn {tidx}"
+                        source_label = f"{_shown_sid(chunk)} turn {tidx}"
                     block = (
                         f"--- [source: {source_label}] ---\n"
                         f"{snippet}"
@@ -4955,7 +5002,7 @@ class TranscriptIndex:
                     freshness = f", {days_ago // 7}w ago"
             except (ValueError, TypeError):
                 pass
-        header = f"--- [{ts_display} session {_short_sid(chunk.session_id)}] {turn_label}{freshness} ---"
+        header = f"--- [{ts_display} session {_shown_sid(chunk)}] {turn_label}{freshness} ---"
 
         # Query-aware snippet extraction (#340).  Configurable via
         # SYNAPT_SNIPPET_CONTEXT (#344):
@@ -5042,6 +5089,12 @@ class TranscriptIndex:
         """
         # Find chunk by ID (O(1) via index map)
         idx = self._id_to_idx.get(chunk_id)
+        if idx is None:
+            # The whole session id also finds a turn stored under the short name.
+            sid, _, turn = chunk_id.rpartition(":t")
+            held = self._id_to_idx.get(f"{_short_sid(sid)}:t{turn}")
+            if held is not None and self.chunks[held].session_id == sid:
+                idx = held
         chunk = self._get_chunk(idx) if idx is not None else None
         if chunk is None and self._db:
             # Try DB lookup
@@ -5081,7 +5134,7 @@ class TranscriptIndex:
         parts = []
         ts = chunk.timestamp[:19] if chunk.timestamp else "unknown"
         parts.append(
-            f"=== Full context: session {_short_sid(chunk.session_id)} "
+            f"=== Full context: session {_shown_sid(chunk)} "
             f"turn {chunk.turn_index} [{ts}] ==="
         )
 
@@ -7167,6 +7220,7 @@ def build_index(
                         pass
                 print(f"[synapt] Re-parsed: {len(all_chunks)} chunks (sub-chunking disabled)")
 
+    settle_turn_names(all_chunks, {})  # the full build settles them again, against the store
     result = TranscriptIndex(all_chunks, use_embeddings=use_embeddings, cache_dir=cache_dir, db=db)
     result.skipped_oversize = skipped_oversize
     result.config_warnings = config_warnings

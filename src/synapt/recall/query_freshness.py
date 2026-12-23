@@ -16,6 +16,7 @@ from synapt.recall.cli import (
     _release_build_lock,
     build_lock_has_waiter,
 )
+from synapt.recall.core import settle_turn_names
 from synapt.recall.resume import CallerTranscript, caller_transcripts, session_label
 from synapt.recall.sharded_db import ShardedRecallDB
 from synapt.recall.storage import query_tail_source_key
@@ -201,6 +202,27 @@ def _refresh_data_version(db) -> int | None:  # noqa: ANN001
         return None
 
 
+class _TurnNames:
+    """The stored turn names beside one session, for a loop that writes in small steps.
+
+    Read once and carried along: the list grows with the session, so asking the store at
+    every step would make a long catch-up quadratic. Read again when another process wrote.
+    """
+
+    def __init__(self, db, session_id: str) -> None:  # noqa: ANN001
+        self._db, self._session_id = db, session_id
+        self._version: int | None = None
+        self._named: dict[str, str] = {}
+
+    def settle(self, chunks) -> None:  # noqa: ANN001
+        version = _refresh_data_version(self._db)
+        if version is None or version != self._version:
+            self._named = self._db.names_beside({self._session_id})
+            self._version = version
+        settle_turn_names(chunks, self._named)
+        self._named.update((chunk.id, chunk.session_id) for chunk in chunks)
+
+
 def _probe_open(db, probe: dict) -> None:  # noqa: ANN001
     version = _refresh_data_version(db)
     probe["open"] = (version, probe["token"]())
@@ -380,6 +402,7 @@ def refresh_current_session(
         indexed_bytes = 0
         indexed_chunks = 0
         reason = ""
+        names = _TurnNames(db, source.session_id)
         while observed < live_size:
             if indexed_bytes >= policy.byte_cap:
                 reason = "byte_cap"
@@ -413,6 +436,7 @@ def refresh_current_session(
                 end=end,
                 turn_index=rewind_turn,
             )
+            names.settle(chunks)
             next_rewind = chunks[-1].byte_offset if chunks else end
             next_turn = chunks[-1].turn_index if chunks else rewind_turn
             projected = _latest_projected_timestamp(
@@ -617,6 +641,7 @@ def index_oversize_source(
         indexed_chunks = 0
         index_changed = False
         reason = ""
+        names = _TurnNames(db, source.session_id)
         while observed < live_size:
             if indexed_bytes >= policy.byte_cap:
                 reason = "byte_cap"
@@ -666,6 +691,7 @@ def index_oversize_source(
                     end=end,
                     turn_index=rewind_turn,
                 )
+                names.settle(chunks)
                 next_rewind = chunks[-1].byte_offset if chunks else end
                 next_turn = chunks[-1].turn_index if chunks else rewind_turn
                 projected = _latest_projected_timestamp(
