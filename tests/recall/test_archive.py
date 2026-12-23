@@ -4,6 +4,7 @@ import argparse
 import pytest
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
 from synapt.recall.archive import (
@@ -13,13 +14,15 @@ from synapt.recall.archive import (
     archive_transcripts,
     load_sync_config,
     save_sync_config,
+    SYNC_REFUSED_FILE,
+    SyncRefused,
     upload_to_hf,
     download_from_hf,
     _get_hf_token,
     should_sync,
     _set_last_sync_time,
 )
-from synapt.recall.core import project_archive_dir, project_worktree_dir, project_index_dir, TranscriptChunk, TranscriptIndex
+from synapt.recall.core import project_archive_dir, project_data_dir, project_worktree_dir, project_index_dir, TranscriptChunk, TranscriptIndex
 from synapt.recall.storage import RecallDB
 
 
@@ -547,6 +550,7 @@ def test_upload_skips_existing_files(tmp_path):
 
     mock_hf_api_cls = MagicMock()
     mock_api_instance = MagicMock()
+    mock_api_instance.repo_info.return_value.private = True
     mock_hf_api_cls.return_value = mock_api_instance
 
     mock_hf_module = MagicMock(HfApi=mock_hf_api_cls)
@@ -579,6 +583,7 @@ def test_upload_reuploads_grown_file(tmp_path):
 
     mock_hf_api_cls = MagicMock()
     mock_api_instance = MagicMock()
+    mock_api_instance.repo_info.return_value.private = True
     mock_hf_api_cls.return_value = mock_api_instance
 
     mock_hf_module = MagicMock(HfApi=mock_hf_api_cls)
@@ -609,6 +614,7 @@ def test_upload_includes_extra_files(tmp_path):
 
     mock_hf_api_cls = MagicMock()
     mock_api_instance = MagicMock()
+    mock_api_instance.repo_info.return_value.private = True
     mock_hf_api_cls.return_value = mock_api_instance
 
     mock_hf_module = MagicMock(HfApi=mock_hf_api_cls)
@@ -637,6 +643,7 @@ def test_upload_skips_missing_extra_files(tmp_path):
 
     mock_hf_api_cls = MagicMock()
     mock_api_instance = MagicMock()
+    mock_api_instance.repo_info.return_value.private = True
     mock_hf_api_cls.return_value = mock_api_instance
 
     mock_hf_module = MagicMock(HfApi=mock_hf_api_cls)
@@ -665,6 +672,7 @@ def test_upload_extra_files_without_transcripts(tmp_path):
 
     mock_hf_api_cls = MagicMock()
     mock_api_instance = MagicMock()
+    mock_api_instance.repo_info.return_value.private = True
     mock_hf_api_cls.return_value = mock_api_instance
 
     mock_hf_module = MagicMock(HfApi=mock_hf_api_cls)
@@ -710,6 +718,7 @@ def test_upload_continues_on_transcript_exception(tmp_path):
     (archive_dir / "t2.jsonl").write_text('{"type": "message"}\n')
 
     mock_api_instance = MagicMock()
+    mock_api_instance.repo_info.return_value.private = True
     # First upload fails, second succeeds
     mock_api_instance.upload_file.side_effect = [Exception("network error"), None]
     mock_hf_module = MagicMock(HfApi=MagicMock(return_value=mock_api_instance))
@@ -732,6 +741,7 @@ def test_upload_continues_on_extra_file_exception(tmp_path):
     (project / "audit.jsonl").write_text("{}\n")
 
     mock_api_instance = MagicMock()
+    mock_api_instance.repo_info.return_value.private = True
     mock_api_instance.upload_file.side_effect = Exception("network error")
     mock_hf_module = MagicMock(HfApi=MagicMock(return_value=mock_api_instance))
 
@@ -743,6 +753,114 @@ def test_upload_continues_on_extra_file_exception(tmp_path):
 
     # Upload failed, so count is 0
     assert result == 0
+
+
+def _sync_project(tmp_path):
+    """A project with one transcript and one extra file ready to upload."""
+    project = tmp_path / "project"
+    project_archive_dir(project).mkdir(parents=True)
+    (project_archive_dir(project) / "t1.jsonl").write_text('{"type": "message"}\n')
+    (project / "audit.jsonl").write_text("{}\n")
+    return project
+
+
+def _sync_api(**repo_info):
+    api = MagicMock()
+    api.repo_info.configure_mock(**repo_info)
+    return api, {"huggingface_hub": MagicMock(HfApi=MagicMock(return_value=api))}
+
+
+def _send(project, modules):
+    with patch.dict("sys.modules", modules):
+        return upload_to_hf(project, "user/repo", token="fake-token", extra_files=["audit.jsonl"])
+
+
+PRIVATE, PUBLIC = SimpleNamespace(private=True), SimpleNamespace(private=False)
+
+
+def test_upload_to_an_existing_private_repo_creates_nothing(tmp_path):
+    api, modules = _sync_api(return_value=PRIVATE)
+    assert _send(_sync_project(tmp_path), modules) == 2
+    api.create_repo.assert_not_called()
+    assert api.repo_info.call_args.kwargs["repo_type"] == "dataset"
+
+
+def test_upload_creates_a_missing_repo_as_private_then_reads_it_back(tmp_path):
+    api, modules = _sync_api(side_effect=[OSError("404"), PRIVATE])
+    assert _send(_sync_project(tmp_path), modules) == 2
+    assert api.create_repo.call_args.kwargs["private"] is True
+    assert [c[0] for c in api.method_calls][:4] == ["repo_info", "create_repo", "repo_info", "upload_file"]
+
+
+@pytest.mark.parametrize("reads, create_error, creates, says", [
+    ([PUBLIC], None, 0, "is public: anyone can read the transcripts already in it"),
+    ([SimpleNamespace(private=None)], None, 0, "does not say whether it is private"),
+    ([SimpleNamespace(private="yes")], None, 0, "does not say whether it is private"),
+    ([SimpleNamespace()], None, 0, "does not say whether it is private"),
+    ([OSError("404"), PUBLIC], None, 1, "is public: anyone can read the transcripts already in it"),
+    ([OSError("404"), PUBLIC], RuntimeError("no"), 1, "is public: anyone can read"),
+    ([OSError("offline"), OSError("offline")], RuntimeError("no"), 1, "could not be read (OSError)"),
+    ([OSError("404"), OSError("offline")], None, 1, "could not be read (OSError)"),
+], ids=["public", "none", "not-a-bool", "missing", "public-after-create", "public-create-failed", "unreadable-create-failed", "unreadable"])
+def test_upload_sends_nothing_unless_the_repo_is_private(tmp_path, reads, create_error, creates, says):
+    project = _sync_project(tmp_path)
+    api, modules = _sync_api(side_effect=reads)
+    api.create_repo.side_effect = create_error
+    with pytest.raises(SyncRefused) as caught:
+        _send(project, modules)
+    assert "Nothing was uploaded now." in str(caught.value)
+    assert says in str(caught.value) and "user/repo" in str(caught.value)
+    if "could not" not in says:
+        assert "https://huggingface.co/datasets/user/repo/settings" in str(caught.value)
+    assert api.create_repo.call_count == creates
+    api.upload_file.assert_not_called()
+    assert not list(project.rglob("upload_manifest.json"))
+    note = project_data_dir(project) / SYNC_REFUSED_FILE
+    assert note.read_text(encoding="utf-8") == f"{caught.value}\n"
+    api.repo_info.side_effect = [PRIVATE]
+    assert _send(project, modules) == 2
+    assert not note.exists(), "a later check that passes clears the note"
+
+
+def test_a_failed_create_does_not_stop_an_upload_to_a_private_repo(tmp_path):
+    api, modules = _sync_api(side_effect=[OSError("busy"), PRIVATE])
+    api.create_repo.side_effect = RuntimeError("this token may not create")
+    assert _send(_sync_project(tmp_path), modules) == 2
+
+
+def test_rebuild_sync_survives_a_refusal(tmp_path, capsys):
+    from synapt.recall import cli
+    project = _sync_project(tmp_path)
+    save_sync_config(project, {"sync": {"provider": "hf", "auto_sync": True, "repo_id": "user/repo"}})
+    with patch("synapt.recall.archive.upload_to_hf", side_effect=SyncRefused("nothing was uploaded: x")):
+        cli._sync_after_rebuild(project)
+    assert "sync refused. nothing was uploaded: x" in capsys.readouterr().err
+
+
+def test_sync_push_exits_1_on_a_refusal(tmp_path, monkeypatch, capsys):
+    from synapt.recall import cli
+    monkeypatch.chdir(_sync_project(tmp_path))
+    with patch("synapt.recall.archive.upload_to_hf", side_effect=SyncRefused("nothing was uploaded: x")), \
+         pytest.raises(SystemExit) as caught:
+        cli.cmd_sync(argparse.Namespace(repo="user/repo", direction="push"))
+    out = capsys.readouterr()
+    assert caught.value.code == 1 and "nothing was uploaded: x" in out.err and "Uploaded" not in out.out
+
+
+def test_setup_reports_a_refusal_and_not_already_synced(tmp_path, monkeypatch, capsys):
+    from synapt.recall import cli
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(cli, "project_transcript_dir", lambda project: None)
+    monkeypatch.setattr(cli.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    with patch("synapt.recall.archive.upload_to_hf", side_effect=SyncRefused("nothing was uploaded: x")), \
+         patch("synapt.recall.archive.download_from_hf", return_value=0):
+        cli.cmd_setup(argparse.Namespace(sync="hf:user/repo", no_hook=True, no_embeddings=True, global_scope=False))
+    out = capsys.readouterr()
+    assert "Sync refused. nothing was uploaded: x" in out.err
+    assert "already synced" not in out.out
+    assert "Sync:     user/repo (NOT synced, see above)" in out.out
 
 
 def test_get_hf_token_from_env(tmp_path):

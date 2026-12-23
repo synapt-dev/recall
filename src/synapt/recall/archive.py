@@ -829,6 +829,51 @@ def _get_hf_token(project_dir: Path | None = None) -> str | None:
     return None
 
 
+SYNC_REFUSED_FILE = "sync-refused.txt"
+
+
+class SyncRefused(RuntimeError):
+    """An upload was not started; the message says why and what to do."""
+
+
+def _repo_private_setting(api, repo_id: str):
+    return getattr(api.repo_info(repo_id, repo_type="dataset", timeout=10), "private", None)
+
+
+def _require_private_repo(api, repo_id: str) -> None:
+    """Return only when the dataset repo reads back as private; create it when it cannot be read.
+
+    An existing repo is never changed. The setting is read again after a create, which ignores the private
+    argument when the repo is already there. A failed create does not decide: a token may write to a repo it
+    cannot create. Only a plain True passes.
+    """
+    settings = f"https://huggingface.co/datasets/{repo_id}/settings"
+    try:
+        private = _repo_private_setting(api, repo_id)
+    except Exception:
+        try:
+            api.create_repo(repo_id, repo_type="dataset", private=True, exist_ok=True)
+        except Exception:
+            pass  # the read below decides
+        try:
+            private = _repo_private_setting(api, repo_id)
+        except Exception as exc:
+            raise SyncRefused(
+                f"The settings of {repo_id} could not be read ({type(exc).__name__}). Nothing was uploaded now. "
+                "Check the repo name, your token and the network, then try again."
+            ) from exc
+    if private is True:
+        return
+    if private is False:
+        raise SyncRefused(
+            f"{repo_id} is public: anyone can read the transcripts already in it. Nothing was uploaded now. "
+            f"Make it private at {settings}"
+        )
+    raise SyncRefused(
+        f"{repo_id} does not say whether it is private. Nothing was uploaded now. Check it at {settings}"
+    )
+
+
 def upload_to_hf(
     project_dir: Path,
     repo_id: str,
@@ -838,7 +883,8 @@ def upload_to_hf(
     """Upload new transcript archives to HuggingFace dataset.
 
     Compares local archive files against what's already on HF, uploads only
-    new or changed files. Non-fatal — returns count of uploaded files.
+    new or changed files. A file that fails is skipped; returns count of uploaded files.
+    Sends only to a private repo.
 
     Args:
         project_dir: Project root containing .synapt/recall/transcripts/.
@@ -849,6 +895,9 @@ def upload_to_hf(
 
     Returns:
         Number of files uploaded.
+
+    Raises:
+        SyncRefused: the repo is not private, or its setting could not be read. Nothing was sent.
     """
     token = token or _get_hf_token(project_dir)
     if not token:
@@ -860,10 +909,19 @@ def upload_to_hf(
         return 0
 
     api = HfApi(token=token)
+    # The hook's stderr is not shown to the user, so a refusal also leaves a note that session start prints
+    # until a later check passes.
+    note = _data_dir(project_dir) / SYNC_REFUSED_FILE
     try:
-        api.create_repo(repo_id, repo_type="dataset", exist_ok=True)
-    except Exception:
-        pass
+        _require_private_repo(api, repo_id)
+    except SyncRefused as exc:
+        try:
+            note.parent.mkdir(parents=True, exist_ok=True)
+            note.write_text(f"{exc}\n", encoding="utf-8")
+        except OSError:
+            pass
+        raise
+    note.unlink(missing_ok=True)
 
     # --- Transcript upload from all worktrees ---
     from synapt.recall.core import all_worktree_archive_dirs
