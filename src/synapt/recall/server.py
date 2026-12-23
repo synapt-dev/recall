@@ -2727,7 +2727,8 @@ def recall_consolidate(
     """
     try:
         from synapt.recall.consolidate import (
-            consolidate, _resolve_consolidation_model, inference_refusal_detail,
+            consolidate, _resolve_consolidation_model, failed_groups_detail, inference_refusal_detail,
+            set_aside_detail,
         )
         kwargs: dict = {"dry_run": dry_run, "force": force}
         if model:
@@ -2746,9 +2747,10 @@ def recall_consolidate(
                 + _cap_dry_run_listing(buf.getvalue(), cap=_DRY_RUN_RETURN_CAP)
             )
         result = consolidate(**kwargs)
+        aside = f" {set_aside_detail(result)}" if result.groups_set_aside else ""
         if result.inference_unavailable:
             resolved = _resolve_consolidation_model(model or None)
-            return f"Consolidation refused: {inference_refusal_detail(result, resolved)}"
+            return f"Consolidation refused: {inference_refusal_detail(result, resolved)}{aside}"
         parts = []
         if result.nodes_created:
             parts.append(f"{result.nodes_created} created")
@@ -2760,14 +2762,17 @@ def recall_consolidate(
             parts.append(f"{result.nodes_contested} contested")
         if result.nodes_deduped:
             parts.append(f"{result.nodes_deduped} deduped")
+        if result.groups_failed:
+            nodes = f" Knowledge nodes: {', '.join(parts)}." if parts else ""
+            return f"Consolidation incomplete: {failed_groups_detail(result)}{nodes}{aside}"
         if not parts:
             return (
                 f"No knowledge extracted ({result.entries_processed} entries, "
-                f"{result.clusters_found} clusters)"
+                f"{result.clusters_found} clusters){aside}"
             )
         return (
             f"Consolidated: {', '.join(parts)} "
-            f"({result.entries_processed} entries, {result.clusters_found} clusters)"
+            f"({result.entries_processed} entries, {result.clusters_found} clusters){aside}"
         )
     except Exception as exc:
         return f"Consolidation failed: {exc}"
