@@ -42,6 +42,7 @@ All notable changes to synapt are documented here.
 
 - A build stopped part way for memory now says which case you are in: the old index is untouched, the new one is saved and only the later steps are missing, or no index was saved yet. It used to say nothing was recorded, then that no chunks were found. The next build does not read finished files again, a half-written copy of the index is removed, and `synapt resume` counts the stops. After a stopped `synapt recall rescrub` the message says to run rescrub again, since an ordinary build keeps the old text in the index.
 - New turns added to a transcript while a build is running are picked up by the next build; they used to stay out until the file changed again.
+- A question that names an entity and holds a word the search has to quote, such as `notes.md`, no longer loses its entity search: the word was quoted twice, which the search engine refused, and the step was skipped without a word.
 - `recall_stats` and `synapt recall stats` count from the store and no longer load the whole index, which kept a copy of it in the server's memory.
 - A chunk-embedding build embeds only the chunks that have no embedding, so an interrupted build resumes, and it copies each changed shard to the flat layout once at the end instead of every shard after every batch.
 - An index rebuild of a sharded store keeps the chunk embeddings of chunks whose text did not change; it used to drop them all. A chunk whose text changed under the same id no longer keeps its old embedding.

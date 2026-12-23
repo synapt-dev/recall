@@ -777,7 +777,12 @@ _FTS5_KEYWORDS = frozenset({"and", "or", "not", "near"})
 
 
 def _escape_fts_token(tok: str) -> str:
-    """Quote a single FTS5 token if it contains special chars or is a keyword."""
+    """Quote a single FTS5 token if it contains special chars or is a keyword.
+
+    A token that is quoted already comes back as it is: quoting it twice is an FTS5 syntax error.
+    """
+    if tok.startswith('"'):
+        return tok
     if any(ch in tok for ch in "._+") or tok in _FTS5_KEYWORDS:
         return f'"{tok}"'
     return tok
