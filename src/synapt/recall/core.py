@@ -1719,7 +1719,13 @@ class TranscriptIndex:
             if provider is None:
                 return
 
-            total = len(self.chunks)
+            # A side-table row has a negative rowid and nowhere to keep a vector; it is embedded once a build has
+            # moved it into the base.
+            base = self._base_positions()
+            if not base:
+                self._build_knowledge_embeddings(db=db, provider=provider)
+                return
+            total = len(base)
             if first:
                 self._embedding_progress = (0, total)
             # A slice read, the child starting and the model loading can each outlast the stale limit on
@@ -1735,10 +1741,7 @@ class TranscriptIndex:
             # slice at a time for the same reason.
             # Only chunks with no vector are embedded, so a build that was interrupted resumes where it was.
             embedded = db.embedded_rowids()
-            pending = {
-                i for i in range(total)
-                if self._idx_to_rowid.get(i) is not None and self._idx_to_rowid[i] not in embedded
-            }
+            pending = {i for i in base if self._idx_to_rowid[i] not in embedded}
             done = total - len(pending)
             if first:
                 self._embedding_progress = (done, total)
@@ -1747,8 +1750,8 @@ class TranscriptIndex:
             dirty: set = set()
             saved = 0
             try:
-                for s in range(0, total, EMBED_SLICE):
-                    stop = min(s + EMBED_SLICE, total)
+                for s in range(0, len(self.chunks), EMBED_SLICE):
+                    stop = min(s + EMBED_SLICE, len(self.chunks))
                     positions = [i for i in range(s, stop) if i in pending]
                     if not positions:
                         continue
@@ -2320,10 +2323,14 @@ class TranscriptIndex:
             "Chunk embeddings are being built in the background; "
             "search is keyword-only until they finish."
         )
-        self._embedding_progress = (0, len(self._idx_to_rowid))
+        self._embedding_progress = (0, len(self._base_positions()))
         # False means another index (this process or another server) already holds the build: this one
         # reports "building" from the store and starts nothing.
         self._start_embedding_thread(self._content_hash(), first=True)
+
+    def _base_positions(self) -> list[int]:
+        """Positions of the chunks that can hold a vector: stored, and not in the side table (negative rowid)."""
+        return [i for i in range(len(self.chunks)) if self._idx_to_rowid.get(i, -1) >= 0]
 
     def _start_embedding_thread(self, content_hash: str, first: bool = False) -> bool:
         # Resolve the build's provider HERE, in the caller's thread, and hand it over: the

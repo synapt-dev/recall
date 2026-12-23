@@ -1116,7 +1116,7 @@ class ShardedRecallDB:
             grouped: dict[int, dict[int, list[float]]] = {}
             for rowid, emb in embeddings.items():
                 shard_idx, local_rowid = self._decode_chunk_rowid(rowid)
-                if self._read_only_shards and (shard_idx <= 0 or shard_idx in self._read_only_shards):
+                if shard_idx <= 0 or shard_idx in self._read_only_shards:
                     # A stranded recall.db base is read, never written; its rows stay unembedded until a build. Query-tail
                     # rows have negative rowids (shard index -1), no shard to write to, and are skipped the same way.
                     continue
