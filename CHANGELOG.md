@@ -85,6 +85,14 @@ All notable changes to synapt are documented here.
   which has no place for a vector, so this work was repeated at every start, and on
   some stores the vector build could not finish. They get their vectors after the next
   build, and `recall_stats` says how many are waiting.
+- An export is whole, or it is not written. It takes its name only when it is done, so
+  one that stops leaves the earlier archive as it was; each database is copied by SQLite
+  and checked, and a damaged one is named; and it waits up to a minute for a running
+  build, since a build removes files it would pack. `synapt recall import` refuses an
+  archive that is cut off or lacks index files it names, and changes nothing. Before,
+  an export could leave a cut or damaged archive, and an import could take it.
+  An archive you made private is private while it is written too; one that is write-protected
+  is left alone; and an index whose files are gone is named, not exported as an empty one.
 - `synapt recall export` and `import` carry a fixed list of known files. Settings
   and sync state stay with the store they are in: an import never changes either,
   and says so when the archive held settings.

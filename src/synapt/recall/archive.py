@@ -22,6 +22,7 @@ import os
 import secrets
 import shlex
 import shutil
+import sqlite3
 import sys
 import tarfile
 import tempfile
@@ -45,6 +46,9 @@ _ROOT_EXPORT_FILES = (
     "reminders.json",
 )
 _EXPORT_DIRS = ("channels", "index", "worktrees")
+# What SQLite, a lock or a half-done write leaves beside a database. It belongs to the running store, and comes and goes.
+_SIDE_FILES = (".db-wal", ".db-shm", ".db-journal", ".db.tmp", ".lock")
+_EXPORT_WAIT_S = 60.0  # for a build to end, as long as another build would wait
 # Settings and sync state belong to the machine they are on: never exported, never imported, kept by a replace.
 _LOCAL_FILES = (
     "config.json",
@@ -129,6 +133,11 @@ def _top_level_export_paths(data_dir: Path) -> list[Path]:
     return [data_dir / name for name in _ROOT_EXPORT_FILES if (data_dir / name).is_file()]
 
 
+def _is_data(path: Path) -> bool:
+    """A file of the store itself, and not one that a program left or is still writing beside it."""
+    return path.is_file() and not path.name.startswith(".") and not path.name.endswith(_SIDE_FILES)
+
+
 def _iter_export_paths(
     data_dir: Path,
     *,
@@ -140,13 +149,19 @@ def _iter_export_paths(
 
     index_dir = data_dir / "index"
     if index_dir.is_dir():
-        for path in sorted(p for p in index_dir.rglob("*") if p.is_file()):
+        from synapt.recall.generations import current_generation_dir, generations_root
+
+        # Of the generations only the one in use: the one before it goes with the next build, and a new one may be half done
+        others, in_use = generations_root(index_dir), current_generation_dir(index_dir)
+        for path in sorted(p for p in index_dir.rglob("*") if _is_data(p)):
+            if path.is_relative_to(others) and not (in_use and path.is_relative_to(in_use)):
+                continue
             members.append((path, path.relative_to(data_dir).as_posix()))
 
     if include_channels:
         channels_dir = data_dir / "channels"
         if channels_dir.is_dir():
-            for path in sorted(p for p in channels_dir.rglob("*") if p.is_file()):
+            for path in sorted(p for p in channels_dir.rglob("*") if _is_data(p)):
                 members.append((path, path.relative_to(data_dir).as_posix()))
 
     worktrees_root = data_dir / "worktrees"
@@ -255,6 +270,41 @@ def _tar_add_file(tf: tarfile.TarFile, path: Path, arcname: str) -> None:
         tf.addfile(info, f)
 
 
+def _whole_copy(path: Path, scratch: Path) -> Path:
+    """*path* itself or, for a SQLite database, a checked copy of it under *scratch*.
+
+    A database that is in use cannot be copied as a file: what a writer added may still be in its -wal, and pages
+    that change during the copy leave it malformed. SQLite's own backup reads one moment of it, the -wal included.
+    """
+    if path.suffix != ".db":
+        return path
+    with open(path, "rb") as f:
+        if f.read(16) != b"SQLite format 3\0":
+            return path
+    copied = scratch / "database.db"
+    copied.unlink(missing_ok=True)
+    problem = ""
+    # Read-only first: closing a read-write connection on a damaged file drops its -wal. A healthy database
+    # without a -shm may refuse that, and then the plain connection is safe.
+    for source in (f"{path.resolve().as_uri()}?mode=ro", path.resolve().as_uri()):
+        try:
+            with contextlib.closing(sqlite3.connect(source, uri=True, timeout=30)) as src, \
+                    contextlib.closing(sqlite3.connect(copied)) as dst:
+                src.backup(dst)
+                # The copy travels without side files, and a database in WAL mode cannot be opened read-only without them.
+                dst.execute("PRAGMA journal_mode=DELETE")
+                problem = dst.execute("PRAGMA quick_check(1)").fetchone()[0]
+            break
+        except sqlite3.OperationalError as exc:
+            problem = str(exc)
+        except sqlite3.DatabaseError as exc:
+            problem = str(exc)
+            break
+    if problem != "ok":
+        raise ValueError(f"the database {path} could not be copied whole ({problem}). No archive was written.")
+    return copied
+
+
 def export_recall_archive(
     project_dir: Path | None = None,
     output_path: Path | None = None,
@@ -276,6 +326,10 @@ def export_recall_archive(
     The store read is the one inside that root, never one further up. An
     explicit root from which recall uses another store raises ValueError, and a
     store with nothing to export raises FileNotFoundError; neither writes a file.
+
+    The archive takes its name only when it is whole: an export that fails leaves
+    an earlier archive of that name as it was. It holds the build lock, since a build
+    removes shards; RuntimeError when a build keeps it for a minute.
     """
     project_dir, data_dir = _store_for_archive(project_dir, "export", "Nothing was written.")
     include_transcripts = not exclude_transcripts
@@ -290,17 +344,44 @@ def export_recall_archive(
 
     output_path = _archive_output_path(project_dir, output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest = _archive_manifest(
-        project_dir,
-        data_dir,
-        include_transcripts=include_transcripts,
-        include_channels=include_channels,
-    )
+    earlier = output_path.exists()
+    # The rename at the end would replace a pipe, or a file somebody protected, without asking.
+    if earlier and not output_path.is_file():
+        raise ValueError(f"{output_path} is not a file. No archive was written.")
+    if earlier and not output_path.stat().st_mode & 0o200:
+        raise ValueError(f"{output_path} is write-protected. No archive was written.")
 
-    with tarfile.open(output_path, "w:gz", format=tarfile.PAX_FORMAT) as tf:
-        _tar_add_bytes(tf, "manifest.json", _json_dumps(manifest))
-        for path, arcname in members:
-            _tar_add_file(tf, path, arcname)
+    from synapt.recall.cli import _release_build_lock
+
+    part = output_path.with_name(f".{output_path.name}.{secrets.token_hex(4)}.part")
+    lock = _take_build_lock(data_dir, "No archive was written.", wait=_EXPORT_WAIT_S)
+    try:
+        manifest = _archive_manifest(
+            project_dir,
+            data_dir,
+            include_transcripts=include_transcripts,
+            include_channels=include_channels,
+        )
+        _refuse_lost_generation(data_dir / "index")
+        # Listed again under the lock: a build may have ended while this waited.
+        members = _iter_export_paths(
+            data_dir,
+            include_transcripts=include_transcripts,
+            include_channels=include_channels,
+        )
+        # The mode of the earlier archive goes on before the first byte: a private one is never open while it is replaced.
+        part.touch(mode=0o600 if earlier else 0o666, exist_ok=False)
+        if earlier:
+            shutil.copymode(output_path, part)
+        with tempfile.TemporaryDirectory(prefix=".synapt-recall-export-", dir=output_path.parent) as scratch, \
+                tarfile.open(part, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+            _tar_add_bytes(tf, "manifest.json", _json_dumps(manifest))
+            for path, arcname in members:
+                _tar_add_file(tf, _whole_copy(path, Path(scratch)), arcname)
+        os.replace(part, output_path)
+    finally:
+        part.unlink(missing_ok=True)
+        _release_build_lock(lock)
 
     return output_path, manifest
 
@@ -321,6 +402,57 @@ def _load_archive_manifest(archive_path: Path) -> dict:
     return manifest
 
 
+def _refuse_cut_archive(tf: tarfile.TarFile, members: list[tarfile.TarInfo]) -> None:
+    """Raise ValueError when the archive stops between two files.
+
+    A whole tar ends with two empty blocks. One that was never finished has none, and Python reads it without a word.
+    """
+    end = max((m.offset_data + -(-m.size // tarfile.BLOCKSIZE) * tarfile.BLOCKSIZE for m in members), default=0)
+    tf.fileobj.seek(end)
+    if tf.fileobj.read(2 * tarfile.BLOCKSIZE) != bytes(2 * tarfile.BLOCKSIZE):
+        raise ValueError("this archive is cut off: the export that wrote it did not finish. Nothing was changed.")
+
+
+def _refuse_lost_generation(index_dir: Path) -> None:
+    """Raise ValueError when a split index names a generation that is gone: it would be packed as an empty one."""
+    from synapt.recall.generations import CURRENT_FILENAME, current_generation_dir
+    from synapt.recall.sharding import is_sharded, list_shards
+
+    if is_sharded(index_dir) and (index_dir / CURRENT_FILENAME).exists() \
+            and not list_shards(current_generation_dir(index_dir) or index_dir):
+        raise ValueError(f"the index at {index_dir} names shards that are not there. No archive was written. "
+                         "Run `synapt recall build`, then export again.")
+
+
+def _turns_in(path: Path) -> int:
+    """How many turns the database *path* holds; 0 when it is not there or cannot be read."""
+    if not path.exists():
+        return 0
+    db = sqlite3.connect(path)
+    try:
+        return db.execute("SELECT count(*) FROM chunks").fetchone()[0]
+    except sqlite3.Error:
+        return 0
+    finally:
+        db.close()
+
+
+def _refuse_missing_shards(index_dir: Path, manifest: dict) -> None:
+    """Raise ValueError when the index has fewer shards than the archive says: a build ran beside the export."""
+    from synapt.recall.generations import current_generation_dir
+    from synapt.recall.sharding import list_shards
+
+    held = len(list_shards(current_generation_dir(index_dir) or index_dir))
+    named = manifest.get("shard_count") or 0
+    # A split index without a shard reads its turns from recall.db, and the export counts that file as one. But a
+    # split leaves that file behind: it stands for the shard only when it holds the turns the archive names.
+    if held < named and not held and _turns_in(index_dir / "recall.db") >= max(manifest.get("chunk_count") or 0, 1):
+        held = 1
+    if held < named:
+        raise ValueError(f"this archive names {named} index shards and holds {held}: a build ran while it was "
+                         "written. Nothing was changed. Export again from the store it came from.")
+
+
 def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> bool:
     """Extract the known archive members under *dest_dir* with path traversal protection.
 
@@ -329,7 +461,9 @@ def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> bool:
     root = dest_dir.resolve()
     held_config = False
     with tarfile.open(archive_path, "r:*") as tf:
-        for member in tf.getmembers():
+        members = tf.getmembers()
+        _refuse_cut_archive(tf, members)
+        for member in members:
             if member.name == "manifest.json" or not member.isfile():
                 continue
             target = (root / member.name).resolve()
@@ -639,14 +773,14 @@ def store_holds_data(store: Path) -> bool:
     return False
 
 
-def _take_build_lock(store: Path) -> int:
-    """The build lock of *store*, or RuntimeError when a build holds it."""
+def _take_build_lock(store: Path, unchanged: str = "Nothing was changed.", wait: float = 0) -> int:
+    """The build lock of *store*, or RuntimeError when a build still holds it after *wait* seconds."""
     from synapt.recall.cli import _acquire_build_lock, _build_lock_busy_message
 
-    lock = _acquire_build_lock(store, timeout=0)
+    lock = _acquire_build_lock(store, timeout=wait)
     if lock is None:
         raise RuntimeError(f"a build is using {store} ({_build_lock_busy_message(store)}). "
-                           "Nothing was changed. Try again when it ends.")
+                           f"{unchanged} Try again when it ends.")
     return lock
 
 
@@ -750,6 +884,7 @@ def import_recall_archive(
         extracted_dir = Path(tmp) / "archive"
         extracted_dir.mkdir(parents=True, exist_ok=True)
         settings_skipped = _safe_extract_archive(archive_path, extracted_dir)
+        _refuse_missing_shards(extracted_dir / "index", manifest)
 
         if mode == "replace":
             wt_map = _worktree_name_map(extracted_dir, project_dir)
