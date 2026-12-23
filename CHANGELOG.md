@@ -63,6 +63,11 @@ All notable changes to synapt are documented here.
   said since the last build is no longer shown as the line before another agent's result.
   A server that is open when another process finishes a full build loads that build at
   its next call instead of within five minutes.
+- A server that starts on a store with new turns no longer computes vectors for them
+  and throws them away. The turns said since the last build are kept in a side table,
+  which has no place for a vector, so this work was repeated at every start, and on
+  some stores the vector build could not finish. They get their vectors after the next
+  build, and `recall_stats` says how many are waiting.
 - `synapt recall export` and `import` carry a fixed list of known files. Settings
   and sync state stay with the store they are in: an import never changes either,
   and says so when the archive held settings.
