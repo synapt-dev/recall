@@ -373,6 +373,9 @@ def test_the_first_look_at_an_imported_store_may_be_read_only(project, tmp_path,
     dest = tmp_path / "dest"
     dest.mkdir()
     import_recall_archive(dest, out)
+    for path in project_index_dir(dest).rglob("*.db"):
+        # Some systems open such a file all the same, so ask the file: 1 is a rollback journal, 2 is WAL.
+        assert path.read_bytes()[18:20] == b"\x01\x01", f"{path.name} is still in WAL mode"
     db = ShardedRecallDB.open_readonly(project_index_dir(dest))
     assert db.chunk_count() == 3
     db.close()
