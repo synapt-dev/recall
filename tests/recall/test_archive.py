@@ -1728,7 +1728,8 @@ def test_import_with_no_mode_fills_a_store_without_data(tmp_path, has):
     assert _beside(store) == []
 
 
-def test_replace_refuses_while_a_build_holds_the_lock(tmp_path):
+@pytest.mark.parametrize("mode", ["replace", "merge"])
+def test_import_refuses_while_a_build_holds_the_lock(tmp_path, mode):
     from synapt.recall.cli import _acquire_build_lock, _release_build_lock
 
     dest, store = _full_dest(tmp_path)
@@ -1736,11 +1737,30 @@ def test_replace_refuses_while_a_build_holds_the_lock(tmp_path):
     lock = _acquire_build_lock(store, timeout=0)
     try:
         with pytest.raises(RuntimeError, match="a build is using"):
-            import_recall_archive(dest, archive, mode="replace")
+            import_recall_archive(dest, archive, mode=mode)
     finally:
         _release_build_lock(lock)
     assert _files(store) == was and _beside(store) == []
-    import_recall_archive(dest, archive, mode="replace")  # control: it works once the lock is free
+    import_recall_archive(dest, archive, mode=mode)  # control: it works once the lock is free
+
+
+def test_a_merge_holds_the_build_lock_while_it_writes_and_lets_it_go(tmp_path, monkeypatch):
+    from synapt.recall import archive as mod
+    from synapt.recall.cli import _acquire_build_lock, _release_build_lock
+
+    dest, store = _full_dest(tmp_path)
+    archive, held, real = _archive_with(tmp_path, {}), [], mod._write_knowledge_jsonl
+
+    def last_write(*a):
+        held.append(_acquire_build_lock(store, timeout=0))
+        return real(*a)
+
+    monkeypatch.setattr(mod, "_write_knowledge_jsonl", last_write)
+    import_recall_archive(dest, archive, mode="merge")
+    assert held == [None]
+    lock = _acquire_build_lock(store, timeout=0)
+    assert lock is not None
+    _release_build_lock(lock)
 
 
 def _folder_below_another_store(tmp_path, kind):

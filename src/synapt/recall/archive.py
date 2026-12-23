@@ -14,6 +14,7 @@ Data flow:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import io
 import json
@@ -620,24 +621,30 @@ def store_holds_data(store: Path) -> bool:
     return False
 
 
+def _take_build_lock(store: Path) -> int:
+    """The build lock of *store*, or RuntimeError when a build holds it."""
+    from synapt.recall.cli import _acquire_build_lock, _build_lock_busy_message
+
+    lock = _acquire_build_lock(store, timeout=0)
+    if lock is None:
+        raise RuntimeError(f"a build is using {store} ({_build_lock_busy_message(store)}). "
+                           "Nothing was changed. Try again when it ends.")
+    return lock
+
+
 def _swap_in_store(new_store: Path, store: Path) -> Path | None:
     """Put a copy of *new_store* at *store*; return where the earlier store is kept, or None if it held no data.
 
     The copy is made beside the live store and swapped in by two renames, so a failed copy never touches the live
     one. A stop between the renames is repaired by ``core._repair_stopped_import``.
     """
-    from synapt.recall.cli import _acquire_build_lock, _build_lock_busy_message, _release_build_lock
+    from synapt.recall.cli import _release_build_lock
 
     stamp = f"{int(time.time())}-{secrets.token_hex(4)}"
     incoming = store.with_name(INCOMING_PREFIX + stamp)
     before = store.with_name(BEFORE_IMPORT_PREFIX + stamp)
     store.parent.mkdir(parents=True, exist_ok=True)
-    lock = None
-    if store.exists():
-        lock = _acquire_build_lock(store, timeout=0)
-        if lock is None:
-            raise RuntimeError(f"a build is using {store} ({_build_lock_busy_message(store)}). "
-                               "Nothing was changed. Try again when it ends.")
+    lock = _take_build_lock(store) if store.exists() else None
     try:
         shutil.copytree(new_store, incoming)
         if store.exists():
@@ -733,7 +740,7 @@ def import_recall_archive(
     archive_path = archive_path.expanduser().resolve()
     manifest = _load_archive_manifest(archive_path)
 
-    with tempfile.TemporaryDirectory(prefix="synapt-recall-import-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="synapt-recall-import-") as tmp, contextlib.ExitStack() as at_end:
         extracted_dir = Path(tmp) / "archive"
         extracted_dir.mkdir(parents=True, exist_ok=True)
         settings_skipped = _safe_extract_archive(archive_path, extracted_dir)
@@ -764,7 +771,10 @@ def import_recall_archive(
             return summary
 
         # Merge mode
+        from synapt.recall.cli import _release_build_lock
+
         data_dir.mkdir(parents=True, exist_ok=True)
+        at_end.callback(_release_build_lock, _take_build_lock(data_dir))  # held to the end of the merge
 
         # The index first: it reads every chunk of both stores, and refuses before anything is written.
         merged_index_stats = _rebuild_merged_index(
