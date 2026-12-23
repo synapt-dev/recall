@@ -6264,6 +6264,46 @@ def describe_root_source(project_dir: Path | None = None) -> str:
     return _resolve_root_and_source(project_dir)[1]
 
 
+def _root_around(root: Path, *, nearest_store: bool) -> Path | None:
+    """The root whose store recall uses from *root*, or None when nothing around it says so."""
+    # Priority 1: git worktree → resolve to main worktree root
+    main_root = _git_main_worktree_root(root)
+    boundary = main_root
+
+    # Priority 2: GitGrip gripspace → resolve to gripspace root
+    # If CWD (or resolved root) is inside a gripspace, prefer the
+    # gripspace root so all constituent repos share one recall index.
+    grip_root = _find_gripspace_root(boundary if boundary is not None else root)
+    if grip_root is not None:
+        boundary = grip_root
+
+    # Priority 0c (ambient only): an already-initialized store nested
+    # strictly between `root` and `boundary` (inclusive of both ends)
+    # wins over the boundary -- it is the more specific, already-
+    # established coordinate, and the walk-up must not skip past it to
+    # an enclosing desk's root. Bounded at `boundary` on purpose: a
+    # store existing further out, between the boundary and $HOME, is
+    # not nested under this project and must never hijack resolution --
+    # see _nearest_existing_store_root's docstring for the leaked-store
+    # incident that made this bound load-bearing rather than cosmetic.
+    # Skipped when project_data_dir was passed a project_dir: a deliberate
+    # root is the caller's own choice, same as its env-override suppression.
+    nearest_store_root = (
+        _nearest_existing_store_root(
+            root, stop_at=boundary if boundary is not None else root
+        )
+        if nearest_store
+        else None
+    )
+    return nearest_store_root if nearest_store_root is not None else boundary
+
+
+def store_used_from(folder: Path) -> Path:
+    """The store recall uses when run in *folder* with no root set. Only looks; nothing is made or moved."""
+    folder = folder.resolve()
+    return (_root_around(folder, nearest_store=True) or folder) / ".synapt" / "recall"
+
+
 def project_data_dir(project_dir: Path | None = None) -> Path:
     """Return the root synapt recall data directory.
 
@@ -6308,40 +6348,9 @@ def project_data_dir(project_dir: Path | None = None) -> Path:
     else:
         root = (project_dir or Path.cwd()).resolve()
 
-        # Priority 1: git worktree → resolve to main worktree root
-        main_root = _git_main_worktree_root(root)
-        boundary = main_root
-
-        # Priority 2: GitGrip gripspace → resolve to gripspace root
-        # If CWD (or resolved root) is inside a gripspace, prefer the
-        # gripspace root so all constituent repos share one recall index.
-        grip_root = _find_gripspace_root(boundary if boundary is not None else root)
-        if grip_root is not None:
-            boundary = grip_root
-
-        # Priority 0c (ambient only): an already-initialized store nested
-        # strictly between `root` and `boundary` (inclusive of both ends)
-        # wins over the boundary -- it is the more specific, already-
-        # established coordinate, and the walk-up must not skip past it to
-        # an enclosing desk's root. Bounded at `boundary` on purpose: a
-        # store existing further out, between the boundary and $HOME, is
-        # not nested under this project and must never hijack resolution --
-        # see _nearest_existing_store_root's docstring for the leaked-store
-        # incident that made this bound load-bearing rather than cosmetic.
-        # Skipped when project_dir was explicitly passed: a deliberate root
-        # is the caller's own choice, same as the env-override suppression
-        # above.
-        nearest_store_root = (
-            _nearest_existing_store_root(
-                root, stop_at=boundary if boundary is not None else root
-            )
-            if project_dir is None
-            else None
-        )
-        if nearest_store_root is not None:
-            root = nearest_store_root
-        elif boundary is not None:
-            root = boundary
+        around = _root_around(root, nearest_store=project_dir is None)
+        if around is not None:
+            root = around
         elif project_dir is None and root == Path.home().resolve():
             # AMBIENT inference (no project_dir passed) that falls all the way to
             # $HOME — a store sitting above every project on the machine — is
@@ -6357,6 +6366,15 @@ def project_data_dir(project_dir: Path | None = None) -> Path:
                 "spawn) or SYNAPT_RECALL_ROOT, or run from inside the workspace."
             )
 
+    return store_at_root(root)
+
+
+def store_at_root(root: Path) -> Path:
+    """The store inside *root* itself, for a root that is already worked out.
+
+    Never walks up, so a plain folder inside a workspace or a checkout keeps its own store. Moves a store from its
+    two older places when the new one does not exist.
+    """
     new_dir = root / ".synapt" / "recall"
 
     # Guarded before the legacy-migration tail below, which renames real

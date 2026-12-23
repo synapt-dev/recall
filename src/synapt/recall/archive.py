@@ -27,7 +27,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from synapt.recall.core import BEFORE_IMPORT_PREFIX, INCOMING_PREFIX, project_data_dir, project_archive_dir
+from synapt.recall.core import (
+    BEFORE_IMPORT_PREFIX, INCOMING_PREFIX, project_archive_dir, project_data_dir, store_at_root, store_used_from,
+)
 
 ARCHIVE_FORMAT_VERSION = "1"
 ARCHIVE_EXTENSION = ".synapt-archive"
@@ -74,11 +76,6 @@ def _resolve_project_dir(project_dir: Path | None) -> Path:
         f"resolved recall data dir has an unexpected shape: {data_dir} "
         f"(expected <root>/.synapt/recall); refusing to guess the root"
     )
-
-
-def _index_dir(project_dir: Path) -> Path:
-    """Return the recall index directory for *project_dir*."""
-    return _data_dir(project_dir) / "index"
 
 
 def _has_index(index_dir: Path) -> bool:
@@ -680,7 +677,9 @@ def import_recall_archive(
     *project_dir* follows the same rule as :func:`export_recall_archive`:
     ``None`` resolves via ``SYNAPT_RECALL_ROOT`` / ``GRIPSPACE_ROOT`` and
     inference; an explicit root suppresses the override, so pass one only when
-    you truly know it.
+    you truly know it. The root is worked out once and the archive lands in the
+    store inside it, never in one further up. An explicit root from which recall
+    uses another store raises ValueError and changes nothing.
 
     The returned summary's ``data_dir`` is the RESOLVED destination store
     this import wrote into, recorded after inference. The archive's own
@@ -691,16 +690,25 @@ def import_recall_archive(
     key is omitted rather than set to ``None``, so absent reads as absent.
     ``settings_skipped`` is True when the archive held a config file.
     """
-    project_dir = _resolve_project_dir(project_dir)
+    by_name = project_dir is not None
+    project_dir = _resolve_project_dir(project_dir).resolve()
     if mode not in {None, "replace", "merge"}:
         raise ValueError("mode must be 'replace' or 'merge'")
 
-    project_dir = project_dir.resolve()
-    if mode is None:
-        store = _data_dir(project_dir)
-        if store_holds_data(store):
+    if by_name:
+        used = store_used_from(project_dir)
+        if used.resolve() != (project_dir / ".synapt" / "recall").resolve():
             raise ValueError(
-                f"the store at {store} already holds data. Nothing was changed. Choose merge to add the archive to "
+                f"with no root set, recall run in {project_dir} uses the store at {used}, not one in that folder. "
+                "Nothing was changed. "
+                f"To import into that store, name {used.parent.parent}. "
+                f"To import into the folder, set SYNAPT_RECALL_ROOT={project_dir} and leave out --path."
+            )
+    data_dir = store_at_root(project_dir)
+    if mode is None:
+        if store_holds_data(data_dir):
+            raise ValueError(
+                f"the store at {data_dir} already holds data. Nothing was changed. Choose merge to add the archive to "
                 "it, or replace to swap it for the archive (your earlier store is kept beside it). "
                 "On the command line: --merge or --replace."
             )
@@ -713,7 +721,6 @@ def import_recall_archive(
         extracted_dir.mkdir(parents=True, exist_ok=True)
         settings_skipped = _safe_extract_archive(archive_path, extracted_dir)
 
-        data_dir = _data_dir(project_dir)
         if mode == "replace":
             wt_map = _worktree_name_map(extracted_dir, project_dir)
             for src_name, dst_name in wt_map.items():
@@ -781,7 +788,7 @@ def import_recall_archive(
 
         merged_index_stats = _rebuild_merged_index(
             data_dir / "index",
-            _index_dir(project_dir),
+            data_dir / "index",
             extracted_dir / "index",
         )
 

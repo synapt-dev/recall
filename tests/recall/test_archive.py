@@ -1587,3 +1587,104 @@ def test_replace_refuses_while_a_build_holds_the_lock(tmp_path):
         _release_build_lock(lock)
     assert _files(store) == was and _beside(store) == []
     import_recall_archive(dest, archive, mode="replace")  # control: it works once the lock is free
+
+
+def _folder_below_another_store(tmp_path, kind):
+    """A seeded store, and a folder without one from which recall uses that store."""
+    import subprocess
+
+    above = _seeded(tmp_path / "above")
+    if kind == "a plain folder in a workspace":
+        (above / ".grip").mkdir()
+        named = above / "drafts"
+        named.mkdir()
+    else:
+        who = ["-c", "user.name=t", "-c", "user.email=t@t"]
+        named = tmp_path / "linked"
+        for args in (["init", "-q"], [*who, "commit", "-q", "--allow-empty", "-m", "init"],
+                     ["worktree", "add", "-q", str(named), "-b", "side"]):
+            subprocess.run(["git", "-C", str(above), *args], check=True)
+    return above / ".synapt" / "recall", named
+
+
+def _import(archive, mode, path=None):
+    from synapt.recall.cli import cmd_import
+
+    cmd_import(SimpleNamespace(archive=str(archive), merge=mode == "merge", replace=mode == "replace",
+                               path=str(path) if path else None))
+
+
+@pytest.fixture
+def no_root_set(tmp_path, monkeypatch):
+    monkeypatch.delenv("SYNAPT_RECALL_ROOT", raising=False)
+    monkeypatch.delenv("GRIPSPACE_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+
+BELOW = pytest.mark.parametrize("kind", ["a plain folder in a workspace", "a linked worktree"])
+MODES = pytest.mark.parametrize("mode", ["replace", "merge", None])
+
+
+@MODES
+@BELOW
+def test_import_refuses_a_folder_named_from_which_recall_uses_another_store(tmp_path, monkeypatch, capsys, no_root_set,
+                                                                            kind, mode):
+    above, named = _folder_below_another_store(tmp_path, kind)
+    archive = _archive_with(tmp_path, {})
+    was, beside = _files(above), _beside(above)
+    with pytest.raises(SystemExit) as stop:
+        _import(archive, mode, named)
+    said = capsys.readouterr().err
+    assert stop.value.code == 1 and "Nothing was changed" in said
+    monkeypatch.chdir(named)
+    used = project_data_dir()  # what recall really uses from there
+    assert used.resolve() == above.resolve()
+    assert f"uses the store at {used}," in said and f"name {used.parent.parent}." in said
+    assert f"SYNAPT_RECALL_ROOT={named.resolve()} " in said
+    assert _files(above) == was and _beside(above) == beside
+    assert not (named / ".synapt").exists()
+
+
+@MODES
+@BELOW
+def test_import_with_the_root_variable_lands_in_that_folder(tmp_path, monkeypatch, capsys, no_root_set, kind, mode):
+    above, named = _folder_below_another_store(tmp_path, kind)
+    archive = _archive_with(tmp_path, {})
+    assert project_data_dir(named).resolve() == above.resolve()  # control: a second look at the folder goes up
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(named))
+    was, beside = _files(above), _beside(above)
+    _import(archive, mode)
+    store = named / ".synapt" / "recall"
+    assert f"store={store.resolve()}" in capsys.readouterr().out
+    assert project_data_dir().resolve() == store.resolve()  # recall with the variable set reads what was imported
+    assert (store / "reminders.json").exists() and (store / "index").is_dir()
+    assert _files(above) == was and _beside(above) == beside
+
+
+@BELOW
+def test_import_into_the_root_above_works_when_it_is_named(tmp_path, no_root_set, kind):
+    above, _ = _folder_below_another_store(tmp_path, kind)
+    (above / "mine.db").write_text("only here")
+    _import(_archive_with(tmp_path, {}), "replace", above.parent.parent)
+    assert (above / "reminders.json").exists() and not (above / "mine.db").exists()
+
+
+@pytest.mark.parametrize("own", ["its own store", "a plain checkout around it"])
+def test_import_into_a_folder_named_works_when_recall_uses_its_own_store(tmp_path, no_root_set, own):
+    from synapt.recall.core import _gripspace_cache
+
+    above = _seeded(tmp_path / "above")
+    named = above / "drafts"
+    if own == "its own store":
+        _seeded(named)  # before the marker: seeding a folder in a workspace fills the workspace's store
+        (above / ".grip").mkdir()
+        _gripspace_cache.clear()
+        assert project_data_dir(named).resolve() == (above / ".synapt" / "recall").resolve()  # control: it goes up
+    else:
+        named.mkdir()
+        (above / ".git").mkdir()
+    store = named / ".synapt" / "recall"
+    was = _files(above / ".synapt" / "recall")
+    _import(_archive_with(tmp_path, {"index/new.txt": "in"}), "replace", named)
+    assert (store / "index" / "new.txt").read_text() == "in"
+    assert _files(above / ".synapt" / "recall") == was

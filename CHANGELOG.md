@@ -45,6 +45,9 @@ All notable changes to synapt are documented here.
 - `synapt recall export` and `import` carry a fixed list of known files. Settings
   and sync state stay with the store they are in: an import never changes them,
   and says so when the archive held some.
+- `synapt recall import --path FOLDER` never writes to a store above that folder.
+  When recall run there uses another store, the import is refused, nothing is
+  changed, and both paths are printed.
 
 ### Removed
 

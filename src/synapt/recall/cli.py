@@ -6179,7 +6179,7 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     import_mode = import_parser.add_mutually_exclusive_group()
     import_mode.add_argument("--merge", action="store_true", help="Merge imported data into existing recall state")
     import_mode.add_argument("--replace", action="store_true", help="Replace existing recall state; the earlier store is kept beside it")
-    import_parser.add_argument("--path", default=None, help="Workspace root to import into (default: SYNAPT_RECALL_ROOT, else GRIPSPACE_ROOT, else inferred from git/gripspace, else the current directory; $HOME is refused, not used)")
+    import_parser.add_argument("--path", default=None, help="Workspace root to import into; refused when recall uses another store from there (default: SYNAPT_RECALL_ROOT, else GRIPSPACE_ROOT, else inferred from git/gripspace, else the current directory; $HOME is refused, not used)")
 
     # Transcript (display/save a session)
     transcript_parser = subparsers.add_parser("transcript", help="Display or save a session transcript")
