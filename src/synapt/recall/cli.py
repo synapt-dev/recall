@@ -3674,7 +3674,8 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
         return
 
     from synapt.recall.consolidate import (
-        consolidate, _resolve_consolidation_model, inference_refusal_detail,
+        consolidate, _resolve_consolidation_model, failed_groups_detail, inference_refusal_detail,
+        set_aside_detail,
     )
 
     project = Path.cwd().resolve()
@@ -3692,6 +3693,8 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
         min_entries=args.min_entries,
         adapter_path=getattr(args, "adapter_path", ""),
     )
+    if result.groups_set_aside:
+        print(f"[consolidate] {set_aside_detail(result)}")
 
     if args.dry_run:
         if result.clusters_found:
@@ -3719,7 +3722,11 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
     if result.nodes_deduped:
         parts.append(f"{result.nodes_deduped} deduped")
 
-    if parts:
+    if result.groups_failed:
+        print(f"\n[consolidate] {failed_groups_detail(result)}")
+        if parts:
+            print(f"[consolidate] Knowledge nodes: {', '.join(parts)}.")
+    elif parts:
         print(f"\n[consolidate] Done! Knowledge nodes: {', '.join(parts)}.")
     else:
         print(f"\n[consolidate] No knowledge extracted from {result.entries_processed} entries.")
@@ -3730,6 +3737,8 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
         print(f"[consolidate] the model returned {result.nodes_emitted} node(s); "
               f"{result.nodes_rejected} rejected by the content filters"
               f"{': ' + shown if shown else ''}.", file=sys.stderr)
+    if result.groups_failed:
+        sys.exit(1)
 
 
 def cmd_remind(args: argparse.Namespace) -> None:

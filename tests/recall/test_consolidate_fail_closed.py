@@ -2,7 +2,8 @@
 
 When every inference attempt fails (no backend, or the backend raises), the CLI exits 1 with the
 reason on stderr and the MCP tool returns a refusal. A run where the model did run keeps its old
-output and exit code: nothing found, an unparseable reply, a mixed run, a dry run, a cache hit.
+output and exit code: nothing found, a retry that worked, a dry run, a cache hit. A reply that could
+not be read is no refusal, but the group counts as failed and the exit code is 1.
 
 The client getter is forged, so no real model runs and the rows behave the same on every platform.
 """
@@ -140,12 +141,12 @@ def test_cli_model_ran_returned_nothing_stays_zero(project, monkeypatch, capsys)
     assert "No knowledge extracted" in out
 
 
-def test_cli_unparseable_stays_zero(project, monkeypatch, capsys):
+def test_cli_unparseable_is_a_failed_group(project, monkeypatch, capsys):
     _write_journal(project, ["auth"])
     _client(monkeypatch, FakeClient(["this is not json"]))
     code, out, err = _cli(capsys)
-    assert code is None
-    assert "No knowledge extracted" in out
+    assert code == 1
+    assert "0 of 1 groups done, 1 failed: the model's reply could not be read." in out
     assert "refused" not in err
 
 
