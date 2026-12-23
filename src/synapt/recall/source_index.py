@@ -291,21 +291,28 @@ def search_registered_sources(request: SourceSearchRequest) -> list[SourceSearch
 def _source_result_in_window(
     result: SourceSearchResult, request: SourceSearchRequest
 ) -> bool:
-    """Apply the caller's date window even when a provider omits that filter."""
+    """Apply the caller's date window even when a provider omits that filter.
 
-    if request.after is None and request.before is None:
+    A bound with no zone is UTC, as for transcripts, and an empty one is no bound.
+    """
+
+    if not request.after and not request.before:
         return True
     try:
         observed = datetime.fromisoformat(result.observed_at.replace("Z", "+00:00"))
         if observed.tzinfo is None:
             return False
-        if request.after is not None:
+        if request.after:
             after = datetime.fromisoformat(request.after.replace("Z", "+00:00"))
-            if after.tzinfo is None or observed < after:
+            if after.tzinfo is None:
+                after = after.replace(tzinfo=timezone.utc)
+            if observed < after:
                 return False
-        if request.before is not None:
+        if request.before:
             before = datetime.fromisoformat(request.before.replace("Z", "+00:00"))
-            if before.tzinfo is None or observed >= before:
+            if before.tzinfo is None:
+                before = before.replace(tzinfo=timezone.utc)
+            if observed >= before:
                 return False
     except ValueError:
         return False

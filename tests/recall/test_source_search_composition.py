@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -238,6 +240,93 @@ def test_compositor_enforces_lifecycle_and_date_window_when_provider_does_not() 
     )
 
     assert results == [current]
+
+
+def _found(observed_at: str, **window) -> bool:
+    """Whether a source result of that time is found inside the caller's date window."""
+    result = replace(_result(), observed_at=observed_at)
+
+    class Provider:
+        def search(self, request: SourceSearchRequest):
+            return [result]
+
+    _clear_source_search_providers()
+    register_source_search_provider("dated-source", Provider())
+    return search_registered_sources(
+        SourceSearchRequest(query="projection", limit=5, **window)
+    ) == [result]
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        {"after": "2026-08-01"},
+        {"before": "2026-10-01"},
+        {"after": "2026-08-01T00:00:00"},
+        {"after": "", "before": ""},
+        {"after": "", "before": "2026-10-01"},
+        {"after": "2026-08-01", "before": ""},
+    ],
+)
+def test_a_date_without_a_zone_keeps_the_source_results_inside_it(window) -> None:
+    assert _found("2026-09-01T12:00:00+00:00", **window)
+
+
+@pytest.fixture(params=["UTC", "America/Chicago", "Asia/Tokyo"])
+def machine_zone(request, monkeypatch: pytest.MonkeyPatch):
+    if not hasattr(time, "tzset"):
+        pytest.skip("this platform cannot change the zone of a running process")
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", request.param)
+        time.tzset()
+        yield request.param
+    time.tzset()
+
+
+def test_a_date_without_a_zone_starts_at_midnight_utc(machine_zone) -> None:
+    midnight = "2026-08-01T00:00:00+00:00"
+    assert _found("2026-09-01T12:00:00+00:00", after="2026-08-01")
+    assert _found(midnight, after="2026-08-01")
+    assert not _found(midnight, before="2026-08-01")
+    assert not _found("2026-07-31T23:59:59+00:00", after="2026-08-01")
+
+
+def test_a_date_with_a_zone_keeps_its_zone() -> None:
+    assert not _found("2026-08-01T05:59:00+00:00", after="2026-08-01T00:00:00-06:00")
+    assert _found("2026-08-01T06:00:00+00:00", after="2026-08-01T00:00:00-06:00")
+
+
+@pytest.mark.parametrize(
+    ("observed_at", "window"),
+    [
+        ("2026-09-01T12:00:00+00:00", {"after": "soon"}),
+        ("2026-09-01T12:00:00+00:00", {"before": "soon"}),
+        ("2026-09-01T12:00:00", {"after": "2026-08-01"}),
+        ("2026-09-01T12:00:00", {"before": "2026-10-01"}),
+    ],
+)
+def test_a_date_or_a_result_time_that_cannot_be_placed_is_left_out(
+    observed_at: str, window
+) -> None:
+    assert not _found(observed_at, **window)
+
+
+def test_recall_search_shows_a_source_result_for_a_date_without_a_zone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    class Provider:
+        def search(self, request: SourceSearchRequest):
+            return [_result()]
+
+    register_source_search_provider("authorized-source", Provider())
+    monkeypatch.setattr(server, "_get_index", lambda: _index("Past session context"))
+    # The cut to a token budget needs an encoding file that may have to be downloaded; this test is about dates.
+    monkeypatch.setattr(server, "_truncate_source_to_tokens", lambda text, _budget: text)
+    _silence_live_and_freshness(monkeypatch, tmp_path)
+
+    rendered = server.recall_search("projection", after="2026-08-01")
+
+    assert "Scope refraction" in rendered
 
 
 def test_explicit_historical_mode_can_return_stale_source_result() -> None:
