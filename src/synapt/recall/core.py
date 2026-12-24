@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from synapt.recall._transcript_line import read_entry
 from synapt.recall.scrub import scrub_text, scrub_value
 
 logger = logging.getLogger("synapt.recall")
@@ -1148,12 +1149,12 @@ def parse_transcript(
         current_segments = [_Seg()]
         saw_tool_result = False
 
-    with open(path, encoding="utf-8", newline="") as f:
+    with open(path, "rb") as f:
         if start_offset:
             f.seek(start_offset)
         for raw_line in f:
             line_start = current_offset
-            line_bytes = len(raw_line.encode("utf-8"))
+            line_bytes = len(raw_line)
             if stop_offset is not None and current_offset + line_bytes > stop_offset:
                 break
             current_offset += line_bytes
@@ -1173,9 +1174,8 @@ def parse_transcript(
             line = raw_line.strip()
             if not line:
                 continue
-            try:
-                entry = json.loads(line)
-            except (json.JSONDecodeError, RecursionError):  # not JSON, or nested too deep to read
+            entry = read_entry(line)
+            if entry is None:
                 continue
 
             entry_type = entry.get("type", "")
@@ -5151,12 +5151,8 @@ class TranscriptIndex:
         )
 
         for line in raw.split("\n"):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = scrub_value(json.loads(line))  # the archived file may be older than a pattern
-            except json.JSONDecodeError:
+            entry = scrub_value(read_entry(line))  # the archived file may be older than a pattern
+            if entry is None:
                 continue
             etype = entry.get("type", "")
             if etype in SKIP_TYPES:
@@ -7194,7 +7190,7 @@ def build_index(
                        DEFAULT_MAX_LINE_BYTES when unset.
 
     Returns:
-        TranscriptIndex over all parsed chunks. Carries three attributes,
+        TranscriptIndex over all parsed chunks. Carries four attributes,
         always present (empty when nothing was skipped/warned) so a caller
         can rely on them without a hasattr check:
         - `.skipped_oversize`: {"name", "dir", "size"} dicts, one per file
@@ -7207,6 +7203,8 @@ def build_index(
           skipped_oversize, a line skip does not mean the file was skipped --
           the file's other lines still parsed and are reflected in the
           returned chunks.
+        - `.failed_files`: {"name", "dir"} dicts, one per file whose reading
+          failed. The next build must read them again.
     """
     config_warnings: list[str] = []
     if max_file_bytes is not None:
@@ -7231,6 +7229,7 @@ def build_index(
         empty.skipped_oversize = []
         empty.config_warnings = config_warnings
         empty.skipped_lines = []
+        empty.failed_files = []
         return empty
 
     forced_subchunk = os.environ.get("SYNAPT_FORCE_SUBCHUNK_MIN_TEXT")
@@ -7275,6 +7274,7 @@ def build_index(
     parsed_files: list[Path] = []  # Track which files were actually parsed
     skipped_oversize: list[dict] = []
     skipped_lines: list[dict] = []
+    failed_files: list[dict] = []
 
     for filepath in jsonl_files:
         stamp = already_indexed.get((filepath.parent.name, filepath.name))
@@ -7320,6 +7320,7 @@ def build_index(
             print(f"  {filepath.name}: {len(chunks)} turns")
         except Exception as e:
             print(f"  {filepath.name}: ERROR - {e}")
+            failed_files.append({"name": filepath.name, "dir": filepath.parent.name})
 
     if skipped:
         print(f"[synapt] Skipped {skipped} already-indexed files")
@@ -7362,8 +7363,9 @@ def build_index(
                                                       subchunk_min_text=0,
                                                       max_line_bytes=line_ceiling)
                         all_chunks.extend(chunks)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        print(f"  {filepath.name}: ERROR - {e}")
+                        failed_files.append({"name": filepath.name, "dir": filepath.parent.name})
                 print(f"[synapt] Re-parsed: {len(all_chunks)} chunks (sub-chunking disabled)")
 
     settle_turn_names(all_chunks, {})  # the full build settles them again, against the store
@@ -7371,4 +7373,5 @@ def build_index(
     result.skipped_oversize = skipped_oversize
     result.config_warnings = config_warnings
     result.skipped_lines = skipped_lines
+    result.failed_files = failed_files
     return result

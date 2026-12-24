@@ -40,6 +40,16 @@ All notable changes to synapt are documented here.
   archive, `synapt recall import --merge` kept only your turn wherever both had one of
   the same number. The turn that comes in now gets its whole session id as its name;
   yours keep theirs. Merge the archive again to get back what an earlier merge left out.
+- **One odd line in a transcript no longer costs the whole session.** A line that is not
+  an object, an empty text, or a byte that is not UTF-8 made recall leave out the
+  session, say `ERROR` once, and pass over the file from then on. Now only that line is
+  left out, for Claude Code and for Codex sessions. Half an emoji, as a program leaves
+  that cuts a text to length, stopped the build of every session; it no longer does. A
+  transcript that was copied but still fails while it is read is named by every build and
+  tried again; a Codex file like that used to count as read, with nothing said. If an
+  earlier build said `ERROR` beside a transcript, or a Codex session lacks turns, run
+  `synapt recall build --full` once.
+  Codex files whose lines end in CR LF are now read at the right place too.
 
 ## [0.31.0] - 2026-12-24
 

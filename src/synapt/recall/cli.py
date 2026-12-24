@@ -65,6 +65,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from synapt.recall._transcript_line import read_entry
 from synapt.recall.core import (
     atomic_json_write,
     format_size,
@@ -1405,6 +1406,7 @@ def _archive_and_build_locked(
     logger.info("build: parsing transcripts from %d source(s)...", len(build_sources))
     skipped_oversize: list[dict] = []
     skipped_lines: list[dict] = []
+    failed_files: list[dict] = []
     config_warnings: list[str] = []
     # Each file's stamp is taken BEFORE it is read. The next build skips a file whose stamp matches,
     # so a stamp taken afterwards would cover words added since the read, and they would stay out.
@@ -1423,6 +1425,7 @@ def _archive_and_build_locked(
         all_chunks.extend(index.chunks)
         skipped_oversize.extend(index.skipped_oversize)
         skipped_lines.extend(index.skipped_lines)
+        failed_files.extend(index.failed_files)
         # Same env override is resolved once per build_source; dedupe by text
         # rather than plumbing it through as a single shared value, since
         # each call already independently prints its own warning line.
@@ -1642,10 +1645,12 @@ def _archive_and_build_locked(
     # in the index (minus the one line, which will be skipped again on the
     # next build regardless of the stamp match). skipped_lines is threaded
     # through as its own manifest key purely for visibility, not staleness.
-    oversize_names = {(s["dir"], s["name"]) for s in skipped_oversize}
+    #
+    # A file whose reading failed is left out too, so that the next build reads it again.
+    not_read = {(s["dir"], s["name"]) for s in [*skipped_oversize, *failed_files]}
     source_files = []
     for build_source, fp, st in stamps:
-        if (build_source.name, fp.name) in oversize_names:
+        if (build_source.name, fp.name) in not_read:
             continue
         source_files.append({
             "name": fp.name,
@@ -1974,10 +1979,12 @@ def _archive_and_build_locked(
             archive_paths=archive_paths,
         ).digest == signature_at_read.digest
     )
-    if inputs_stable and compaction_indexed:
+    if inputs_stable and compaction_indexed and not failed_files:
         db.save_manifest(signature_to_manifest(signature_at_read))
     elif not compaction_indexed:
         print("  Note: compaction summary indexing failed; next run will not skip")
+    elif failed_files:
+        print(f"  Note: {len(failed_files)} transcript(s) could not be read; next run will try again")
     else:
         print("  Note: input changed during the build; next run will not skip")
 
@@ -3425,14 +3432,10 @@ def cmd_transcript(args: argparse.Namespace) -> None:
     print("=" * 60)
 
     turn_count = 0
-    with open(target, encoding="utf-8") as f:
+    with open(target, "rb") as f:
         for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
+            entry = read_entry(line)
+            if entry is None:
                 continue
 
             if _is_real_user_message(entry):
