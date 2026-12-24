@@ -66,6 +66,13 @@ All notable changes to synapt are documented here.
   file is not valid JSON (a trailing comma left by a hand edit): it leaves the file
   byte for byte as it was and says why. It used to treat the file as empty and
   write back only the hooks, losing every other setting.
+- On Windows, the session-start hook gives an agent its context again. Where the
+  machine's code page has no arrow, as the common 1252 has not, the hook ended with
+  an error and printed nothing; 0.30.2 does so too. `synapt recall hook` and
+  `synapt recall startup` now write UTF-8 on every system.
+- One transcript line that is nested too deep for Python to read, about a thousand
+  levels on 3.10 and 3.11, no longer stops a build. The line is left out and the
+  rest of the session is read.
 - The MCP server no longer holds two copies of its index while it reloads. After
   a write to the store, the next search reloads the index, and the old copy used
   to stay in memory until the new one was ready, so a server that wrote and

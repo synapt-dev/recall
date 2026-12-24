@@ -45,7 +45,7 @@ def seen_by_git(project):
 def recall(project, *args):
     event = {"source": "startup", "session_id": SESSION, "cwd": str(project)}
     done = subprocess.run([sys.executable, "-m", "synapt.recall.cli", *args], cwd=project, input=json.dumps(event),
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=60)
     assert done.returncode == 0, done.stderr
     assert (project / ".synapt" / "recall").is_dir(), done.stderr  # it did make a store
 

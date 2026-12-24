@@ -4785,6 +4785,18 @@ def _dev_loop_activation_prompt(project: Path) -> str | None:
     )
 
 
+def _write_stdout_as_utf8() -> None:
+    """Make stdout UTF-8, which the context for an agent is written, counted and read in.
+
+    On Windows a pipe takes the code page of the machine, and one sign that is not in it, such as the arrow
+    in the head line of a wake, ended the whole command. What UTF-8 cannot hold, half a surrogate pair, is
+    replaced.
+    """
+    reconfigure = getattr(sys.stdout, "reconfigure", None)  # a stream that a caller put there may have none
+    if reconfigure is not None:
+        reconfigure(encoding="utf-8", errors="replace")
+
+
 def cmd_startup(args: argparse.Namespace) -> None:
     """Generate startup context for any tool (Codex, Claude, etc.).
 
@@ -4796,6 +4808,7 @@ def cmd_startup(args: argparse.Namespace) -> None:
         synapt recall startup --compact    # single-line summary
         synapt recall startup --json       # machine-readable output
     """
+    _write_stdout_as_utf8()
     project = Path.cwd().resolve()
 
     # Optional: compact journal before surfacing (same as SessionStart)
@@ -4930,6 +4943,7 @@ def cmd_hook(args: argparse.Namespace) -> None:
     Called directly from Claude Code hooks config:
         "command": "synapt recall hook session-start"
     """
+    _write_stdout_as_utf8()
     # Read the hook payload (JSON on stdin). SessionStart carries ``source``:
     # "startup" | "resume" | "clear" | "compact" | "fork". It used to be
     # drained and discarded; it is the one field that says WHY we are waking.
