@@ -243,6 +243,16 @@ move it back: the file still holds those sessions, and a key in them too.
 - `synapt init` no longer copies the `dev-loop` Codex skill into `~/.codex`, and
   the package no longer ships it.
 
+### Known issues
+
+Both were in earlier versions too. This version does not mend them; the README now says them.
+
+- Anthropic memory tool: a later session lists saved text under a new name, and
+  `delete`, `rename` or `str_replace` there leaves the earlier text in recall,
+  though `delete` answers that it succeeded.
+- CrewAI: the search of `SynaptMemory` does not rank by meaning; with CrewAI
+  1.15.17 every record gets the same similarity.
+
 ## [0.30.2] - 2026-12-22
 
 Patch release with one change: Hugging Face sync uploads only to a private
