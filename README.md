@@ -289,7 +289,19 @@ response = client.beta.messages.run_tools(
 
 An async variant (`SynaptAsyncMemoryTool`) is available for `AsyncAnthropic` clients.
 
-What `create`, `str_replace` and `insert` write is saved to recall as knowledge that later sessions can see. A later session lists the 200 records written last, each under a new name; an edit or `delete` there changes the same record, also when the record is a fact you saved another way. A write that recall refuses, such as an empty file or a text longer than 4,000 characters, comes back as an error. `clear_all_memory` removes the files this tool wrote and keeps facts saved another way. A deleted or cleared file is hidden from search and from later sessions; its text stays in the store. To search recall yourself, call `memory.get_context("your question")`; what kind of search that is depends on your install, see the note above.
+What `create`, `str_replace` and `insert` write is saved to recall as knowledge that later sessions can see, under a new name. If you pass `project_root`, it must be the folder recall saves to: `SYNAPT_RECALL_ROOT` if that is set, then `GRIPSPACE_ROOT` if that is set, otherwise the current project. With any other folder, later sessions do not list the files.
+
+**Known limits in 0.31.0, fixed in the next release:**
+
+- **Some writes are lost, although the tool answers that the file was created or edited:** an empty text, a text longer than 4,000 characters, any text at a path that was deleted or renamed before, and any text the store could not take, for example while another process was writing to it.
+- `create` at a path that an earlier session used replaces that session's text.
+- A later session may not list a file that was saved. It shows only the 200 records with the highest confidence, deleted ones counted, and it looks in another folder when `SYNAPT_RECALL_ROOT` or `GRIPSPACE_ROOT` is set and `project_root` is not.
+- In a later session, `delete`, `rename`, `str_replace` or `insert` leaves the earlier text in recall.
+- `delete` on a folder leaves the files in folders inside it, and `clear_all_memory` removes nothing from recall.
+
+**From the next release after 0.31.0:** a later session lists the 200 records written last, each under a new name; an edit or `delete` there changes the same record, also when the record is a fact you saved another way. A write that recall refuses, such as an empty file or a text longer than 4,000 characters, comes back as an error. `clear_all_memory` removes the files this tool wrote and keeps facts saved another way. A deleted or cleared file is hidden from search and from later sessions; its text stays in the store.
+
+To search recall yourself, call `memory.get_context("your question")`; what kind of search that is depends on your install, see the note above.
 
 ### OpenAI Agents SDK
 
