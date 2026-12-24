@@ -599,7 +599,7 @@ Use synapt as the memory and coordination substrate beneath higher-level agent o
 
 LOCOMO evaluates long conversational memory over 10 conversations and 1540 QA pairs.
 
-*Selected published LOCOMO results as of 2026-05-21. Methodologies vary across systems including judge model, benchmark harness, and conversation count. This table does not present a comparable leaderboard. synapt's 72.4 is the March 2026 audited reproducible run under the gpt-4o-mini judge methodology matching the Mem0 paper. Rows marked `[methodology-caveat]` use different judge models or harnesses and are not directly comparable to synapt's audited run. Rows marked `[historical: ENGRAM paper]` reflect each system's score as published in the ENGRAM paper Table 1 with the shared gpt-4o-mini backbone, which may have been superseded by newer releases from those systems under different methodologies.*
+*Selected published LOCOMO results as of 2026-05-21. Methodologies vary across systems including judge model, benchmark harness, and conversation count. This table does not present a comparable leaderboard. synapt's 72.4 is from our audit of March 2026, with gpt-4o-mini as the judge. Rows marked `[methodology-caveat]` use different judge models or harnesses and are not directly comparable to synapt's audited run. Rows marked `[historical: ENGRAM paper]` reflect each system's score as published in the ENGRAM paper Table 1 with the shared gpt-4o-mini backbone, which may have been superseded by newer releases from those systems under different methodologies.*
 
 | System | LOCOMO J-score | Multi-Hop | Temporal | Methodology / Source |
 |--------|---------------:|----------:|---------:|----------------------|
@@ -618,7 +618,7 @@ LOCOMO evaluates long conversational memory over 10 conversations and 1540 QA pa
 | Zep `[historical: ENGRAM paper]` | 42.29 ± 0.18 | 42.10 | 19.47 | ENGRAM paper Table 1; see Zep\* row for the Memobase-team corrected number |
 
 What matters for the pitch:
-- synapt's 72.4 is reproducible end-to-end against published methodology including the gpt-4o-mini judge, 1540 questions, and 10 conversations from the Mem0 paper
+- synapt's 72.4 was scored by gpt-4o-mini on the 1540 questions of LOCOMO's 10 conversations; the files of the audit's runs are not published
 - the local-first 3B path achieves the same audited overall score on commodity hardware
 - LOCOMO rankings shift with judge model, harness version, and OSS-versus-managed-platform scope. This table does not assert a leaderboard position
 
