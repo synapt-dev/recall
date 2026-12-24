@@ -606,20 +606,18 @@ LOCOMO evaluates long conversational memory over 10 conversations and 1540 QA pa
 | EverCore `[methodology-caveat]` | 93.05 | — | — | EverOS repo + EverMemOS paper ([arXiv:2601.02163](https://arxiv.org/abs/2601.02163)); judge/harness pending verification |
 | Hindsight `[methodology-caveat]` | 92.0 (AMB) / 89.61 (paper) | — | — | Hindsight AMB benchmark page + paper ([arXiv:2512.12818](https://arxiv.org/abs/2512.12818)) |
 | MemMachine `[methodology-caveat]` | 91.69 | — | — | [arXiv:2604.04853](https://arxiv.org/abs/2604.04853) + Apache-2.0 repo; gpt-4.1-mini agent mode |
-| Mem0 managed `[methodology-caveat]` | 91.8 / 90.2 | — | — | Mem0 docs May 2026; managed-platform optimizations not in OSS SDK |
+| Mem0 managed `[methodology-caveat]` | 92.5 (top 200) / 91.8 (top 50) | — | — | [mem0ai/memory-benchmarks](https://github.com/mem0ai/memory-benchmarks) README, read 2026-12-24; managed-platform optimizations not in OSS SDK |
 | Engram `[historical: ENGRAM paper]` | 77.55 ± 0.13 | 79.79 | 70.79 | ENGRAM paper Table 1 ([arXiv:2511.12960](https://arxiv.org/abs/2511.12960)); shared gpt-4o-mini backbone |
-| Zep\* (Memobase-team corrected) `[methodology-caveat]` | 75.14 | — | 79.79 | Memobase LOCOMO docs; supersedes the ENGRAM Zep row |
+| Zep\* (Memobase-team corrected) `[methodology-caveat]` | 75.14 | — | — | Memobase LOCOMO docs; supersedes the ENGRAM Zep row |
 | Memobase v0.0.37 `[methodology-caveat]` | 75.78 | — | **85.05** | Memobase LOCOMO docs; judge may be gpt-4o not gpt-4o-mini |
 | memOS `[historical: ENGRAM paper]` | 72.99 ± 0.14 | 63.70 | 72.68 | ENGRAM paper Table 1 |
 | Full-Context `[historical: ENGRAM paper]` | 72.60 ± 0.07 | — | — | ENGRAM paper Table 1; upper-bound control |
 | **synapt (audited)** | **72.4** | **70.92** | 59.19 | March 2026 audited rerun; gpt-4o-mini judge; Ministral 8B cloud enrich |
-| **synapt local-first** | **72.4** | 67.02 | 61.06 | March 2026 audited rerun; gpt-4o-mini judge; **local 3B on M2 Air** |
 | Mem0 `[historical: ENGRAM paper]` | 64.73 ± 0.17 | 57.85 | 53.34 | ENGRAM paper Table 1; Mem0's newer releases use different methodologies (see Mem0 managed row) |
 | Zep `[historical: ENGRAM paper]` | 42.29 ± 0.18 | 42.10 | 19.47 | ENGRAM paper Table 1; see Zep\* row for the Memobase-team corrected number |
 
 What matters for the pitch:
 - synapt's 72.4 was scored by gpt-4o-mini on the 1540 questions of LOCOMO's 10 conversations; the files of the audit's runs are not published
-- the local-first 3B path achieves the same audited overall score on commodity hardware
 - LOCOMO rankings shift with judge model, harness version, and OSS-versus-managed-platform scope. This table does not assert a leaderboard position
 
 Sources:
