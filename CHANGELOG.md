@@ -70,9 +70,10 @@ move it back: the file still holds those sessions, and a key in them too.
   nothing, since hooks are off unless asked. The `recall_setup` tool follows the
   same defaults: it takes `install_hooks=True` for the hooks and never registers
   the MCP server.
-- **Installed hook commands call the absolute path of `synapt`** instead of the
-  bare name, so they still run when Claude Code starts without the virtualenv on
-  `PATH`. Re-running `--install-hooks` from another install replaces the entries
+- **Hook commands installed by `--install-hooks` call the absolute path of
+  `synapt`** instead of the bare name, so they still run when Claude Code starts
+  without the virtualenv on `PATH`. `synapt recall install-hook` still writes the
+  bare name. Re-running `--install-hooks` from another install replaces the entries
   it wrote earlier rather than adding a second set, and a hook that names the old
   bare command is rewritten.
 - **`synapt recall import` asks how when the store already holds data.** With no
@@ -213,6 +214,15 @@ move it back: the file still holds those sessions, and a key in them too.
 - The server that clients start, `synapt server`, gives the memory of its index back after
   ten minutes with no tool call and loads it again at the next search. 0.30.0 brought this,
   but the timer did not start in that server.
+- **A channel read no longer marks messages as read without a word.** With more
+  than 20 unread, `recall_channel(action="unread")` showed the newest 20 and marked
+  all of them read. It now says first how many older ones it left out, and which
+  read shows them. A plain read moves the mark only when it showed every unread
+  message, so one with a small `limit`, a `msg_type` or a `since` leaves it.
+- **The first search no longer reads every text in the store.** Listing the chunks
+  read each row to its end, texts included, and threw the texts away. It reads two
+  indexes that the store has already. On a made-up store of 1 GB the load read
+  10 MB where it read 663 MB before. A store that lacks an index is read as before.
 
 ### Removed
 
@@ -373,11 +383,6 @@ excludes this changelog entry.
   the empty WAL its own load creates, made the next call reload the whole index,
   which took 9 to 50 seconds on a 275,000-chunk index. A change by another
   writer still reloads. (#1298, #1306)
-- **A channel read no longer marks messages as read without a word.** With more
-  than 20 unread, `recall_channel(action="unread")` showed the newest 20 and marked
-  all of them read. It now says first how many older ones it left out, and which
-  read shows them. A plain read moves the mark only when it showed every unread
-  message, so one with a small `limit`, a `msg_type` or a `since` leaves it.
 - **A channel post that landed reports success.** When the state store was
   locked after the post was written, the post came back as `database is locked`
   and callers posted again. It now returns its id with a note that channel state
@@ -385,10 +390,6 @@ excludes this changelog entry.
   (#1294, #1296)
 - **A posted body is stored as given.** Literal backslash-n and backslash-t
   pairs were rewritten to a newline and a tab before writing. (#1288, #1319)
-- **The first search no longer reads every text in the store.** Listing the chunks
-  read each row to its end, texts included, and threw the texts away. It reads two
-  indexes that the store has already. On a made-up store of 1 GB the load read
-  10 MB where it read 663 MB before. A store that lacks an index is read as before.
 - **A room name cannot reach outside the store.** A room named `../x` wrote one
   directory above the store; `/`, NUL and a backslash are now refused too, by
   post, read and watch alike, with exit 2 from the CLI. Names such as `a..b`
