@@ -1175,7 +1175,7 @@ def parse_transcript(
                 continue
             try:
                 entry = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):  # not JSON, or nested too deep to read
                 continue
 
             entry_type = entry.get("type", "")
@@ -6050,7 +6050,7 @@ def _first_cwd(transcript: Path) -> str | None:
                     continue
                 try:
                     cwd = json.loads(line).get("cwd")
-                except (ValueError, AttributeError):
+                except (ValueError, AttributeError, RecursionError):
                     continue
                 if isinstance(cwd, str) and cwd:
                     return cwd

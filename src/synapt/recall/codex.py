@@ -238,7 +238,7 @@ def _session_cwd_uncached(path: Path) -> Path | None:
                     return None
                 try:
                     entry = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     continue
                 if entry.get("type") != "session_meta":
                     return None
@@ -264,7 +264,7 @@ def is_codex_transcript(path: Path) -> bool:
                     continue
                 try:
                     entry = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     continue
                 return entry.get("type") == "session_meta"
     except OSError:
@@ -279,7 +279,7 @@ def transcript_session_id(path: Path) -> str:
             for line in f:
                 try:
                     entry = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     continue
                 if entry.get("type") == "session_meta":
                     return entry.get("payload", {}).get("id", path.stem)
@@ -545,7 +545,7 @@ def parse_codex_transcript(
 
                 try:
                     entry = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     current_offset += line_bytes
                     continue
 

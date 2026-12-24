@@ -95,6 +95,8 @@ def _whole(line: bytes) -> bool:
         json.loads(line)
     except ValueError:
         return False
+    except RecursionError:
+        return True  # nested too deep to tell, and to call it cut off could drop it for another file's line
     return True
 
 
