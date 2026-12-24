@@ -265,7 +265,7 @@ def test_run_evaluation_applies_recall_gate_to_judged_wins(tmp_path, monkeypatch
     sut = FakeSUT()
 
     monkeypatch.setattr(codememo_eval, "generate_answer", lambda *args, **kwargs: "89% coverage")
-    monkeypatch.setattr(codememo_eval, "judge_answer", lambda *args, **kwargs: 1)
+    monkeypatch.setattr(codememo_eval, "judge_reply", lambda *args, **kwargs: ("CORRECT", "It matches. CORRECT"))
     monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=lambda: _FakeClient()))
 
     summary = codememo_eval.run_evaluation(
@@ -279,6 +279,8 @@ def test_run_evaluation_applies_recall_gate_to_judged_wins(tmp_path, monkeypatch
 
     detailed = json.loads((tmp_path / "results" / "codememo_detailed.json").read_text())
     assert {row["raw_j_score"] for row in detailed} == {1}
+    assert {row["judge_reply"] for row in detailed} == {"It matches. CORRECT"}
+    assert summary["judge_replies_unread"] == 0
     assert {row["j_score"] for row in detailed} == {0}
 
 
