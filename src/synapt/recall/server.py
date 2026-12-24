@@ -897,7 +897,14 @@ def _take_tail(index_dir: Path, token) -> None:  # noqa: ANN001
     without embeddings, so a semantic call after it loads again.
     """
     global _cached_index, _cached_mtime, _cached_has_embeddings
-    fresh = TranscriptIndex.with_tail(_cached_index) if token is not None else None
+    fresh = None
+    if token is not None:
+        try:
+            fresh = TranscriptIndex.with_tail(_cached_index)
+        except Exception as e:
+            # The store could not be read just now, or a tail row went between two reads. The held
+            # index no longer knows the rows our refresh wrote, so it is dropped and the call loads again.
+            logging.getLogger("synapt.recall").warning("Tail swap failed, loading again: %s", e)
     if fresh is None:
         _invalidate_cache()
         return

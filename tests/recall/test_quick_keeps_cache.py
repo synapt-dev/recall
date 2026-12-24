@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -135,6 +136,44 @@ def test_new_chunks_are_found_without_a_full_load(store, monkeypatch):
     assert len(loads) == 1, f"full loads after the append: {len(loads) - 1}"
     # The new index answers from the store, never from a query cache made before the tail.
     assert built == [0]
+
+
+@pytest.mark.parametrize("error", [sqlite3.OperationalError("database is locked"), KeyError(7)])
+def test_a_tail_swap_that_raises_loads_again(store, monkeypatch, error):
+    """The swap raising must cost one full load, not the call: the held index does not know the rows
+    the refresh just wrote, so keeping it would hide the new turn and the one before it."""
+    # The reuse rule is ON here, as in real use: with it off, a kept index would be loaded anew
+    # by the next lookup and the fault could not show.
+    monkeypatch.setenv("RECALL_RELOAD_MIN_AGE_S", "300")
+    transcript, index_dir, loads = store
+    _quick(QUERY)
+    assert len(loads) == 1
+    _append_turn(transcript)
+
+    raised: list[int] = []
+    real_with_tail = TranscriptIndex.with_tail.__func__
+
+    def raise_once(cls, old):
+        if not raised:
+            raised.append(1)
+            raise error
+        return real_with_tail(cls, old)
+
+    monkeypatch.setattr(TranscriptIndex, "with_tail", classmethod(raise_once))
+
+    out = _quick("zephyrquartz")
+
+    assert raised == [1]
+    assert "zephyrquartz" in out
+    assert len(loads) == 2, f"full loads after the failed swap: {len(loads) - 1}"
+    # Nothing new is written before the next call, so nothing but the dropped index can heal it:
+    # the held index must rank the query's turns exactly as a fresh load of the store does.
+    _quick(QUERY)
+    assert len(loads) == 2
+    kept = _ranked(server._get_index(use_embeddings=False), QUERY)
+    fresh = _ranked(TranscriptIndex.load(index_dir), QUERY)
+    assert len(fresh) == 2, fresh
+    assert [cid for cid, _ in kept] == [cid for cid, _ in fresh]
 
 
 def _ranked(index: TranscriptIndex, query: str) -> list[tuple[str, float]]:
