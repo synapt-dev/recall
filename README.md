@@ -289,7 +289,7 @@ response = client.beta.messages.run_tools(
 
 An async variant (`SynaptAsyncMemoryTool`) is available for `AsyncAnthropic` clients.
 
-What `create`, `str_replace` and `insert` write is saved to recall as knowledge that later sessions can see. Known limit: a later session lists it under a new name, and `delete`, `rename` or `str_replace` there leaves the earlier text in recall. To search recall yourself, call `memory.get_context("your question")`; what kind of search that is depends on your install, see the note above.
+What `create`, `str_replace` and `insert` write is saved to recall as knowledge that later sessions can see. A later session lists the 200 records written last, each under a new name; an edit or `delete` there changes the same record, also when the record is a fact you saved another way. A write that recall refuses, such as an empty file or a text longer than 4,000 characters, comes back as an error. `clear_all_memory` removes the files this tool wrote and keeps facts saved another way. A deleted or cleared file is hidden from search and from later sessions; its text stays in the store. To search recall yourself, call `memory.get_context("your question")`; what kind of search that is depends on your install, see the note above.
 
 ### OpenAI Agents SDK
 
