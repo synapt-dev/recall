@@ -385,3 +385,42 @@ def test_r18_a_content_that_is_json_text_is_not_re_encoded_so_the_index_and_the_
     con = sqlite3.connect(str(bdir / "tables.db"))
     assert con.execute("select content from knowledge where id='cccccccccccc'").fetchone()[0] == idx
     con.close()
+
+
+def _save_again(store, content, tags):
+    db = RecallDB(store["db"])
+    db.save_knowledge_nodes([_node("aaaaaaaaaaaa", content, 1, {"tags": tags})])
+    db.close()
+
+
+@pytest.mark.parametrize("content,tags", [
+    (f"deploy notes, contact {VALUE} for the key (v2)", [VALUE, "t"]),
+    ("deploy notes, contact nobody for the key", ["t"]),
+], ids=["the same words", "other words"])
+def test_r19_a_fact_saved_again_leaves_no_words_behind_in_the_word_index(store, content, tags):
+    _save_again(store, content, tags)
+    # The state this row is about: more matches in the word index than rows that carry the value.
+    _, rows, _, matches = count_everywhere(store)
+    assert matches == rows + 1
+    p, _ = run(store, "aaaaaaaaaaaa")
+    assert p.returncode == 0, p.stderr
+    assert count_everywhere(store) == (0, 0, 0, 0)
+    con = sqlite3.connect(str(store["db"]))
+    assert con.execute("select count(*) from knowledge_fts where knowledge_fts match 'deploy'").fetchone()[0] == 2
+    con.execute("insert into knowledge_fts(knowledge_fts, rank) values('integrity-check', 1)")   # raises when they differ
+    con.close()
+
+
+def test_r20_a_store_without_the_word_index_is_still_redacted_and_says_it_could_not_check(store):
+    con = sqlite3.connect(str(store["db"]))
+    for name in ("knowledge_ai", "knowledge_ad", "knowledge_au"):
+        con.execute(f"drop trigger if exists {name}")
+    con.execute("drop table knowledge_fts")
+    con.commit()
+    con.close()
+    p, _ = run(store, "aaaaaaaaaaaa")
+    assert p.returncode == 3 and "in knowledge_fts: -1" in p.stdout, p.stdout + p.stderr
+    assert VALUE not in store["jsonl"].read_text(encoding="utf-8")
+    con = sqlite3.connect(str(store["db"]))
+    assert con.execute("select count(*) from knowledge where instr(content,?)>0 or instr(tags,?)>0", (VALUE, VALUE)).fetchone()[0] == 0
+    con.close()

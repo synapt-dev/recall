@@ -40,6 +40,14 @@ All notable changes to synapt are documented here.
 
 ### Fixed
 
+- A full build and a rescrub keep every session that is in the index and that they do not read again, or whose file gave no turn: the talks of a ChatGPT export, which recall never copies, sessions that came with a merged index, and sessions whose transcript is gone. `synapt recall build --full`, `build --rescrub`, `synapt recall rescrub` and the `recall_build` tool with `incremental` off dropped them without a word. They stay now, are scrubbed for secrets on the way, and the build says how many it kept. A session that is read again replaces the stored one. An index that cannot be read stops such a build before anything is replaced. Deleting a transcript is therefore no longer enough to forget it, and recall has no command yet that forgets one session. The journal keeps a short entry for each session, with its first question; that stays until you remove it from `journal.jsonl`.
+- An upload to a remote store records each file as soon as it is sent, so one that is stopped sends only the rest next time. Its scrubbed copies are made inside the store, and one left by a killed upload is removed by a later one.
+- Secret scrubbing now covers every text in a transcript line, whichever program wrote it, before a build puts it into the index: Claude, Codex and ChatGPT sessions, and channel messages. Saved facts, corrections and reminders are scrubbed before they are saved, and the reply says so when something was taken out. The extra files of a sync are scrubbed too, and one that is not text is not sent. Archived transcript copies are scrubbed as they are made, and an older copy is scrubbed the next time its original is looked at. A build does this for every file; a hook takes about 20 seconds for it, says how many copies still wait, and the next run goes on. A copy whose original is gone stays as it is until a rescrub. The journal file and the channel files on disk are still written as they come.
+- `synapt recall rescrub` rebuilds the index from scrubbed transcripts. It does not yet clean topic groups, saved facts, journals or channel files written earlier, nor the memory files it indexes. An archived transcript it has cleaned stays clean. When two versions of one transcript part from each other, after an import for example, the archive keeps both.
+- An index taken in with `synapt recall import` is not cleaned yet. When the archive holds its transcripts too, `synapt recall rescrub` afterwards cleans the turns that came in. Turns that came without a transcript stay, and are scrubbed on the way.
+- Scrubbing leaves a line with nothing to take out byte for byte as it was, keeps ids, signatures and pictures whole, and replaces a file in one step.
+- `synapt recall setup --sync` says that rebuilds upload by themselves from then on, and where to turn that off.
+- Text is cleaned of more kinds of keys before it is saved: about forty more key forms with a fixed prefix, a quoted value under a name such as `"api_key"` or `password`, and the password in `https://user:password@host`. A quoted value goes and its name and quotes stay, so a JSON line stays valid. In a transcript a value is also known by the name of its field, and the texts of one Codex message are scrubbed together. Ordinary words with `ak-` inside, such as `speak-to-...`, are no longer taken for a key. What the index already holds is not changed by an ordinary build.
 - A topic group is found by the words of its talks again. The step that adds the tags wrote them in the place of the group's text, so when one group matched by a tag or its title, the others that only talked about the word were left out of the short search. An index built before this gets the text back with the next build that has something new to read, or with `synapt recall build --full`.
 - A build stopped part way for memory now says which case you are in: the old index is untouched, the new one is saved and only the later steps are missing, or no index was saved yet. It used to say nothing was recorded, then that no chunks were found. The next build does not read finished files again, a half-written copy of the index is removed, and `synapt resume` counts the stops. After a stopped `synapt recall rescrub` the message says to run rescrub again, since an ordinary build keeps the old text in the index.
 - Sessions whose ids share their first 8 characters all stay in the index. Codex ids
@@ -58,6 +66,13 @@ All notable changes to synapt are documented here.
   file is not valid JSON (a trailing comma left by a hand edit): it leaves the file
   byte for byte as it was and says why. It used to treat the file as empty and
   write back only the hooks, losing every other setting.
+- On Windows, the session-start hook gives an agent its context again. Where the
+  machine's code page has no arrow, as the common 1252 has not, the hook ended with
+  an error and printed nothing; 0.30.2 does so too. `synapt recall hook` and
+  `synapt recall startup` now write UTF-8 on every system.
+- One transcript line that is nested too deep for Python to read, about a thousand
+  levels on 3.10 and 3.11, no longer stops a build. The line is left out and the
+  rest of the session is read.
 - The MCP server no longer holds two copies of its index while it reloads. After
   a write to the store, the next search reloads the index, and the old copy used
   to stay in memory until the new one was ready, so a server that wrote and
@@ -78,6 +93,20 @@ All notable changes to synapt are documented here.
   which has no place for a vector, so this work was repeated at every start, and on
   some stores the vector build could not finish. They get their vectors after the next
   build, and `recall_stats` says how many are waiting.
+- An export is whole, or it is not written. It takes its name only when it is done, so
+  one that stops leaves the earlier archive as it was; each database is copied by SQLite
+  and checked, and a damaged one is named; and it waits up to a minute for a running
+  build, since a build removes files it would pack. `synapt recall import` refuses an
+  archive that is cut off or lacks index files it names, and changes nothing. Before,
+  an export could leave a cut or damaged archive, and an import could take it.
+  An archive you made private is private while it is written too; one that is write-protected
+  is left alone; and an index whose files are gone is named, not exported as an empty one.
+- `synapt recall import --merge` that is stopped part way, or runs out of disk space,
+  no longer costs you your own index. The merged index is copied beside yours and
+  swapped in at the end; after a stop, the next `synapt recall` command or the same
+  import puts yours back. Saved facts that are in `knowledge.jsonl` and not in the
+  index are kept, and when your index was missing the import tells you to run `synapt
+  recall build`. An index folder that is a link is refused before anything changes.
 - `synapt recall export` and `import` carry a fixed list of known files. Settings
   and sync state stay with the store they are in: an import never changes either,
   and says so when the archive held settings.

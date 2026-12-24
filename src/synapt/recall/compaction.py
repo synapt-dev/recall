@@ -55,7 +55,7 @@ def extract_compaction_summaries(path: Path) -> list[dict]:
         for line in stream:
             try:
                 entry = json.loads(line)
-            except (json.JSONDecodeError, TypeError):
+            except (json.JSONDecodeError, TypeError, RecursionError):
                 # Once a boundary is seen, an unreadable intervening record
                 # breaks provenance. Fail closed rather than letting a later
                 # user-authored imitation inherit the stale latch.
