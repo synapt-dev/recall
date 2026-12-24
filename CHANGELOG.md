@@ -4,6 +4,16 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **A saved fact keeps its meaning-search vector when it is written again.** Each
+  write used to replace the stored row, and with it the vector, so after a sync of
+  knowledge, or a correction or merge that rewrites a fact, a search by meaning no longer
+  found those facts until their vectors were made again. The words of a replaced text also
+  stayed in the word index. A fact is now updated in place: its vector stays while the text
+  is the same, and is dropped when the text changes.
+- **A vector is stored only for the text it was made from.** When two saves of one fact
+  crossed, the newer text could end up with the older text's vector.
+
 ## [0.31.0] - 2026-12-24
 
 Minor release. Recall takes keys and passwords out of more of what it saves:

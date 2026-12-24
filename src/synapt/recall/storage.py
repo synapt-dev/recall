@@ -3616,17 +3616,33 @@ class RecallDB:
     # -- knowledge ---------------------------------------------------------
 
     def save_knowledge_nodes(self, nodes: list[dict]) -> None:
-        """Bulk upsert knowledge nodes (INSERT OR REPLACE)."""
+        """Bulk upsert knowledge nodes, each written in place.
+
+        A node that is already stored keeps its row, and its vector while its text is the same. A new text
+        empties the vector, so the old one never stands for it; the backfill makes the new one. (INSERT OR
+        REPLACE made a new row each time: every vector was lost, and the delete it does fires no trigger,
+        so the words of the old text stayed in the word index.)
+        """
         cur = self._conn.cursor()
         for node in nodes:
             cur.execute(
-                "INSERT OR REPLACE INTO knowledge "
+                "INSERT INTO knowledge "
                 "(id, content, category, confidence, source_sessions, "
                 " created_at, updated_at, status, superseded_by, "
                 " contradiction_note, tags, "
                 " valid_from, valid_until, version, lineage_id, "
                 " source_turns, source_offsets) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "embedding = CASE WHEN knowledge.content IS excluded.content THEN knowledge.embedding END, "
+                "content = excluded.content, category = excluded.category, "
+                "confidence = excluded.confidence, source_sessions = excluded.source_sessions, "
+                "created_at = excluded.created_at, updated_at = excluded.updated_at, "
+                "status = excluded.status, superseded_by = excluded.superseded_by, "
+                "contradiction_note = excluded.contradiction_note, tags = excluded.tags, "
+                "valid_from = excluded.valid_from, valid_until = excluded.valid_until, "
+                "version = excluded.version, lineage_id = excluded.lineage_id, "
+                "source_turns = excluded.source_turns, source_offsets = excluded.source_offsets",
                 (
                     node["id"],
                     node["content"],
@@ -3650,7 +3666,7 @@ class RecallDB:
         self._conn.commit()
 
     def upsert_knowledge_node(self, node: dict) -> None:
-        """Insert or replace a single knowledge node."""
+        """Insert a single knowledge node, or update it in place."""
         self.save_knowledge_nodes([node])
 
     @staticmethod
@@ -3826,16 +3842,28 @@ class RecallDB:
                     continue
         return result
 
-    def save_knowledge_embeddings(self, embeddings: dict[int, list[float]]) -> None:
-        """Store embedding BLOBs for knowledge nodes by rowid."""
+    def save_knowledge_embeddings(
+        self, embeddings: dict[int, list[float]], texts: dict[int, str] | None = None
+    ) -> int:
+        """Store embedding BLOBs for knowledge nodes by rowid. Returns how many were stored.
+
+        ``texts`` names, by rowid, the whole stored text each vector was made from. A row that holds another
+        text by now is left alone: a vector takes time to make, and the text can change meanwhile.
+        """
         cur = self._conn.cursor()
+        stored = 0
         for rowid, emb in embeddings.items():
             blob = pack_embedding(emb)
-            cur.execute(
-                "UPDATE knowledge SET embedding = ? WHERE rowid = ?",
-                (blob, rowid),
-            )
+            if texts is None:
+                cur.execute("UPDATE knowledge SET embedding = ? WHERE rowid = ?", (blob, rowid))
+            else:
+                cur.execute(
+                    "UPDATE knowledge SET embedding = ? WHERE rowid = ? AND content IS ?",
+                    (blob, rowid, texts[rowid]),
+                )
+            stored += cur.rowcount
         self._conn.commit()
+        return stored
 
     def get_knowledge_rowids_without_embeddings(
         self, limit: int | None = None

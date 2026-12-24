@@ -387,10 +387,16 @@ def test_r18_a_content_that_is_json_text_is_not_re_encoded_so_the_index_and_the_
     con.close()
 
 
-def _save_again(store, content, tags):
-    db = RecallDB(store["db"])
-    db.save_knowledge_nodes([_node("aaaaaaaaaaaa", content, 1, {"tags": tags})])
-    db.close()
+def _save_again_as_0_30_did(store, content, tags):
+    """Replace the row of a fact, which left the words of the earlier row in the word index. Older stores hold such."""
+    con = sqlite3.connect(str(store["db"]))
+    names = [name for _, name, *_ in con.execute("pragma table_info(knowledge)") if name != "rowid"]
+    row = dict(zip(names, con.execute(f"select {','.join(names)} from knowledge where id = 'aaaaaaaaaaaa'").fetchone()))
+    row |= {"content": content, "tags": json.dumps(tags), "embedding": None}
+    con.execute(f"insert or replace into knowledge ({','.join(names)}) values ({','.join('?' * len(names))})",
+                [row[name] for name in names])
+    con.commit()
+    con.close()
 
 
 @pytest.mark.parametrize("content,tags", [
@@ -398,7 +404,7 @@ def _save_again(store, content, tags):
     ("deploy notes, contact nobody for the key", ["t"]),
 ], ids=["the same words", "other words"])
 def test_r19_a_fact_saved_again_leaves_no_words_behind_in_the_word_index(store, content, tags):
-    _save_again(store, content, tags)
+    _save_again_as_0_30_did(store, content, tags)
     # The state this row is about: more matches in the word index than rows that carry the value.
     _, rows, _, matches = count_everywhere(store)
     assert matches == rows + 1

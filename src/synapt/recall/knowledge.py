@@ -37,7 +37,7 @@ def _new_id(content: str = "") -> str:
 
     When *content* is provided, returns a stable content-hash so that
     identical content always produces the same ID (preventing duplicates
-    at the DB level via INSERT OR REPLACE).  Falls back to a random UUID
+    at the DB level, where a node is written by its id).  Falls back to a random UUID
     when no content is given.
     """
     if content:
