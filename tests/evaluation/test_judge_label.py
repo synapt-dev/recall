@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -88,6 +89,7 @@ def test_unread_replies_are_counted_and_said(capsys):
 @pytest.mark.parametrize("script", ["evaluation/codememo/eval.py", "evaluation/locomo_eval.py"])
 def test_the_scripts_still_start_by_path(script, tmp_path):
     done = subprocess.run(
-        [sys.executable, str(ROOT / script), "--help"], cwd=tmp_path, capture_output=True, text=True, timeout=120
+        [sys.executable, str(ROOT / script), "--help"], cwd=tmp_path, capture_output=True, text=True, timeout=120,
+        env={**os.environ, "PYTHONIOENCODING": "cp1252"},  # what Windows writes into a pipe
     )
     assert done.returncode == 0, done.stderr

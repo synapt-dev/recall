@@ -1457,7 +1457,7 @@ def main():
     parser.add_argument(
         "--work-dir", type=str, default="",
         help="Persistent work directory for index/enrichment data. "
-             "If set, reused across runs (GPU enrich → CPU eval split).",
+             "If set, reused across runs (GPU enrich, then CPU eval).",
     )
     parser.add_argument(
         "--repeat-runs", type=int, default=1,
