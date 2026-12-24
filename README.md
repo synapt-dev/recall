@@ -248,9 +248,11 @@ pip install "synapt[crewai]"
 
 In order, these are for the Anthropic Memory Tool, the OpenAI Agents SDK, Google ADK, LangChain and CrewAI.
 
+These extras, `all-integrations` included, add the frameworks' client packages and nothing else. recall's hybrid search (embeddings beside keyword matching) also needs an embedding provider in the same environment. Without one, recall's search uses keyword matching and logs a line saying so.
+
 ### Anthropic Memory Tool
 
-`SynaptMemoryTool` is a drop-in replacement for `BetaAbstractMemoryTool`. It presents recall's knowledge graph as a virtual filesystem that Claude can view, create, edit, and search. All writes are persisted as durable recall knowledge nodes.
+`SynaptMemoryTool` is a drop-in replacement for `BetaAbstractMemoryTool`. It presents recall's knowledge graph as a virtual filesystem that Claude can view, create and edit. All writes are persisted as durable recall knowledge nodes.
 
 ```bash
 pip install "synapt[anthropic]"
@@ -269,7 +271,7 @@ response = client.beta.messages.run_tools(
 ).until_done()
 ```
 
-**After** (recall-backed memory with hybrid search):
+**After** (recall-backed memory):
 
 ```python
 from anthropic import Anthropic
@@ -286,6 +288,8 @@ response = client.beta.messages.run_tools(
 ```
 
 An async variant (`SynaptAsyncMemoryTool`) is available for `AsyncAnthropic` clients.
+
+What `create`, `str_replace` and `insert` write is saved to recall as knowledge that later sessions can see. Known limit: a later session lists it under a new name, and `delete`, `rename` or `str_replace` there leaves the earlier text in recall. To search recall yourself, call `memory.get_context("your question")`; what kind of search that is depends on your install, see the note above.
 
 ### OpenAI Agents SDK
 
@@ -323,7 +327,7 @@ session.save_to_recall("Always use UTC timestamps", category="convention")
 
 ### Google ADK
 
-`SynaptMemoryService` is a drop-in replacement for ADK's `InMemoryMemoryService`. Session events are indexed in recall's knowledge graph; `search_memory` uses hybrid retrieval instead of keyword matching.
+`SynaptMemoryService` is a drop-in replacement for ADK's `InMemoryMemoryService`. Session events are saved as recall knowledge nodes, so they outlast the process; `search_memory` returns those of the same app and user that share words with the query.
 
 ```bash
 pip install "synapt[google-adk]"
@@ -339,7 +343,7 @@ memory = InMemoryMemoryService()
 agent = LlmAgent(model="gemini-2.5-flash", name="my_agent", memory_service=memory)
 ```
 
-**After** (recall-backed, hybrid search):
+**After** (recall-backed, kept on disk):
 
 ```python
 from google.adk.agents import LlmAgent
@@ -365,7 +369,7 @@ history = SynaptChatMessageHistory(session_id="user-123")
 history.add_messages([HumanMessage(content="hello")])
 print(history.messages)
 
-# Semantic search across all indexed sessions
+# Search across all indexed sessions
 results = history.search("deployment config")
 
 # Persist a decision as a durable knowledge node
@@ -376,7 +380,7 @@ Works with `RunnableWithMessageHistory`, `ConversationChain`, and any LangChain 
 
 ### CrewAI
 
-`SynaptMemory` provides long-term memory storage for CrewAI crews, backed by recall's hybrid search.
+`SynaptMemory` provides long-term memory storage for CrewAI crews. Records are kept on disk and saved to recall as well. Known limit: its search does not rank by meaning yet; with CrewAI 1.15.17 every record gets the same similarity.
 
 ```bash
 pip install "synapt[crewai]"
@@ -394,20 +398,9 @@ crew = Crew(
 crew.kickoff()
 ```
 
-### Claude Code (native memory backend)
+### Claude Code
 
-Replace Claude Code's built-in memory with recall-backed persistent memory in one line:
-
-```python
-from synapt.integrations.anthropic import SynaptMemoryTool
-
-# Drop-in replacement for BetaLocalFilesystemMemoryTool
-tool = SynaptMemoryTool()
-```
-
-Every `create`, `view`, `str_replace`, and `search` call now goes through recall: files are persisted, content is enriched, and search returns semantically relevant results across sessions. No configuration needed; `pip install "synapt[all]"` includes everything.
-
-For MCP-based recall (search, journals, channels, 20+ tools):
+recall joins Claude Code as an MCP server (search, journals, channels, 20+ tools):
 
 ```bash
 uv tool install synapt
