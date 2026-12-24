@@ -625,7 +625,14 @@ def _is_empty(chunk) -> bool:
 
 
 def _merge_chunks(local_chunks, imported_chunks):
-    """Merge transcript chunks by stable chunk ID. The local chunk wins, unless it is empty and the other is not."""
+    """Merge transcript chunks by stable chunk ID. The local chunk wins, unless it is empty and the other is not.
+
+    Two sessions can share the short id that names their turns, one in each store. So the imported turns are
+    named against ours first; ours keep their names.
+    """
+    from synapt.recall.core import settle_turn_names
+
+    settle_turn_names(imported_chunks, {c.id: c.session_id for c in local_chunks})
     merged: dict[str, object] = {}
     for chunk in local_chunks:
         merged[chunk.id] = chunk
