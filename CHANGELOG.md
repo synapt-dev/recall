@@ -223,6 +223,13 @@ move it back: the file still holds those sessions, and a key in them too.
   read each row to its end, texts included, and threw the texts away. It reads two
   indexes that the store has already. On a made-up store of 1 GB the load read
   10 MB where it read 663 MB before. A store that lacks an index is read as before.
+- **`synapt recall consolidate` keeps the groups it could not read.** When some
+  groups of journal entries failed and others gave knowledge, the failed ones were
+  passed over for good and the command said "Done!". It names how many failed and
+  why, exits 1, and the next plain run tries them again. After three failed runs a
+  group is set aside, which the command says, and only `--force` tries it. Entries
+  written while a run works are read by the next one; they were passed over too.
+  What an earlier version passed over is taken up by one run with `--force`.
 
 ### Removed
 
@@ -471,13 +478,6 @@ excludes this changelog entry.
 
 ### Fixed
 
-- **`synapt recall consolidate` keeps the groups it could not read.** When some
-  groups of journal entries failed and others gave knowledge, the failed ones were
-  passed over for good and the command said "Done!". It names how many failed and
-  why, exits 1, and the next plain run tries them again. After three failed runs a
-  group is set aside, which the command says, and only `--force` tries it. Entries
-  written while a run works are read by the next one; they were passed over too.
-  What an earlier version passed over is taken up by one run with `--force`.
 - **`recall_sync_memory` names every file it could not sync.** A failed file
   was a bare error count, and the run still said "complete". The good files are
   synced first; then, if any failed, the call raises with the counts and one
