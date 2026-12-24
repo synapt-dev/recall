@@ -22,6 +22,8 @@ This is the raw transcript. No editing, no staging.
 
 ## "What did we decide about the benchmark score? Was it 76% or 72%?"
 
+*Editor's note.* **Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
 > **Claude:** The audited score is 72.4% (J-score, LOCOMO, 10 conversations).
 >
 > The original 76.04% was unreproducible due to gpt-4o-mini judge model drift — OpenAI updated the model between runs, which shifted grading behavior enough to inflate scores. This was caught and documented in PR #400.

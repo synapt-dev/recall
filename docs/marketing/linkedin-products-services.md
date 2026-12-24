@@ -12,6 +12,10 @@ Key capabilities:
 
 Benchmarks:
 
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
+**Withdrawn 2026-12-24: a second reading of a stored run found answers counted as correct that were not, so this figure does not stand until the benchmark is scored again.**
+
 - 72.47% on LOCOMO (1,540 questions across 10 personal conversations)
 - 90.51% on CodeMemo (coding-session memory benchmark)
 - 28x more token-efficient than context-stuffing

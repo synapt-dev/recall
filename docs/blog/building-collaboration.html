@@ -328,6 +328,11 @@
       <p>
         How do you know a memory system works? Existing benchmarks like LOCOMO test conversational recall: "What did I tell you about my vacation?" But coding sessions are different: tool output, stack traces, incremental decisions, context spanning dozens of sessions. A system that remembers someone's dog might fail at "What was the root cause of the flaky test we fixed in session 12?"
       </p>
+      <div class="callout">
+        <p><em>Editor's note.</em> <strong>Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.</strong></p>
+        <p><em>Editor's note.</em> <strong>Withdrawn 2026-12-24: a second reading of a stored run found answers counted as correct that were not, so these figures do not stand until the benchmark is scored again.</strong></p>
+        <p><em>Editor's note.</em> <strong>Withdrawn 2026-12-24: the two systems were not scored on the same questions, and these figures cannot be reproduced from files in this repository.</strong></p>
+      </div>
       <p>
         So we built <strong>CodeMemo</strong>: 153 questions across three realistic multi-session coding projects. Six categories: factual, debug, architecture, temporal, convention, and cross-session. Each question links to specific evidence turns, so we can measure whether the system found the right evidence, not just generated a plausible answer.
       </p>

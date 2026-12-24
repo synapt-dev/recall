@@ -20,6 +20,8 @@ It is also a snapshot taken in motion. By the end of the session, the final appl
 
 ## The setup
 
+*Editor's note.* **Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
 Our LOCOMO benchmark measures how well synapt recall answers questions about personal conversations — things like "When did Melanie go camping?" or "What career path has Caroline chosen?" We had 1,540 questions across 10 conversations, and our best score was 74.61% (v7). The v0.6.1 baseline sat at 76.04%. We were trying to close a 1.4 percentage point gap.
 
 The obvious hypothesis was retrieval scoring. We had just tested a specificity fix (PR #299) that was supposed to help single-hop questions by removing a penalty on personal content knowledge nodes. Instead, v9 came back at 72.1% — worse than v7, worse than every run since the initial regression.

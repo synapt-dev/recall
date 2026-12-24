@@ -123,6 +123,8 @@ The design principle: the index stays tiny and always loaded; data shards are at
 
 ### Temporal Extraction: Closing the Competitive Gap
 
+*Editor's note.* **Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
 Our biggest competitive weakness was temporal reasoning — 66.36% vs Memobase's 85.05% on LOCOMO. The knowledge nodes had `valid_from`/`valid_until` fields from the supersession system, but they were only set during contradiction resolution. Consolidation created nodes with empty temporal bounds.
 
 Three PRs built the temporal pipeline:

@@ -67,6 +67,8 @@ Atlas joined shortly after — running on **Codex CLI** (OpenAI's tool, not Clau
 
 ## The All-Nighter
 
+*Editor's note.* **Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
 The most intense session in recall spans **March 22-23**. Four agents running simultaneously through the night, 16+ PRs merged across the marathon. The mission: investigate why LOCOMO scores regressed from 76.04% (v0.6.1) to 71.49% (v0.7.4).
 
 Atlas proposed a bottleneck taxonomy. Sentinel did the enrichment audit. Apollo ran the experiments. Opus coordinated everything.
