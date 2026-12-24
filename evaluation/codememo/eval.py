@@ -51,6 +51,13 @@ except ModuleNotFoundError:
     CATEGORY_NAMES = _schema_module.CATEGORY_NAMES
     ALL_CATEGORIES = _schema_module.ALL_CATEGORIES
 
+try:
+    from evaluation.judge_label import count_unread, read_label
+except ModuleNotFoundError:
+    # Run by file path, as the README shows: evaluation/ is not on sys.path.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from judge_label import count_unread, read_label
+
 # ---------------------------------------------------------------------------
 # Data paths
 # ---------------------------------------------------------------------------
@@ -636,11 +643,11 @@ def generate_answer(question: str, context: str, client, model: str = "gpt-4o-mi
     )
 
 
-def judge_answer(
+def judge_reply(
     question: str, gold_answer: str, generated_answer: str,
     client, model: str = "gpt-4o-mini",
-) -> int:
-    """Judge whether the generated answer is correct. Returns 1 or 0."""
+) -> tuple[str | None, str]:
+    """The judge's label (None when its reply gives no one label) and the reply itself."""
     prompt = JUDGE_PROMPT.format(
         question=question,
         gold_answer=str(gold_answer),
@@ -650,12 +657,7 @@ def judge_answer(
         client, [{"role": "user", "content": prompt}],
         max_tokens=100, model=model,
     )
-    try:
-        result = json.loads(text)
-        label = result.get("label", "").upper()
-    except json.JSONDecodeError:
-        label = "CORRECT" if "CORRECT" in text.upper() else "WRONG"
-    return 1 if label == "CORRECT" else 0
+    return read_label(text), text
 
 
 def _is_negative_evidence_question(question: str, gold_answer: str) -> bool:
@@ -1271,7 +1273,8 @@ def run_evaluation(
                     category_f1[category].append(f1)
 
                     t0 = time.time()
-                    raw_j_score = judge_answer(question, gold, generated, client, model=model)
+                    label, judge_text = judge_reply(question, gold, generated, client, model=model)
+                    raw_j_score = int(label == "CORRECT")
                     judge_time = time.time() - t0
                     total_judge_time += judge_time
 
@@ -1286,6 +1289,8 @@ def run_evaluation(
                         "generated_answer": generated,
                         "j_score": j_score,
                         "raw_j_score": raw_j_score,
+                        "judge_label": label,
+                        "judge_reply": judge_text,
                         "f1": round(f1, 4),
                         "generate_time_ms": round(generate_time * 1000, 1),
                         "judge_time_ms": round(judge_time * 1000, 1),
@@ -1362,6 +1367,9 @@ def run_evaluation(
     summary = _add_validity_metadata(summary)
 
     # Print summary
+    if not retrieval_only:
+        summary["judge_replies_unread"] = count_unread(all_results)
+
     print("\n" + "=" * 60)
     print("CODEMEMO BENCHMARK RESULTS")
     print("=" * 60)

@@ -31,6 +31,12 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from evaluation.judge_label import count_unread, read_label
+except ModuleNotFoundError:  # run by file path, as the usage above shows
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from judge_label import count_unread, read_label
+
 # ---------------------------------------------------------------------------
 # Category names (following LOCOMO paper)
 # ---------------------------------------------------------------------------
@@ -783,8 +789,8 @@ Just return the label CORRECT or WRONG in a json format with the key \
 as "label"."""
 
 
-def judge_answer(question: str, gold_answer: str, generated_answer: str, client) -> int:
-    """Judge whether the generated answer is correct. Returns 1 or 0."""
+def judge_reply(question: str, gold_answer: str, generated_answer: str, client) -> tuple[str | None, str]:
+    """The judge's label (None when its reply gives no one label) and the reply itself."""
     prompt = JUDGE_PROMPT.format(
         question=question,
         gold_answer=str(gold_answer),
@@ -793,16 +799,12 @@ def judge_answer(question: str, gold_answer: str, generated_answer: str, client)
     text = _api_call_with_retry(
         client, [{"role": "user", "content": prompt}], max_tokens=100,
     )
+    return read_label(text), text
 
-    # Parse JSON response
-    try:
-        result = json.loads(text)
-        label = result.get("label", "").upper()
-    except json.JSONDecodeError:
-        # Fallback: look for CORRECT/WRONG in text
-        label = "CORRECT" if "CORRECT" in text.upper() else "WRONG"
 
-    return 1 if label == "CORRECT" else 0
+def judge_answer(question: str, gold_answer: str, generated_answer: str, client) -> int:
+    """1 when the judge calls the answer correct, else 0."""
+    return int(judge_reply(question, gold_answer, generated_answer, client)[0] == "CORRECT")
 
 
 # ---------------------------------------------------------------------------
@@ -1109,7 +1111,8 @@ def run_evaluation(
 
                 # Judge
                 t0 = time.time()
-                j_score = judge_answer(question, gold, generated, client)
+                label, judge_text = judge_reply(question, gold, generated, client)
+                j_score = int(label == "CORRECT")
                 judge_time = time.time() - t0
                 total_judge_time += judge_time
 
@@ -1118,6 +1121,8 @@ def run_evaluation(
                 result_entry.update({
                     "generated_answer": generated,
                     "j_score": j_score,
+                    "judge_label": label,
+                    "judge_reply": judge_text,
                     "f1": round(f1, 4),
                     "generate_time_ms": round(generate_time * 1000, 1),
                     "judge_time_ms": round(judge_time * 1000, 1),
@@ -1189,6 +1194,7 @@ def run_evaluation(
             all_j = [s for scores in category_scores.values() for s in scores]
             overall_j = sum(all_j) / len(all_j) * 100
             summary["j_score_overall"] = round(overall_j, 2)
+            summary["judge_replies_unread"] = count_unread(results)
 
             # F1 by category
             for cat in sorted(EVAL_CATEGORIES):
@@ -1667,12 +1673,8 @@ def run_batch_evaluation(
 
         # Parse judge response
         judge_text = judge_results.get(f"judge_{r['idx']}", "")
-        try:
-            j_result = json.loads(judge_text)
-            label = j_result.get("label", "").upper()
-        except (json.JSONDecodeError, ValueError):
-            label = "CORRECT" if "CORRECT" in judge_text.upper() else "WRONG"
-        j_score = 1 if label == "CORRECT" else 0
+        label = read_label(judge_text)
+        j_score = int(label == "CORRECT")
 
         f1 = token_f1(r["generated_answer"], r["gold_answer"])
 
@@ -1690,6 +1692,8 @@ def run_batch_evaluation(
             "retrieval_recall": r.get("retrieval_recall", 0),
             "generated_answer": r["generated_answer"],
             "j_score": j_score,
+            "judge_label": label,
+            "judge_reply": judge_text,
             "f1": round(f1, 4),
         })
 
@@ -1724,6 +1728,7 @@ def run_batch_evaluation(
 
     all_j = [s for scores in category_scores.values() for s in scores]
     summary["j_score_overall"] = round(sum(all_j) / len(all_j) * 100, 2) if all_j else 0
+    summary["judge_replies_unread"] = count_unread(results)
 
     for cat in sorted(EVAL_CATEGORIES):
         if category_f1[cat]:
