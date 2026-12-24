@@ -608,7 +608,7 @@ LOCOMO evaluates long conversational memory over 10 conversations and 1540 QA pa
 | MemMachine `[methodology-caveat]` | 91.69 | — | — | [arXiv:2604.04853](https://arxiv.org/abs/2604.04853) + Apache-2.0 repo; gpt-4.1-mini agent mode |
 | Mem0 managed `[methodology-caveat]` | 91.8 / 90.2 | — | — | Mem0 docs May 2026; managed-platform optimizations not in OSS SDK |
 | Engram `[historical: ENGRAM paper]` | 77.55 ± 0.13 | 79.79 | 70.79 | ENGRAM paper Table 1 ([arXiv:2511.12960](https://arxiv.org/abs/2511.12960)); shared gpt-4o-mini backbone |
-| Zep\* (Memobase-team corrected) `[methodology-caveat]` | 75.14 | — | 79.79 | Memobase LOCOMO docs; supersedes the ENGRAM Zep row |
+| Zep\* (Memobase-team corrected) `[methodology-caveat]` | 75.14 | — | — | Memobase LOCOMO docs; supersedes the ENGRAM Zep row |
 | Memobase v0.0.37 `[methodology-caveat]` | 75.78 | — | **85.05** | Memobase LOCOMO docs; judge may be gpt-4o not gpt-4o-mini |
 | memOS `[historical: ENGRAM paper]` | 72.99 ± 0.14 | 63.70 | 72.68 | ENGRAM paper Table 1 |
 | Full-Context `[historical: ENGRAM paper]` | 72.60 ± 0.07 | — | — | ENGRAM paper Table 1; upper-bound control |
