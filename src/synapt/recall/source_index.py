@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol
 
+from synapt.recall.bm25 import _word_forms
 from synapt.recall.embeddings import EmbeddingProvider
 from synapt.recall.hybrid import weighted_rrf_merge
 from synapt.recall.vector_math import cosine_similarity
@@ -291,21 +292,28 @@ def search_registered_sources(request: SourceSearchRequest) -> list[SourceSearch
 def _source_result_in_window(
     result: SourceSearchResult, request: SourceSearchRequest
 ) -> bool:
-    """Apply the caller's date window even when a provider omits that filter."""
+    """Apply the caller's date window even when a provider omits that filter.
 
-    if request.after is None and request.before is None:
+    A bound with no zone is UTC, as for transcripts, and an empty one is no bound.
+    """
+
+    if not request.after and not request.before:
         return True
     try:
         observed = datetime.fromisoformat(result.observed_at.replace("Z", "+00:00"))
         if observed.tzinfo is None:
             return False
-        if request.after is not None:
+        if request.after:
             after = datetime.fromisoformat(request.after.replace("Z", "+00:00"))
-            if after.tzinfo is None or observed < after:
+            if after.tzinfo is None:
+                after = after.replace(tzinfo=timezone.utc)
+            if observed < after:
                 return False
-        if request.before is not None:
+        if request.before:
             before = datetime.fromisoformat(request.before.replace("Z", "+00:00"))
-            if before.tzinfo is None or observed >= before:
+            if before.tzinfo is None:
+                before = before.replace(tzinfo=timezone.utc)
+            if observed >= before:
                 return False
     except ValueError:
         return False
@@ -982,10 +990,26 @@ def _fts_query(query: str) -> str:
     nothing: this is a structural property of AND, not a tuned threshold --
     verified empirically too, see the fix's PR body.
     """
+    return " ".join('"' + token.replace('"', '""') + '"' for token in _query_words(query))
+
+
+def _query_words(query: str) -> list[str]:
     tokens = re.findall(r"[\w.+-]+", query, flags=re.UNICODE)
-    content_tokens = [t for t in tokens if t.lower() not in _FTS_STOPWORDS]
-    use = content_tokens if content_tokens else tokens
-    return " ".join('"' + token.replace('"', '""') + '"' for token in use)
+    return [t for t in tokens if t.lower() not in _FTS_STOPWORDS] or tokens
+
+
+def _matching_units(connection: sqlite3.Connection, sql: str, query: str, source_id: str, limit: int) -> list[sqlite3.Row]:
+    """The units that hold every word, then, while there is room, those that hold one only at the end of a sentence."""
+    expression = _fts_query(query)
+    if not expression:
+        return []
+    rows = connection.execute(sql, (expression, source_id, limit)).fetchall()
+    words = [w for w in (w.rstrip(".") for w in _query_words(query)) if w]
+    groups = [_word_forms(w) for w in [w for w in words if w.lower() not in _FTS_STOPWORDS] or words]
+    if groups and len(rows) < limit:
+        ends = f"({' AND '.join(groups)}) NOT ({expression})"
+        rows += connection.execute(sql, (ends, source_id, limit - len(rows))).fetchall()
+    return rows
 
 
 def _row_to_result(
@@ -1035,14 +1059,14 @@ def search_source(
         return []
 
     if embed_provider is None:
-        expression = _fts_query(query)
-        if not expression:
+        if not _query_words(query):
             return []
         connection = open_store()
         connection.row_factory = sqlite3.Row
         try:
             _ensure_schema(connection)
-            rows = connection.execute(
+            rows = _matching_units(
+                connection,
                 "SELECT u.content, u.structural_address, u.lifecycle, u.revision_token, "
                 "u.observed_at, d.relative_path "
                 "FROM source_units_fts f "
@@ -1051,8 +1075,8 @@ def search_source(
                 "WHERE source_units_fts MATCH ? AND u.source_id = ? "
                 "AND u.lifecycle = 'current' AND d.lifecycle = 'current' "
                 "ORDER BY bm25(source_units_fts), u.unit_id LIMIT ?",
-                (expression, admission.source_id, limit),
-            ).fetchall()
+                query, admission.source_id, limit,
+            )
         except sqlite3.Error:
             return []
         finally:
@@ -1074,23 +1098,21 @@ def search_source(
     connection.row_factory = sqlite3.Row
     try:
         _ensure_schema(connection)
-        expression = _fts_query(query)
-        bm25_rows: list[sqlite3.Row] = []
-        if expression:
-            try:
-                bm25_rows = connection.execute(
-                    "SELECT u.unit_id, u.content, u.structural_address, u.lifecycle, "
-                    "u.revision_token, u.observed_at, d.relative_path "
-                    "FROM source_units_fts f "
-                    "JOIN source_units u ON u.unit_id = f.unit_id "
-                    "JOIN source_documents d ON d.document_id = u.document_id "
-                    "WHERE source_units_fts MATCH ? AND u.source_id = ? "
-                    "AND u.lifecycle = 'current' AND d.lifecycle = 'current' "
-                    "ORDER BY bm25(source_units_fts), u.unit_id LIMIT ?",
-                    (expression, admission.source_id, _HYBRID_CANDIDATE_POOL),
-                ).fetchall()
-            except sqlite3.Error:
-                bm25_rows = []
+        try:
+            bm25_rows = _matching_units(
+                connection,
+                "SELECT u.unit_id, u.content, u.structural_address, u.lifecycle, "
+                "u.revision_token, u.observed_at, d.relative_path "
+                "FROM source_units_fts f "
+                "JOIN source_units u ON u.unit_id = f.unit_id "
+                "JOIN source_documents d ON d.document_id = u.document_id "
+                "WHERE source_units_fts MATCH ? AND u.source_id = ? "
+                "AND u.lifecycle = 'current' AND d.lifecycle = 'current' "
+                "ORDER BY bm25(source_units_fts), u.unit_id LIMIT ?",
+                query, admission.source_id, _HYBRID_CANDIDATE_POOL,
+            )
+        except sqlite3.Error:
+            bm25_rows = []
 
         embedding_rows = connection.execute(
             "SELECT e.unit_id, e.vector, e.dim, u.content, u.structural_address, "

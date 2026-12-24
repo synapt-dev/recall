@@ -20,6 +20,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import os
+import sys
 import threading
 import urllib.request
 from typing import List, Optional
@@ -34,6 +36,28 @@ from synapt.recall.vector_math import cosine_similarity  # noqa: F401
 
 _DEVICES = ("cpu", "mps", "cuda")
 _process_default_device: str | None = None
+
+# A failed model load is remembered this long (RECALL_EMBED_RETRY_S). Without it every embed() ran the whole load
+# again, and with no network and no cached weights that is a network attempt per lookup (the first such lookup
+# took 131 s on a box, measured once). 600 s is the embed child's own idle exit, so a quiet child starts clean anyway.
+DEFAULT_RETRY_S = 600.0
+_clock = __import__("time").monotonic  # a test seam
+
+
+class EmbeddingUnavailable(RuntimeError):
+    """The model failed to load recently and is not retried until the bound passes; callers fall back to keywords."""
+
+
+def _retry_seconds() -> float:
+    """The bound from ``RECALL_EMBED_RETRY_S``; missing is the default, anything not a positive finite number is a
+    ValueError, never read as "retry now" or "never retry"."""
+    raw = os.environ.get("RECALL_EMBED_RETRY_S", "").strip()
+    if not raw:
+        return DEFAULT_RETRY_S
+    value = float(raw)
+    if not value > 0 or value == float("inf"):
+        raise ValueError(f"RECALL_EMBED_RETRY_S must be a positive finite number, got {raw!r}")
+    return value
 
 
 def set_process_default_device(device: str) -> None:
@@ -143,9 +167,35 @@ class LocalEmbeddings(EmbeddingProvider):
         self._device = device
         self._model = None
         self._dim_cached: int | None = None
+        self._failed_at: float | None = None
+        self._failed_reason = ""
 
     def _ensure_model(self) -> None:
-        """Load the model on first use, not at init time."""
+        """Load the model on first use, not at init time.
+
+        A load that raises is remembered for ``_retry_seconds()``: within that bound this raises EmbeddingUnavailable
+        at once instead of loading again, and the failure is logged once, here, not once per call.
+        """
+        if self._model is not None:
+            return
+        if self._failed_at is not None:
+            age = _clock() - self._failed_at
+            bound = _retry_seconds()
+            if age < bound:
+                raise EmbeddingUnavailable(
+                    f"model load failed {age:.0f}s ago, next try in {bound - age:.0f}s: {self._failed_reason}")
+        try:
+            self._load_model()
+        except Exception as exc:
+            self._failed_at = _clock()
+            self._failed_reason = f"{type(exc).__name__}: {exc}"
+            import logging
+            logging.getLogger(__name__).warning(
+                "embedding model %s did not load (%s); semantic search is off for %.0fs, keyword search continues",
+                self._model_name, self._failed_reason, _retry_seconds())
+            raise
+
+    def _load_model(self) -> None:
         if self._model is None:
             import os
             from pathlib import Path
@@ -188,6 +238,10 @@ class EmbedChildError(RuntimeError):
     same BM25 path with this reason."""
 
 
+class EmbedChildUnavailable(EmbedChildError, EmbeddingUnavailable):
+    """The child's model failed to load recently and the child is waiting out the bound (see LocalEmbeddings)."""
+
+
 class ChildEmbeddings(EmbeddingProvider):
     """Embeddings from `synapt.recall.embed_child`, a process that holds the model and torch.
 
@@ -196,11 +250,10 @@ class ChildEmbeddings(EmbeddingProvider):
     meets the child as it exits (for idle, or because it died) is retried ONCE on a new child.
     """
 
-    def __init__(self, cmd: list[str] | None = None, timeout: float = 60.0):
-        import sys
-
+    def __init__(self, cmd: list[str] | None = None, timeout: float = 60.0, nice: int = 0):
         self._cmd = cmd or [sys.executable, "-I", "-m", "synapt.recall.embed_child"]
         self._timeout = timeout
+        self._nice = nice
         self._lock = threading.Lock()
         self._proc = None
         self._dim_cached: int | None = None
@@ -213,6 +266,7 @@ class ChildEmbeddings(EmbeddingProvider):
             self._cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, bufsize=1,
         )
+        self._lower_priority(self._proc.pid)
         # Replies come through a reader thread and a queue, not select(): on Windows select()
         # takes sockets only, so a pipe there cannot be waited on with a timeout any other way.
         replies: "queue.Queue[str | None]" = queue.Queue()
@@ -228,6 +282,22 @@ class ChildEmbeddings(EmbeddingProvider):
         self._replies = replies
         self._reader = threading.Thread(target=read, name="synapt-embed-child-reader", daemon=True)
         self._reader.start()
+
+    def _lower_priority(self, pid: int) -> None:
+        """Make the child `nice` steps nicer than this process, from the parent after the spawn.
+
+        Not a preexec_fn: that runs Python code in the forked child, which the subprocess
+        documentation calls unsafe when the parent has threads, and the build starts from a
+        background thread. The cost is the few milliseconds before the child is lowered.
+        POSIX only: Windows has no process nice value, and there the child runs at normal priority.
+        """
+        if not self._nice or sys.platform == "win32" or not hasattr(os, "setpriority"):
+            return
+        try:
+            target = min(19, os.getpriority(os.PRIO_PROCESS, 0) + self._nice)
+            os.setpriority(os.PRIO_PROCESS, pid, target)
+        except OSError:
+            pass  # the child keeps normal priority; the build is slower to yield, not wrong
 
     def _stop(self) -> None:
         proc, self._proc = self._proc, None
@@ -285,7 +355,9 @@ class ChildEmbeddings(EmbeddingProvider):
         finally:
             self._lock.release()
         if "error" in answer:
-            raise EmbedChildError(f"the embedding child failed: {answer['error']}")
+            error_class = (EmbedChildUnavailable if str(answer["error"]).startswith("EmbeddingUnavailable:")
+                           else EmbedChildError)
+            raise error_class(f"the embedding child failed: {answer['error']}")
         return answer
 
     @property
@@ -350,6 +422,38 @@ class OllamaEmbeddings(EmbeddingProvider):
 
 _singleton_lock = threading.Lock()
 _singleton_cache: dict[bool, tuple[bool, Optional[EmbeddingProvider]]] = {}
+
+# How much nicer than the server a background chunk-embedding build runs, when the
+# embedding model lives in a child process. A POLICY DEFAULT, not a measurement: nice
+# only matters under CPU contention. Override with RECALL_EMBED_BUILD_NICE (0 = off).
+DEFAULT_BUILD_NICE = 10
+
+
+def build_nice() -> int:
+    raw = os.environ.get("RECALL_EMBED_BUILD_NICE", "").strip()
+    if not raw:
+        return DEFAULT_BUILD_NICE
+    try:
+        return max(0, min(19, int(raw)))
+    except ValueError:
+        return DEFAULT_BUILD_NICE
+
+
+def get_build_embedding_provider() -> Optional[EmbeddingProvider]:
+    """The provider a BACKGROUND chunk-embedding build should use.
+
+    When the model lives in the embed child, the build gets its OWN child at a lower
+    priority, so interactive query embedding (the shared child, serialized by one lock)
+    is not queued behind a whole-store build. The caller closes it when the build ends.
+    In-process providers (the CLI, tests) are returned as they are: a thread's priority
+    cannot be lowered portably, so there the build runs at normal priority.
+    """
+    provider = get_embedding_provider()
+    if isinstance(provider, ChildEmbeddings):
+        nice = build_nice()
+        if nice:
+            return ChildEmbeddings(cmd=provider._cmd, timeout=provider._timeout, nice=nice)
+    return provider
 
 
 def get_embedding_provider(prefer_local: bool = True) -> Optional[EmbeddingProvider]:

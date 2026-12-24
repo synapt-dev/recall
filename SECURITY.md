@@ -13,10 +13,10 @@ Only the latest release of synapt receives security updates.
 
 Synapt is designed as a local-first system. By default:
 
-- **Data stays on your machine.** Session indexes are stored in a local SQLite database and JSONL files. Nothing is sent to external services unless you explicitly configure a cloud backend.
+- **Data stays on your machine.** Session indexes are stored in a local SQLite database and JSONL files. What your sessions hold is not sent to external services unless you turn on a cloud backend or sync.
 - **The MCP server runs locally.** It binds to your machine and serves requests to your local AI assistant.
 - **Enrichment uses local models.** On Apple Silicon, synapt runs MLX models on-device. Cloud LLM backends (e.g., for enrichment or evaluation) are opt-in and require you to provide your own API keys.
-- **No telemetry or phone-home.** Synapt does not collect usage data, send analytics, or make any network requests beyond what you explicitly configure.
+- **No telemetry or phone-home.** Synapt does not collect usage data or send analytics.
 
 ## Reporting a Vulnerability
 
@@ -49,5 +49,5 @@ The following are **out of scope**:
 ## Best Practices
 
 - Keep synapt updated to the latest version.
-- Review file permissions on your data directory (`~/.local/share/synapt/` or your configured path).
+- Review file permissions on your data directory (`.synapt/` in your project, `~/.synapt/`, or your configured path).
 - If using cloud LLM backends, secure your API keys via environment variables or a secrets manager -- do not commit them to source control.

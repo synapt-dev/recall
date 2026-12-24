@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from synapt.recall.bm25 import _word_forms
 from synapt.recall.progress import ProgressLog, note, phase
 
 if TYPE_CHECKING:
@@ -42,6 +43,29 @@ logger = logging.getLogger("synapt.recall.storage")
 EMBEDDING_DIM = 384
 _EMBEDDING_FMT = f"{EMBEDDING_DIM}f"
 _EMBEDDING_BYTES = struct.calcsize(_EMBEDDING_FMT)
+# A by-id read puts at most this many ids in one ``IN (...)`` statement. SQLite builds compiled with the historical
+# limit of 999 bound variables refuse a longer list, and the callers of such reads are best-effort, so a refusal
+# would read as "nothing found" rather than as an error.
+_ID_LOOKUP_CHUNK = 500
+
+
+def _chunk_text_digest(*columns: "str | None") -> bytes:
+    """Digest of the stored columns a chunk's embedded text is made from."""
+    h = hashlib.sha256()
+    for value in columns:
+        data = (value or "").encode("utf-8", "surrogatepass")
+        h.update(b"%d:" % len(data))
+        h.update(data)
+    return h.digest()
+
+
+def vectors_by_chunk_id(conn: sqlite3.Connection) -> "dict[str, tuple[bytes, bytes]]":
+    """``{chunk id: (text digest, embedding blob)}`` for every embedded chunk in *conn*."""
+    rows = conn.execute(
+        "SELECT id, user_text, assistant_text, tool_content, tools_used, files_touched, date_text, embedding "
+        "FROM chunks WHERE embedding IS NOT NULL"
+    )
+    return {r[0]: (_chunk_text_digest(r[1], r[2], r[3], r[4], r[5], r[6]), r[7]) for r in rows}
 
 
 def pack_embedding(embedding: "list[float]") -> bytes:
@@ -63,6 +87,17 @@ _SCHEMA_OPEN_RETRY_INTERVAL_SECONDS = 0.025
 # FTS5 column weights for bm25():
 #   user_text, assistant_text, tools_used, files_touched, tool_content, date_text
 _FTS_WEIGHTS = "1.0, 1.5, 2.0, 2.0, 1.5, 3.0"
+
+
+def _names_beside(session_ids: set[str], tail_db, base_dbs) -> dict[str, str]:  # noqa: ANN001
+    from synapt.recall.core import _short_sid
+
+    prefixes = {_short_sid(session_id) for session_id in session_ids}
+    names: dict[str, str] = {}
+    for db, table in [(tail_db, "query_tail_chunks"), *((db, "chunks") for db in base_dbs)]:
+        beside = {sid for sid in db.session_ids(table) if _short_sid(sid) in prefixes}
+        names.update(db.turn_names(beside, table))
+    return names
 
 
 def query_tail_source_key(session_id: str, path: Path) -> str:
@@ -754,7 +789,12 @@ _FTS5_KEYWORDS = frozenset({"and", "or", "not", "near"})
 
 
 def _escape_fts_token(tok: str) -> str:
-    """Quote a single FTS5 token if it contains special chars or is a keyword."""
+    """Quote a single FTS5 token if it contains special chars or is a keyword.
+
+    A token that is quoted already comes back as it is: quoting it twice is an FTS5 syntax error.
+    """
+    if tok.startswith('"'):
+        return tok
     if any(ch in tok for ch in "._+") or tok in _FTS5_KEYWORDS:
         return f'"{tok}"'
     return tok
@@ -806,6 +846,34 @@ def _escape_fts_query(query: str, use_or: bool = False) -> str:
         return ""
     joiner = " OR " if use_or else " "
     return joiner.join(tokens)
+
+
+def _sentence_end_rows(run, query: str, limit: int, use_or: bool = False) -> list[tuple]:
+    """What *query* finds only with a word at the end of a sentence, best first; no row its own search finds.
+
+    *run(expression, limit)* searches one table. As in the search itself, any word will do when no row holds them all.
+    """
+    words = [t.strip('"').rstrip(".") for t in _escape_fts_tokens(query)]
+    groups = [_word_forms(w) for w in words if len(w) > 1 and w not in _FTS_STOP_WORDS]
+    if not groups or limit < 1:
+        return []
+    for any_word in ((True,) if use_or or len(groups) == 1 else (False, True)):
+        plain = _escape_fts_query(query, use_or=any_word)
+        rows = run(f"({(' OR ' if any_word else ' AND ').join(groups)}) NOT ({plain})", limit)
+        if rows or (not any_word and run(plain, 1)):
+            return rows
+    return []
+
+
+def _placed_after(rows: list[tuple], more: list[tuple]) -> list[tuple]:
+    """*rows*, then *more* in its own order, scored below the lowest of *rows* so that a later sort keeps them there."""
+    shown = {key for key, _ in rows}
+    more = [row for row in more if row[0] not in shown]
+    if not rows or not more:
+        return [*rows, *more]
+    floor, top = min(s for _, s in rows), max(s for _, s in more)
+    # age can take a very old line's score down to exactly zero
+    return [*rows, *((key, floor * s / (s + top) if s else 0.0) for key, s in more)]
 
 
 def _build_entity_anchored_query(
@@ -860,15 +928,24 @@ def _schema_reads_alone(db_path: Path) -> bool:
         conn.close()
 
 
-def wait_for_store(db_path: Path) -> None:
+def _busy_seconds(deadline: float | None, default: float) -> float:
+    """The busy wait for one attempt: ``default`` with no deadline, else what is left of it (at least 1 ms)."""
+    if deadline is None:
+        return default
+    return max(0.001, min(default, deadline - time.monotonic()))
+
+
+def wait_for_store(db_path: Path, deadline: float | None = None) -> None:
     """Read recall.db's schema, waiting out another connection's lock for LOAD_BUSY_TIMEOUT_S.
 
-    Past the bound sqlite raises OperationalError ("database is locked"), and it goes to the caller unchanged:
-    a lock is told from damage by that error, never by guessing.
+    ``deadline`` (a time.monotonic() value) bounds the wait instead, so one load shares a single bound
+    with the opens that follow it. Past the bound sqlite raises OperationalError ("database is locked"),
+    and it goes to the caller unchanged: a lock is told from damage by that error, never by guessing.
     """
-    conn = sqlite3.connect(str(db_path), timeout=LOAD_BUSY_TIMEOUT_S)
+    wait = _busy_seconds(deadline, LOAD_BUSY_TIMEOUT_S)
+    conn = sqlite3.connect(str(db_path), timeout=wait)
     try:
-        conn.execute(f"PRAGMA busy_timeout={int(LOAD_BUSY_TIMEOUT_S * 1000)}")
+        conn.execute(f"PRAGMA busy_timeout={int(wait * 1000)}")
         conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
     finally:
         conn.close()
@@ -957,6 +1034,37 @@ def quarantine_recall_db(db_path: Path, first_id: tuple[int, int], exc: Exceptio
             os.unlink(lock_path)
 
 
+def load_embedding_matrix(sources, suppressed=frozenset()) -> "tuple[np.ndarray, list[int]]":
+    """The chunk embeddings of every store in *sources* in one array, and their rowids.
+
+    *sources* holds ``(db, encode)`` pairs; *encode* turns a rowid of that store into the caller's rowid, or is
+    None. Rows of a session in *suppressed* are left out. Each row is read straight into its place, so the load
+    never holds the vectors twice: the rows, a matrix for each shard and the joined matrix used to stand side by side.
+    """
+    import numpy as np
+
+    # The rows may change between the count and the read: more rows grow the array, fewer leave its end out.
+    matrix = np.empty((sum(db.embedding_row_count() for db, _ in sources), EMBEDDING_DIM), dtype=np.float32)
+    rowids: list[int] = []
+    skipped, width = 0, EMBEDDING_DIM * 4
+    for db, encode in sources:
+        for rowid, session_id, blob in db.iter_embedding_rows():
+            if session_id in suppressed:
+                continue
+            # A row whose blob is not exactly one EMBEDDING_DIM float32 vector is skipped, as the dict loader
+            # skips a row struct cannot unpack.
+            if len(blob) != width:
+                skipped += 1
+                continue
+            if len(rowids) == len(matrix):
+                matrix = np.concatenate([matrix, np.empty((max(1024, len(matrix) // 8), EMBEDDING_DIM), np.float32)])
+            matrix[len(rowids)] = np.frombuffer(blob, dtype=np.float32)
+            rowids.append(encode(rowid) if encode else rowid)
+    if skipped:
+        logger.warning("skipped %d chunk embedding(s) whose stored size is not %d bytes", skipped, width)
+    return matrix[:len(rowids)], rowids
+
+
 class RecallDB:
     """SQLite storage backend for the recall index.
 
@@ -965,11 +1073,21 @@ class RecallDB:
     per-row embedding BLOBs, and key/value metadata.
     """
 
-    def __init__(self, db_path: Path | str):
+    # This connection's data_version when it opened (None until it has); see data_version().
+    data_version_at_open: int | None = None
+    first_chunk_row_at_open: int | None = None
+
+    def __init__(self, db_path: Path | str, deadline: float | None = None):
         self._path = Path(db_path)
+        # A time.monotonic() bound on the open's lock waits; None waits as every writer does (30 s per statement).
+        self._deadline = deadline
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._open_with_race_retry()
         self._move_access_rows()
+        if self._deadline is not None:
+            # The deadline bounds the open only: the connection a caller keeps waits as every writer does.
+            self._conn.execute("PRAGMA busy_timeout=30000")
+            self._deadline = None
 
     def _index_has_access_rows(self) -> bool:
         return any(
@@ -1269,7 +1387,11 @@ class RecallDB:
                 lock_exclusive(lock_file)
                 try:
                     self._conn = self._connect()
+                    # Read before anything else on this connection: a commit by another connection after
+                    # this point moves data_version(), so a reader that keeps this value sees it.
+                    self.data_version_at_open = self.data_version()
                     self._ensure_schema()
+                    self.first_chunk_row_at_open = self.first_chunk_row()
                     return
                 except sqlite3.OperationalError as exc:
                     if not self._is_benign_schema_race(exc):
@@ -1277,6 +1399,8 @@ class RecallDB:
                     last_exc = exc
                     if deadline is None:
                         deadline = time.monotonic() + _SCHEMA_OPEN_RETRY_SECONDS
+                        if self._deadline is not None:
+                            deadline = min(deadline, self._deadline)
             assert deadline is not None
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1302,11 +1426,12 @@ class RecallDB:
     # -- connection --------------------------------------------------------
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._path), timeout=5.0)
+        conn = sqlite3.connect(str(self._path), timeout=_busy_seconds(self._deadline, 5.0))
         # busy_timeout FIRST: the journal_mode PRAGMA below can return an
         # immediate (unretried) SQLITE_BUSY on a store another process is
         # setting up, and it must wait like every other statement does.
-        conn.execute("PRAGMA busy_timeout=30000")  # 30s — builds can be slow
+        # 30s — builds can be slow; a deadline caps it at what is left.
+        conn.execute(f"PRAGMA busy_timeout={int(_busy_seconds(self._deadline, 30.0) * 1000)}")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.row_factory = sqlite3.Row
@@ -1869,6 +1994,28 @@ class RecallDB:
     def path(self) -> Path:
         return self._path
 
+    def data_version(self) -> int | None:
+        """This connection's PRAGMA data_version, or None if it cannot be read here.
+
+        The value moves when ANOTHER connection commits to this file or runs a TRUNCATE (or RESTART)
+        checkpoint on it, and never on this connection's own commits or checkpoints, or a close.
+        """
+        try:
+            return self._conn.execute("PRAGMA data_version").fetchone()[0]
+        except Exception:
+            return None
+
+    def first_chunk_row(self) -> int | None:
+        """The lowest row number in the chunk table, 0 when it is empty, or None if it cannot be read here.
+
+        A full save deletes every chunk and writes all again, and AUTOINCREMENT never uses a number twice, so
+        this moves with every full save and with nothing else.
+        """
+        try:
+            return self._conn.execute("SELECT MIN(rowid) FROM chunks").fetchone()[0] or 0
+        except Exception:
+            return None
+
     @property
     def mtime(self) -> float:
         """File modification time of the database (for cache invalidation)."""
@@ -1901,6 +2048,31 @@ class RecallDB:
             byte_length=row["byte_length"],
             agent_id=row["agent_id"],
         )
+
+    def session_ids(self, table: str = "chunks") -> set[str]:
+        """Every session with a turn in *table* (``chunks`` or ``query_tail_chunks``), from its session index."""
+        if table not in ("chunks", "query_tail_chunks"):
+            raise ValueError(f"session_ids: unknown table {table!r}")
+        return {row[0] for row in self._conn.execute(f"SELECT DISTINCT session_id FROM {table}")}
+
+    def turn_names(self, session_ids: set[str], table: str = "chunks") -> dict[str, str]:
+        """Chunk id to session id for the stored turns of *session_ids*. No turn text is read."""
+        if table not in ("chunks", "query_tail_chunks"):
+            raise ValueError(f"turn_names: unknown table {table!r}")
+        names: dict[str, str] = {}
+        for session_id in session_ids:
+            for row in self._conn.execute(
+                f"SELECT id FROM {table} WHERE session_id = ? AND turn_index >= 0", (session_id,)
+            ):
+                names[row[0]] = session_id
+        return names
+
+    def names_beside(self, session_ids: set[str]) -> dict[str, str]:
+        """``turn_names`` for every stored session that shares its first 8 characters with one of these.
+
+        Where a tail row and a base row hold one id, the base row has it.
+        """
+        return _names_beside(session_ids, self, [self])
 
     def load_query_tail_cursor(self, source_key: str) -> dict | None:
         row = self._conn.execute(
@@ -2192,6 +2364,38 @@ class RecallDB:
                 loaded[row["rowid"]] = self._query_tail_chunk_from_row(row)
         return loaded
 
+    def load_query_tail_chunks_by_ids(self, ids: list[str]) -> list[TranscriptChunk]:
+        """The query-tail chunks with these ids, read through the unique index on ``id``."""
+        found: list[TranscriptChunk] = []
+        for offset in range(0, len(ids), 900):
+            batch = ids[offset:offset + 900]
+            placeholders = ",".join("?" for _ in batch)
+            found.extend(
+                self._query_tail_chunk_from_row(row)
+                for row in self._conn.execute(
+                    "SELECT * FROM query_tail_chunks WHERE id IN (" + placeholders + ")", batch,
+                ).fetchall()
+            )
+        return found
+
+    def query_tail_ids_among(self, ids: list[str]) -> set[str]:
+        """The subset of ``ids`` that the query tail holds, read through the unique index on ``id``.
+
+        A lookup that filters a few hits needs only those ids, not every tail row's id.
+        """
+        found: set[str] = set()
+        wanted = [i for i in dict.fromkeys(ids) if i is not None]
+        for offset in range(0, len(wanted), 900):
+            batch = wanted[offset:offset + 900]
+            placeholders = ",".join("?" for _ in batch)
+            found.update(
+                row[0]
+                for row in self._conn.execute(
+                    "SELECT id FROM query_tail_chunks WHERE id IN (" + placeholders + ")", batch,
+                ).fetchall()
+            )
+        return found
+
     def query_tail_id_rowid_map(self) -> dict[str, int]:
         return {
             row["id"]: row["rowid"]
@@ -2256,22 +2460,21 @@ class RecallDB:
         ).fetchall()
         return [(row[0], row[1]) for row in rows]
 
-    def save_chunks(self, chunks: list[TranscriptChunk]) -> None:
+    def save_chunks(
+        self, chunks: list[TranscriptChunk], carried: "dict[str, tuple[bytes, bytes]] | None" = None,
+    ) -> int:
         """Replace all chunks in the database and rebuild the FTS5 index.
 
-        Preserves existing embeddings by matching on chunk ID.  If a chunk
-        already exists with an embedding, the embedding is carried over to
-        the new row.
+        Preserves an embedding when a chunk with the same ID has the same text,
+        so a stored vector always belongs to the text beside it. ``carried``
+        (from :func:`vectors_by_chunk_id`) supplies vectors held elsewhere.
+        Returns how many vectors were dropped because the text changed.
         """
         cur = self._conn.cursor()
 
         # Snapshot existing embeddings keyed by chunk ID before wiping
-        existing_embs: dict[str, bytes] = {}
-        rows = cur.execute(
-            "SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL"
-        ).fetchall()
-        for r in rows:
-            existing_embs[r[0]] = r[1]
+        existing_embs = dict(carried or {})
+        existing_embs.update(vectors_by_chunk_id(self._conn))
 
         # Disable triggers during bulk delete to avoid per-row FTS deletes
         # (we do a single 'delete-all' instead, which is O(1) vs O(n))
@@ -2294,8 +2497,18 @@ class RecallDB:
         total = len(chunks)
         log_interval = max(500, total // 10)  # Every 500 or 10%, whichever is larger
         t0 = time.monotonic()
+        dropped = 0
         for i, chunk in enumerate(chunks, 1):
-            emb_blob = existing_embs.get(chunk.id)
+            tools_used = json.dumps(chunk.tools_used)
+            files_touched = json.dumps(chunk.files_touched)
+            emb_blob = None
+            held = existing_embs.get(chunk.id)
+            if held is not None and held[0] == _chunk_text_digest(
+                chunk.user_text, chunk.assistant_text, chunk.tool_content, tools_used, files_touched, chunk.date_text,
+            ):
+                emb_blob = held[1]
+            elif held is not None:
+                dropped += 1
             cur.execute(
                 "INSERT INTO chunks "
                 "(id, session_id, timestamp, turn_index, user_text, assistant_text, "
@@ -2309,8 +2522,8 @@ class RecallDB:
                     chunk.turn_index,
                     chunk.user_text,
                     chunk.assistant_text,
-                    json.dumps(chunk.tools_used),
-                    json.dumps(chunk.files_touched),
+                    tools_used,
+                    files_touched,
                     chunk.tool_content,
                     chunk.date_text,
                     chunk.transcript_path,
@@ -2329,12 +2542,30 @@ class RecallDB:
                     "FTS5 index: %d/%d chunks (%.0f/s, %.0fs remaining)",
                     i, total, rate, eta,
                 )
+        # The content hash does not cover every embedded column, so a drop also forgets the hash: the next open
+        # then embeds what is missing.
+        if dropped:
+            cur.execute("DELETE FROM metadata WHERE key = 'embedding_hash'")
         self._conn.commit()
         elapsed = time.monotonic() - t0
         logger.info("FTS5 index: committed %d chunks in %.1fs", total, elapsed)
+        return dropped
 
-    def load_chunks(self) -> list[TranscriptChunk]:
-        """Load all chunks from the database, ordered by rowid."""
+    def load_turns_not_read(self, read_now: set[str]) -> list[TranscriptChunk]:
+        """The stored turns of every session that is not in *read_now*, ordered by rowid.
+
+        Journal entries and channel messages stand in the same table and are left out: every build makes
+        them anew from their own files. The query tail is not asked, since no build empties it.
+        """
+        left = [s for s in self.session_ids() if s not in read_now and not s.startswith("channel_")]
+        if not left:
+            return []
+        return self.load_chunks(
+            "WHERE turn_index >= 0 AND session_id IN (SELECT value FROM json_each(?)) ", (json.dumps(left),)
+        )
+
+    def load_chunks(self, where: str = "", args: tuple = ()) -> list[TranscriptChunk]:
+        """Load the chunks of the database that *where* (SQL, all by default) selects, ordered by rowid."""
         from synapt.recall.core import TranscriptChunk
 
         rows = self._conn.execute(
@@ -2342,7 +2573,8 @@ class RecallDB:
             "user_text, assistant_text, tools_used, files_touched, "
             "tool_content, date_text, transcript_path, byte_offset, byte_length, "
             "agent_id "
-            "FROM chunks ORDER BY rowid"
+            f"FROM chunks {where}ORDER BY rowid",
+            args,
         ).fetchall()
 
         chunks = []
@@ -2365,14 +2597,78 @@ class RecallDB:
             ))
         return chunks
 
+    def iter_chunk_keys(self, table: str = "chunks"):  # noqa: ANN201
+        """Each row's ``(id, session_id, timestamp)``, one at a time, for a caller that only counts."""
+        if table not in ("chunks", "query_tail_chunks"):
+            raise ValueError(f"no such chunk table: {table!r}")
+        for row in self._conn.execute(f"SELECT id, session_id, timestamp FROM {table}"):
+            yield row[0], row[1], row[2]
+
     def load_chunk_headers(self) -> list[TranscriptChunk]:
         """Load lightweight chunk metadata, ordered by rowid."""
+        return self._chunk_headers("chunks")
+
+    def load_query_tail_chunk_headers(self) -> list[TranscriptChunk]:
+        """The same metadata for the side table's chunks: on a store long without a build that table is large."""
+        return self._chunk_headers("query_tail_chunks")
+
+    def _header_rows_from_indexes(self) -> list[dict] | None:
+        """The header columns of ``chunks``, read from two indexes and not from the rows.
+
+        date_text and agent_id lie behind the texts in a row, so reading them there makes SQLite
+        walk every page of every text: the whole store, for a list of names. Both indexes exist
+        already, and date_text is made from the timestamp again, once a day. None when an index is
+        missing (an old store opened read-only); the caller then reads the rows.
+        """
+        from synapt.recall.core import _build_date_text
+
+        # One view for both reads: a build that lands between them writes every row anew under other rowids.
+        own_view = not self._conn.in_transaction
+        if own_view:
+            self._conn.execute("BEGIN")
+        try:
+            ids = dict(self._conn.execute(
+                "SELECT rowid, id FROM chunks INDEXED BY sqlite_autoindex_chunks_1"
+            ).fetchall())
+            heads = self._conn.execute(
+                "SELECT rowid, session_id, timestamp, turn_index, agent_id "
+                "FROM chunks INDEXED BY idx_chunks_overview_covering"
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such index" not in str(exc):
+                raise
+            return None
+        finally:
+            if own_view:
+                self._conn.execute("COMMIT")
+        heads.sort(key=lambda r: r[0])
+
+        texts: dict[str, str] = {}
+
+        def date_text(timestamp: str) -> str:
+            utc = timestamp[10:11] == "T" and timestamp.endswith(("Z", "+00:00"))
+            day = timestamp[:10] if utc else timestamp
+            if day not in texts:
+                texts[day] = _build_date_text(timestamp)
+            return texts[day]
+
+        return [
+            {
+                "id": ids[r[0]], "session_id": r[1], "timestamp": r[2], "turn_index": r[3],
+                "date_text": date_text(r[2]), "agent_id": r[4],
+            }
+            for r in heads
+        ]
+
+    def _chunk_headers(self, table: str) -> list[TranscriptChunk]:
         from synapt.recall.core import TranscriptChunk
 
-        rows = self._conn.execute(
-            "SELECT id, session_id, timestamp, turn_index, date_text "
-            "FROM chunks ORDER BY rowid"
-        ).fetchall()
+        rows = self._header_rows_from_indexes() if table == "chunks" else None
+        if rows is None:
+            rows = self._conn.execute(
+                "SELECT id, session_id, timestamp, turn_index, date_text, agent_id "
+                f"FROM {table} ORDER BY rowid"
+            ).fetchall()
 
         return [
             TranscriptChunk(
@@ -2389,6 +2685,7 @@ class RecallDB:
                 transcript_path="",
                 byte_offset=-1,
                 byte_length=0,
+                agent_id=r["agent_id"],  # a header without its owner would pass the per-agent filter
             )
             for r in rows
         ]
@@ -2427,8 +2724,10 @@ class RecallDB:
         self,
         exclude_sessions: set[str] | None = None,
         exclude_chunk_ids: set[str] | None = None,
+        table: str = "chunks",
     ) -> tuple[set[str], set[str]]:
-        """Distinct tools/files across all chunks without hydrating bodies.
+        """Distinct tools/files across all chunks without hydrating bodies. ``table`` is ``chunks`` or
+        ``query_tail_chunks``, whose rows carry the same two columns.
 
         tools_used / files_touched are stored as JSON arrays
         (json.dumps at write), so the distinct sets aggregate in SQLite via
@@ -2439,6 +2738,8 @@ class RecallDB:
         present in both an excluded and a kept chunk must survive, and only
         per-row filtering gives that.
         """
+        if table not in ("chunks", "query_tail_chunks"):
+            raise ValueError(f"no such chunk table: {table!r}")
         tools: set[str] = set()
         files: set[str] = set()
         where = []
@@ -2457,9 +2758,9 @@ class RecallDB:
         for col, out in (("tools_used", tools), ("files_touched", files)):
             try:
                 rows = self._conn.execute(
-                    "SELECT DISTINCT je.value FROM chunks, json_each("
-                    f"CASE WHEN substr(chunks.{col}, 1, 1) = '[' "
-                    f"THEN chunks.{col} END) je{where_sql}",
+                    f"SELECT DISTINCT je.value FROM {table}, json_each("
+                    f"CASE WHEN substr({table}.{col}, 1, 1) = '[' "
+                    f"THEN {table}.{col} END) je{where_sql}",
                     params,
                 ).fetchall()
             except sqlite3.OperationalError:
@@ -2467,7 +2768,7 @@ class RecallDB:
                 # just the two small columns in Python (still far under a
                 # full-body hydration pass).
                 rows = self._conn.execute(
-                    f"SELECT DISTINCT {col} FROM chunks{where_sql}",
+                    f"SELECT DISTINCT {col} FROM {table}{where_sql}",
                     params,
                 ).fetchall()
                 import json as _json  # fallback decode path only
@@ -2523,6 +2824,17 @@ class RecallDB:
                     agent_id=r["agent_id"],
                 )
         return loaded
+
+    def load_chunks_by_ids(self, ids: list[str]) -> list[TranscriptChunk]:
+        """The base chunks with these ids, in no order."""
+        rowids: list[int] = []
+        for offset in range(0, len(ids), 900):
+            batch = ids[offset:offset + 900]
+            placeholders = ",".join("?" for _ in batch)
+            rowids.extend(r[0] for r in self._conn.execute(
+                "SELECT rowid FROM chunks WHERE id IN (" + placeholders + ")", batch,
+            ).fetchall())
+        return list(self.load_chunks_by_rowids(rowids).values())
 
     @property
     def index_conn(self) -> sqlite3.Connection:
@@ -2841,6 +3153,14 @@ class RecallDB:
         row = self._conn.execute("SELECT COUNT(*) FROM chunks").fetchone()
         return row[0] if row else 0
 
+    def has_chunks(self) -> bool:
+        """True when the database holds at least one chunk (``chunk_count() > 0``).
+
+        Kept beside ``chunk_count`` so a caller that holds either a monolithic or a sharded store can ask the
+        same yes-or-no question; ``ShardedRecallDB.has_chunks`` answers it without listing the query tail.
+        """
+        return self.chunk_count() > 0
+
     def chunk_count_for_values(self, column: str, values: set[str]) -> int:
         """Count chunks matching a bounded set without materializing their text."""
         if column not in {"id", "session_id"}:
@@ -2856,6 +3176,33 @@ class RecallDB:
             ).fetchone()
             total += row[0] if row else 0
         return total
+
+    def chunk_count_hidden_by(self, session_ids: set[str], chunk_ids: set[str]) -> int:
+        """Count chunks whose session is in ``session_ids`` OR whose id is in ``chunk_ids``, each such chunk once.
+
+        Counting the two sets separately and subtracting both from a total takes a chunk that is in both sets off
+        twice; the intersection is counted here so the union is exact. Both sides are batched like
+        ``chunk_count_for_values``.
+        """
+        by_session = self.chunk_count_for_values("session_id", session_ids)
+        by_id = self.chunk_count_for_values("id", chunk_ids)
+        if not by_session or not by_id:
+            return by_session + by_id
+        sessions = sorted(session_ids)
+        ids = sorted(chunk_ids)
+        both = 0
+        for id_offset in range(0, len(ids), 450):
+            id_batch = ids[id_offset:id_offset + 450]
+            id_marks = ",".join("?" for _ in id_batch)
+            for session_offset in range(0, len(sessions), 450):
+                session_batch = sessions[session_offset:session_offset + 450]
+                session_marks = ",".join("?" for _ in session_batch)
+                row = self._conn.execute(
+                    f"SELECT COUNT(*) FROM chunks WHERE id IN ({id_marks}) AND session_id IN ({session_marks})",
+                    [*id_batch, *session_batch],
+                ).fetchone()
+                both += row[0] if row else 0
+        return by_session + by_id - both
 
     # ------------------------------------------------------------------
     # Cross-session chunk links
@@ -2916,6 +3263,22 @@ class RecallDB:
             "SELECT rowid, session_id FROM chunks"
         ).fetchall()
         return {r[0]: r[1] for r in rows}
+
+    def chunk_refs_for_rowids(self, rowids: list[int]) -> dict[int, tuple[str, str]]:
+        """``{rowid: (chunk_id, session_id)}`` for the given rowids only.
+
+        A lookup that filters its FTS hits needs the id and session of those hits, not of every chunk.
+        """
+        refs: dict[int, tuple[str, str]] = {}
+        wanted = list(dict.fromkeys(rowids))
+        for offset in range(0, len(wanted), 900):
+            batch = wanted[offset:offset + 900]
+            placeholders = ",".join("?" for _ in batch)
+            for row in self._conn.execute(
+                "SELECT rowid, id, session_id FROM chunks WHERE rowid IN (" + placeholders + ")", batch,
+            ).fetchall():
+                refs[row[0]] = (row[1], row[2])
+        return refs
 
     def chunk_id_map(self) -> dict[int, str]:
         """Return {rowid: chunk_id} for all chunks."""
@@ -3088,12 +3451,107 @@ class RecallDB:
             cur.execute("UPDATE chunks SET embedding = ? WHERE rowid = ?", (blob, rowid))
         self._conn.commit()
 
+    def embedded_rowids(self) -> set[int]:
+        """Rowids that hold a full-width chunk embedding."""
+        rows = self._conn.execute(
+            "SELECT rowid FROM chunks WHERE length(embedding) = ?", (struct.calcsize(_EMBEDDING_FMT),)
+        )
+        return {r[0] for r in rows}
+
     def has_embeddings(self) -> bool:
         """Check if any chunk has an embedding stored."""
         row = self._conn.execute(
             "SELECT 1 FROM chunks WHERE embedding IS NOT NULL LIMIT 1"
         ).fetchone()
         return row is not None
+
+    # -- the one-builder claim: several servers share one store, so only one may embed it --------------
+
+    EMBED_CLAIM_KEY = "embedding_build_claim"
+
+    def _read_embedding_claim(self, now: float, stale_after: float):
+        raw = self.get_metadata(self.EMBED_CLAIM_KEY)
+        if not raw:
+            return None
+        try:
+            held = json.loads(raw)
+            owner, stamp = str(held["owner"]), float(held["ts"])
+        except (ValueError, KeyError, TypeError):
+            return None  # an unreadable claim holds nobody
+        if now - stamp >= stale_after:
+            return None  # its owner stopped heartbeating: treated as gone
+        return owner, stamp
+
+    def claim_embedding_build(self, owner: str, stale_after: float, now: float | None = None) -> bool:
+        """Take the store's single chunk-embedding build, atomically. False when a live owner holds it.
+
+        BEGIN IMMEDIATE takes the write lock before the read, so two openers cannot both see "free".
+        A claim whose owner has not heartbeated for ``stale_after`` seconds is free (the owner died).
+        """
+        import time as _time
+        now = _time.time() if now is None else now
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            held = self._read_embedding_claim(now, stale_after)
+            if held is not None and held[0] != owner:
+                self._conn.rollback()
+                return False
+            self._conn.execute(
+                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+                (self.EMBED_CLAIM_KEY, json.dumps({"owner": owner, "ts": now})),
+            )
+            self._conn.commit()
+            return True
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    def heartbeat_embedding_build(self, owner: str, stale_after: float, now: float | None = None) -> bool:
+        """Refresh the claim's stamp. False when the claim is no longer this owner's."""
+        import time as _time
+        now = _time.time() if now is None else now
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            held = self._read_embedding_claim(now, stale_after)
+            if held is None or held[0] != owner:
+                self._conn.rollback()
+                return False
+            self._conn.execute(
+                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+                (self.EMBED_CLAIM_KEY, json.dumps({"owner": owner, "ts": now})),
+            )
+            self._conn.commit()
+            return True
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    def release_embedding_build(self, owner: str) -> None:
+        """Drop the claim if it is this owner's (never another owner's)."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            raw = self.get_metadata(self.EMBED_CLAIM_KEY)
+            try:
+                mine = bool(raw) and json.loads(raw).get("owner") == owner
+            except (ValueError, AttributeError):
+                mine = False
+            if mine:
+                self._conn.execute("DELETE FROM metadata WHERE key = ?", (self.EMBED_CLAIM_KEY,))
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    def embedding_build_claim(self, stale_after: float, now: float | None = None):
+        """(owner, stamp) of the live claim, or None when no build holds the store."""
+        import time as _time
+        return self._read_embedding_claim(_time.time() if now is None else now, stale_after)
+
+    def embedded_chunk_count(self) -> int:
+        """How many chunks carry a stored embedding (read-only; stats and the build progress line)."""
+        return self._conn.execute(
+            "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL"
+        ).fetchone()[0]
 
     def content_hash(self) -> str:
         """Compute a content hash directly from the DB.
@@ -3133,28 +3591,18 @@ class RecallDB:
         return result
 
     def get_all_embeddings_numpy(self) -> "tuple[np.ndarray, list[int]]":
-        """Load chunk embeddings directly into a numpy matrix.
+        """``(matrix, rowids)``: an ``(N, 384)`` float32 array of the chunk embeddings, and their chunk rowids.
 
-        Returns ``(matrix, rowids)`` where *matrix* is an ``(N, 384)``
-        float32 array and *rowids* is the corresponding list of chunk
-        rowids.  Loads ~14× faster than :meth:`get_all_embeddings` for
-        large indexes because it skips creating millions of Python float
-        objects — each embedding row is decoded via :func:`numpy.frombuffer`
-        straight into the contiguous array.
+        Much faster than :meth:`get_all_embeddings` on a large index: it makes no Python float objects.
         """
-        import numpy as np
+        return load_embedding_matrix([(self, None)])
 
-        rows = self._conn.execute(
-            "SELECT rowid, embedding FROM chunks WHERE embedding IS NOT NULL"
-        ).fetchall()
-        if not rows:
-            return np.empty((0, EMBEDDING_DIM), dtype=np.float32), []
+    def embedding_row_count(self) -> int:
+        return self._conn.execute("SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL").fetchone()[0]
 
-        rowids = [r[0] for r in rows]
-        matrix = np.empty((len(rows), EMBEDDING_DIM), dtype=np.float32)
-        for i, r in enumerate(rows):
-            matrix[i] = np.frombuffer(r[1], dtype=np.float32)
-        return matrix, rowids
+    def iter_embedding_rows(self):
+        """Yield ``(rowid, session_id, blob)`` for each stored chunk embedding, one row at a time."""
+        yield from self._conn.execute("SELECT rowid, session_id, embedding FROM chunks WHERE embedding IS NOT NULL")
 
     def get_chunk_id_rowid_map(self) -> dict[str, int]:
         """Return ``{chunk_id: rowid}`` for all chunks.
@@ -3264,11 +3712,14 @@ class RecallDB:
         query: str,
         limit: int = 20,
         include_historical: bool = False,
+        sentence_ends: bool = True,
     ) -> list[tuple[int, float]]:
         """Full-text search over knowledge nodes via FTS5.
 
         Returns list of (rowid, score) sorted by relevance.
         If include_historical is True, also returns contradicted/superseded nodes.
+        While there is room, nodes that hold a word only at the end of a sentence come after the others;
+        sentence_ends=False leaves them out.
         """
         fts_query = _escape_fts_query(query)
         if not fts_query:
@@ -3291,7 +3742,11 @@ class RecallDB:
             fts_or = _escape_fts_query(query, use_or=True)
             rows = self._conn.execute(sql, (fts_or, limit)).fetchall()
 
-        return [(r[0], r[1]) for r in rows]
+        hits = [(r[0], r[1]) for r in rows]
+        if not sentence_ends:
+            return hits
+        more = _sentence_end_rows(lambda q, n: self._conn.execute(sql, (q, n)).fetchall(), query, limit - len(rows))
+        return _placed_after(hits, [(r[0], r[1]) for r in more])
 
     def knowledge_lineage(self, lineage_id: str) -> list[dict]:
         """Load all knowledge nodes sharing a lineage, ordered by version."""
@@ -3354,18 +3809,21 @@ class RecallDB:
         if not node_ids:
             return {}
         result: dict[str, list[float]] = {}
-        placeholders = ",".join("?" * len(node_ids))
-        rows = self._conn.execute(
-            f"SELECT id, embedding FROM knowledge "
-            f"WHERE embedding IS NOT NULL AND status = 'active' "
-            f"AND id IN ({placeholders})",
-            list(node_ids),
-        ).fetchall()
-        for r in rows:
-            try:
-                result[r[0]] = list(struct.unpack(_EMBEDDING_FMT, r[1]))
-            except struct.error:
-                continue
+        ids = list(node_ids)
+        for start in range(0, len(ids), _ID_LOOKUP_CHUNK):
+            chunk = ids[start:start + _ID_LOOKUP_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            rows = self._conn.execute(
+                f"SELECT id, embedding FROM knowledge "
+                f"WHERE embedding IS NOT NULL AND status = 'active' "
+                f"AND id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                try:
+                    result[r[0]] = list(struct.unpack(_EMBEDDING_FMT, r[1]))
+                except struct.error:
+                    continue
         return result
 
     def save_knowledge_embeddings(self, embeddings: dict[int, list[float]]) -> None:
@@ -4356,27 +4814,35 @@ class RecallDB:
         query: str,
         limit: int = 20,
         include_archived: bool = False,
+        sentence_ends: bool = True,
     ) -> list[tuple[str, float]]:
         """Search clusters via FTS5 on topic + search_text.
 
         Returns list of (cluster_id, score) sorted by relevance.
         If include_archived is True, also returns archived clusters.
+        With *sentence_ends* off, only what the plain search finds.
         """
         escaped = _escape_fts_query(query, use_or=True)
         if not escaped:
             return []
         try:
             status_clause = "" if include_archived else "AND c.status = 'active' "
-            rows = self._conn.execute(
+            sql = (
                 "SELECT c.cluster_id, bm25(clusters_fts, 2.0, 1.0) as score "
                 "FROM clusters_fts "
                 "JOIN clusters c ON c.id = clusters_fts.rowid "
                 f"WHERE clusters_fts MATCH ? {status_clause}"
                 "AND c.cluster_type != 'timeline' "
-                "ORDER BY score ASC LIMIT ?",
-                (escaped, limit),
-            ).fetchall()
-            return [(r["cluster_id"], -r["score"]) for r in rows]
+                "ORDER BY score ASC LIMIT ?"
+            )
+
+            def run(expression: str, n: int) -> list[tuple]:
+                return [(r["cluster_id"], -r["score"]) for r in self._conn.execute(sql, (expression, n))]
+
+            rows = run(escaped, limit)
+            if not sentence_ends:
+                return rows
+            return _placed_after(rows, _sentence_end_rows(run, query, limit - len(rows), use_or=True))
         except Exception:
             return []
 
@@ -4851,6 +5317,11 @@ class RecallDB:
             "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
             (key, value),
         )
+        self._conn.commit()
+
+    def delete_metadata(self, key: str) -> None:
+        """Remove a metadata key. ``save_manifest`` only adds or replaces, so leaving a key out keeps it."""
+        self._conn.execute("DELETE FROM metadata WHERE key = ?", (key,))
         self._conn.commit()
 
     def save_manifest(self, manifest: dict) -> None:

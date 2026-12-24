@@ -16,6 +16,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from synapt.out_of_git import keep_out_of_git
 from synapt.scrub import scrub_text, strip_system_artifacts
 
 SCHEMA_VERSION = 1
@@ -437,9 +438,15 @@ def _encoded(checkpoint: dict) -> bytes:
     return (json.dumps(checkpoint, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def _keep_new_store_out_of_git(store: Path) -> None:
+    if not store.exists():  # an older one is asked about at the next build or archive: that starts git, too slow here
+        keep_out_of_git(store)
+
+
 def write_checkpoint(payload: dict) -> tuple[Path, dict]:
     checkpoint = capture_checkpoint(payload)
     destination = checkpoint_path(Path(checkpoint["cwd"]))
+    _keep_new_store_out_of_git(destination.parents[2])
     destination.parent.mkdir(parents=True, exist_ok=True)
     encoded = _encoded(checkpoint)
     while len(encoded) > CHECKPOINT_BYTES and checkpoint["files_touched"]:
@@ -472,6 +479,7 @@ def write_periodic_checkpoint(payload: dict) -> tuple[Path, dict]:
     destination = periodic_checkpoint_path(Path(checkpoint["cwd"]), session_id)
     checkpoint["source"] = "periodic"
     checkpoint["session_id"] = session_id
+    _keep_new_store_out_of_git(destination.parents[3])
     destination.parent.mkdir(parents=True, exist_ok=True)
     encoded = _encoded(checkpoint)
     while len(encoded) > CHECKPOINT_BYTES and checkpoint["files_touched"]:

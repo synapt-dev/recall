@@ -26,6 +26,24 @@ KEYWORD_ONLY = "it searches by keyword only"
 SRC = str(Path(cli.__file__).resolve().parents[2])
 
 
+def _no_provider_command(module, *args):
+    """Run ``python -m <module> <args>`` in a child where no embedding provider resolves.
+
+    Which line a build prints for a store with no vectors depends on whether a provider resolves
+    ("building them now" with one, "searches by keyword only" without), and whether one does depends
+    on the machine: an install with the embedding extras has one, a bare install has none. A row that
+    pins the keyword-only line has to fix that condition, so the child replaces the resolver before
+    the command starts.
+    """
+    code = (
+        "import runpy, sys; import synapt.recall.embeddings as e; "
+        "e.get_embedding_provider = lambda *a, **k: None; "
+        "sys.argv = ['synapt'] + sys.argv[1:]; "
+        f"runpy.run_module({module!r}, run_name='__main__')"
+    )
+    return [sys.executable, "-B", "-c", code, *args]
+
+
 def _write_transcript(src: Path) -> None:
     src.mkdir(exist_ok=True)
     lines = []
@@ -61,7 +79,7 @@ def run_build(tmp_path: Path):
     if "SYSTEMROOT" in os.environ:
         env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
     result = subprocess.run(
-        [sys.executable, "-B", "-m", "synapt.recall.cli", "build", "--source", str(src)],
+        _no_provider_command("synapt.recall.cli", "build", "--source", str(src)),
         cwd=work, env=env, capture_output=True, text=True, timeout=300,
     )
     stores = sorted(tmp_path.rglob("recall.db"))
@@ -124,7 +142,7 @@ def test_init_store_without_embeddings_says_keyword_only(tmp_path):
     if "SYSTEMROOT" in os.environ:
         env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
     result = subprocess.run(
-        [sys.executable, "-B", "-m", "synapt.cli", "init", "--no-hook"],
+        _no_provider_command("synapt.cli", "init", "--no-hook"),
         cwd=work, env=env, capture_output=True, text=True, timeout=300,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -292,3 +310,87 @@ def test_embedding_check_on_a_wal_shard_without_shm(tmp_path, monkeypatch, where
             for shard in data_shards for suffix in ("wal", "shm")
         }
         assert new_files <= allowed, sorted(new_files - allowed)
+
+
+def test_the_line_before_a_build_follows_whether_a_provider_resolves(monkeypatch):
+    """Both sides of the choice, pinned in one place: a provider means the build starts the vectors and
+    says so; no provider, or a resolver that fails, means the store stays keyword-only and says that."""
+    from unittest import mock
+
+    with mock.patch("synapt.recall.embeddings.get_embedding_provider", return_value=object()):
+        assert cli._no_embeddings_line() == cli.BUILDING_LINE
+    with mock.patch("synapt.recall.embeddings.get_embedding_provider", return_value=None):
+        assert cli._no_embeddings_line() == cli.KEYWORD_ONLY_LINE
+    with mock.patch("synapt.recall.embeddings.get_embedding_provider", side_effect=RuntimeError("no model")):
+        assert cli._no_embeddings_line() == cli.KEYWORD_ONLY_LINE
+
+
+class _StubProvider:
+    """A provider that resolves; `fail` makes every embed raise, like a model that cannot load offline."""
+
+    def __init__(self, fail=False):
+        self.fail = fail
+
+    def embed(self, texts):
+        if self.fail:
+            raise RuntimeError("model unavailable (offline, nothing cached)")
+        return [[0.1] * 384 for _ in texts]
+
+    def embed_single(self, text):
+        return self.embed([text])[0]
+
+
+def _build_in_process(tmp_path, monkeypatch, capsys, provider):
+    import argparse
+    from unittest import mock
+
+    home = tmp_path / "home"
+    home.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    src = tmp_path / "src"
+    _write_transcript(src)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(work)
+    args = argparse.Namespace(source=[str(src)], hf=None, chatgpt_archive=None, no_embeddings=False,
+                              incremental=False)
+    with mock.patch("synapt.recall.embeddings.get_embedding_provider", return_value=provider):
+        cli.cmd_build(args)
+    out = capsys.readouterr().out
+    stores = sorted(tmp_path.rglob("recall.db"))
+    assert stores, "build wrote no store"
+    counts = []
+    for store in stores:
+        conn = sqlite3.connect(store)
+        try:
+            counts.append(conn.execute("select count(*), coalesce(sum(embedding is not null), 0) from chunks").fetchone())
+        finally:
+            conn.close()
+    return out, counts
+
+
+def test_a_fresh_build_with_a_provider_that_works_ends_with_every_chunk_embedded(tmp_path, monkeypatch, capsys):
+    """The path the first rows never drove: a build of a store that does not exist yet, with a provider that
+    resolves. It says it is building the embeddings, and it ends having built them."""
+    import re
+
+    out, counts = _build_in_process(tmp_path, monkeypatch, capsys, _StubProvider())
+    assert cli.BUILDING_LINE in out, out
+    done = re.findall(r"\[build\] Embeddings: (\d+) of (\d+) chunks", out)
+    assert done and done[-1][0] == done[-1][1] and int(done[-1][1]) > 0, out
+    total, embedded = counts[0]
+    assert total > 0 and embedded == total, (counts, out)
+
+
+def test_a_fresh_build_whose_provider_cannot_embed_says_so_after_it_said_it_was_building(tmp_path, monkeypatch, capsys):
+    """A provider resolves but its model cannot load (offline, nothing cached). The build said it was building
+    the embeddings, so it has to say what became of them: the last line names the state and the reason, the
+    store is keyword-only, and the command still ends normally (the transcripts are indexed)."""
+    out, counts = _build_in_process(tmp_path, monkeypatch, capsys, _StubProvider(fail=True))
+    assert cli.BUILDING_LINE in out, out
+    closing = [line for line in out.splitlines() if line.startswith("[build] Embeddings: ")]
+    assert closing, "the build promised embeddings and printed no word on how it ended:\n" + out
+    assert "keyword" in closing[-1].lower() or "not built" in closing[-1].lower(), closing[-1]
+    total, embedded = counts[0]
+    assert total > 0 and embedded == 0, counts

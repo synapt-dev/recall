@@ -27,6 +27,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import functools
+import io
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ import re
 import sqlite3
 import threading
 import time
+import weakref
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -146,6 +148,51 @@ _cached_index: TranscriptIndex | None = None
 _cached_mtime: tuple[tuple[str, int, int], ...] = ()
 _cached_dir: Path | None = None
 _cached_has_embeddings: bool = False
+# What the cached index's own connections saw: see _cache_token. The file stamp above still decides for
+# files no connection holds (chunks.jsonl, a recall.db the sharded layout does not read).
+_cached_token: tuple | None = None
+# Set while our own caller-tail refresh writes over a cache that matched the store just before it:
+# a read in that window keeps the cached index instead of reloading over our half-taken write.
+_own_refresh_in_flight: bool = False
+# FRESHNESS RULE (reversible): a loaded index is reused while it is younger than
+# RELOAD_MIN_AGE_S, whatever OTHER seats write to the shared store. Why: every seat writes that store all day, and
+# each write used to make every server reload the whole index (about 1 GB) on its next call, 183-210 s under swap;
+# a lookup of the team record minutes old is right far more often than a three-minute wait for the newest line.
+# It reloads at once only when THIS server wrote (its own save, build or journal: _note_own_write), the caller
+# asks for fresh results (recall_quick fresh=True), or a full build was published (_new_build_published).
+RELOAD_MIN_AGE_S = 300.0
+# Every registered tool is one of these two, and a test holds the lists equal to what register_tools registers,
+# so a new tool cannot be added without deciding whether it writes the index.
+TOOLS_THAT_WRITE_THE_INDEX = frozenset({
+    "recall_build", "recall_save", "recall_journal", "recall_correct", "recall_contradict", "recall_import",
+    "recall_sync_memory", "recall_enrich", "recall_consolidate", "recall_setup",
+})
+TOOLS_THAT_ONLY_READ_THE_INDEX = frozenset({
+    "recall_search", "recall_quick", "recall_files", "recall_code", "recall_sessions", "recall_resume",
+    "recall_build_status", "recall_export", "recall_stats", "recall_remind", "recall_context", "recall_timeline",
+    "recall_channel", "speak_to_agent", "recall_reload",
+})
+
+
+def _reload_min_age_seconds() -> float:
+    """``RECALL_RELOAD_MIN_AGE_S`` (0 restores reload-on-every-outside-write), default RELOAD_MIN_AGE_S; a value
+    that is not a finite number >= 0 is refused (ValueError)."""
+    raw = os.environ.get("RECALL_RELOAD_MIN_AGE_S", "").strip()
+    if not raw:
+        return RELOAD_MIN_AGE_S
+    value = float(raw)
+    if not value >= 0 or value == float("inf"):
+        raise ValueError(f"RECALL_RELOAD_MIN_AGE_S must be a finite number >= 0, got {raw!r}")
+    return value
+_cached_loaded_at: float | None = None
+_reload_requested: bool = False
+
+
+def _note_own_write() -> None:
+    """This server wrote new content to its store (a save, a build, a journal entry): the next read reloads."""
+    global _reload_requested, _write_generation
+    _reload_requested = True
+    _write_generation += 1  # a late recall_quick answer from before this write is no longer served
 
 
 def _index_cache_stamp(index_dir: Path) -> tuple[tuple[str, int, int], ...]:
@@ -189,13 +236,98 @@ def _own_write(index_dir: Path):
     re-stamped only when it matched just before the write: a change by another
     writer before ours still reloads.
     """
-    global _cached_mtime
+    global _cached_mtime, _cached_token
     before = _index_cache_stamp(index_dir)
+    matched = _cache_matches(index_dir)
     try:
         yield
     finally:
-        if index_dir == _cached_dir and before == _cached_mtime:
+        if matched:
             _cached_mtime = _index_cache_stamp(index_dir)
+            _cached_token = _cache_token(_cached_index)
+        elif index_dir == _cached_dir and before == _cached_mtime:
+            _cached_mtime = _index_cache_stamp(index_dir)
+
+
+def _held_dbs(index: TranscriptIndex | None) -> list:
+    """The RecallDB connections the index reads: index.db (or recall.db) and each data shard."""
+    db = getattr(index, "_db", None)
+    if db is None:
+        return []
+    if hasattr(db, "_data_dbs"):
+        return [db._index, *db._data_dbs]
+    return [db]
+
+
+def _cache_token(index: TranscriptIndex | None, *, at_open: bool = False):
+    """Whether the files the cached index reads have changed, by its own connections, or None if unreadable.
+
+    PRAGMA data_version on each connection moves when ANOTHER connection commits to that file or runs a
+    TRUNCATE (or RESTART) checkpoint on it, and never on a close or a PASSIVE checkpoint, which move a file
+    stamp with no write at all (a checkpoint on close rewrites the main file, and on Linux removes -wal). So
+    another connection's TRUNCATE checkpoint reloads once. The inode catches a file replaced underneath its
+    connection, and the CURRENT generation name catches a published generation. at_open takes each
+    connection's value from the moment it opened, so a commit that landed during a load still reloads.
+    """
+    dbs = _held_dbs(index)
+    if not dbs:
+        return None
+    parts = []
+    for db in dbs:
+        version = db.data_version_at_open if at_open else db.data_version()
+        if version is None:
+            return None
+        try:
+            inode = os.stat(db.path).st_ino
+        except OSError:
+            return None
+        parts.append((str(db.path), inode, version))
+    from synapt.recall.generations import read_current_generation
+
+    return read_current_generation(Path(dbs[0].path).parent), tuple(parts)
+
+
+def _unheld(stamp, index: TranscriptIndex | None):  # noqa: ANN001, ANN201
+    """The stamp's entries for files none of the index's connections holds (with their -wal)."""
+    held = set()
+    for db in _held_dbs(index):
+        held.update({Path(db.path).name, f"{Path(db.path).name}-wal"})
+    return tuple(e for e in stamp if e[0] not in held)
+
+
+def _cache_matches(index_dir: Path) -> bool:
+    """The cached index still stands for the store at index_dir."""
+    if _cached_index is None or index_dir != _cached_dir:
+        return False
+    if not _held_dbs(_cached_index):
+        # No connection to ask (a chunks.jsonl index, a stub): the file stamp decides, as before.
+        return _index_cache_stamp(index_dir) == _cached_mtime
+    token = _cache_token(_cached_index)
+    if token is None or token != _cached_token:
+        return False
+    return _unheld(_index_cache_stamp(index_dir), _cached_index) == _unheld(_cached_mtime, _cached_index)
+
+
+def _new_build_published(index_dir: Path) -> bool:
+    """A full build has replaced the base chunks that the cached index reads.
+
+    In a store split into shards the build publishes new ones, moves the side table's turns into them and deletes
+    them from index.db, which every server shares, so an index on the older shards finds them in neither place.
+    In a store in one file it writes every chunk again under a new row number, so an index with the old numbers
+    finds no text and drops the hits. What the index opened is asked, not _cached_token: the token is taken at the
+    END of a load, and a build can publish during one.
+    """
+    from synapt.recall.sharded_db import ShardedRecallDB
+    from synapt.recall.sharding import list_shards
+
+    main, *shards = _held_dbs(_cached_index) or [None]
+    if main is None:
+        return False
+    if Path(main.path).name == "index.db":
+        current = list_shards(ShardedRecallDB._data_shard_dir(index_dir))
+        return bool(current) and (not shards or Path(shards[0].path) != current[0])
+    first = main.first_chunk_row()
+    return None not in (first, main.first_chunk_row_at_open) and first != main.first_chunk_row_at_open
 
 
 def _get_index(use_embeddings: bool = True) -> TranscriptIndex | None:
@@ -205,7 +337,9 @@ def _get_index(use_embeddings: bool = True) -> TranscriptIndex | None:
         use_embeddings: If False, skip embedding model loading for faster
             startup. Use for recall_quick which only needs BM25/knowledge.
     """
-    global _cached_index, _cached_mtime, _cached_dir, _cached_has_embeddings
+    global _cached_index, _cached_mtime, _cached_dir, _cached_has_embeddings, _cached_token, _index_loading_since
+    global _cached_loaded_at, _reload_requested
+    import time as _time
     index_dir = project_index_dir()
 
     stamp = _index_cache_stamp(index_dir)
@@ -215,25 +349,51 @@ def _get_index(use_embeddings: bool = True) -> TranscriptIndex | None:
     try:
         needs_reload = (
             _cached_index is None
-            or stamp != _cached_mtime
             or index_dir != _cached_dir
             or (use_embeddings and not _cached_has_embeddings)
+            or (
+                not _own_refresh_in_flight
+                and (
+                    _new_build_published(index_dir)
+                    or not _cache_matches(index_dir)
+                    and (
+                        _reload_requested
+                        or _cached_loaded_at is None
+                        or _time.monotonic() - _cached_loaded_at >= _reload_min_age_seconds()
+                    )
+                )
+            )
         )
         if needs_reload:
-            # Close old DB connection before replacing cached index
-            if _cached_index is not None and getattr(_cached_index, '_db', None) is not None:
-                with contextlib.suppress(Exception):
-                    _cached_index._db.close()
-            import time as _time
+            # Let go of the old index BEFORE loading the new one, then hand its heap back: holding it
+            # through TranscriptIndex.load kept two whole indexes at once, and nothing trimmed after a
+            # reload, so a server whose seat wrote and searched grew from ~1.5 to ~3 GB in minutes
+            # (measured 2026-12-21). A load that fails leaves no index, and the next call loads again.
+            if _cached_index is not None:
+                if getattr(_cached_index, '_db', None) is not None:
+                    with contextlib.suppress(Exception):
+                        _cached_index._db.close()
+                _cached_index = None
+                import gc
+
+                gc.collect()
+                _trim_allocator()
             _load_t0 = _time.monotonic()
             logging.getLogger("synapt.recall").info("Loading index from %s ...", index_dir)
-            _cached_index = TranscriptIndex.load(index_dir, use_embeddings=use_embeddings)
+            _index_loading_since = _time.monotonic()
+            try:
+                _cached_index = TranscriptIndex.load(index_dir, use_embeddings=use_embeddings)
+            finally:
+                _index_loading_since = None
             logging.getLogger("synapt.recall").info(
                 "Index loaded: %d chunks in %.1fs",
                 len(_cached_index.chunks), _time.monotonic() - _load_t0,
             )
             _cached_has_embeddings = use_embeddings
+            _cached_loaded_at = _time.monotonic()
+            _reload_requested = False
             _cached_mtime = _adopt_post_load_stamp(stamp, _index_cache_stamp(index_dir))
+            _cached_token = _cache_token(_cached_index, at_open=True)
             _cached_dir = index_dir
             _cached_index._own_write = lambda: _own_write(index_dir)
             # Set current session ID for access tracking (distinct_sessions)
@@ -273,12 +433,13 @@ class RecallStoreUnavailable(RuntimeError):
 
 def _invalidate_cache() -> None:
     """Reset cached index so next search reloads from disk."""
-    global _cached_index, _cached_mtime, _cached_dir, _cached_has_embeddings
+    global _cached_index, _cached_mtime, _cached_dir, _cached_has_embeddings, _cached_token
     if _cached_index is not None and getattr(_cached_index, '_db', None) is not None:
         with contextlib.suppress(Exception):
             _cached_index._db.close()
     _cached_index = None
     _cached_mtime = ()
+    _cached_token = None
     _cached_dir = None
     _cached_has_embeddings = False
 
@@ -329,6 +490,233 @@ def _call_finished() -> None:
         _last_activity = _time.monotonic()
 
 
+# ---------------------------------------------------------------------------
+# ONE OWNER THREAD for the index. Tools used to run on the event loop, so a whole-index
+# load (TranscriptIndex.load, about 1 GB of SQLite read page by page) froze the server for minutes under swap
+# (12-19: recall_quick call_wall 183-210 s, refresh 3-5 s; stack samples showed the loop thread in pread). Every
+# recall tool now runs on this single-worker executor instead. It is ONE thread, not a pool, because the index
+# holds sqlite3 connections and this interpreter's sqlite3.threadsafety is 1: a connection may not cross threads.
+# One thread also means at most one load is in flight, by construction.
+# ---------------------------------------------------------------------------
+
+_index_executor_obj = None
+_index_executor_lock = threading.Lock()
+_index_loading_since: float | None = None   # set around TranscriptIndex.load, read by the budget's label
+_quick_running_since: float | None = None   # set while a recall_quick is on the owner thread
+# question key -> (answer, finished at), for lookups that finished after their caller had the PARTIAL label
+_quick_late: dict = {}
+QUICK_LATE_MAX = 8
+_write_generation = 0  # bumped by _note_own_write; a kept answer is served only within its own generation
+
+DEFAULT_QUICK_BUDGET_S = 2.0
+DEFAULT_QUICK_LATE_KEEP_S = 600.0
+
+
+SLOW_LOOKUP_LOG = "slow-lookups.log"
+
+
+def _record_slow_lookup(took: float, budget: float, outcome: str, key: object) -> None:
+    """Append one line for a recall_quick lookup that ran past its budget to ``<recall data dir>/logs/``.
+
+    The server sets up no logging handler, and an MCP client keeps a server's stderr only around connection
+    (measured 2026-12-19: a live slow lookup left no line in any log a person reads), so the warning alone
+    reached nobody. The line carries the time, the duration, the budget, what became of the answer, and a
+    short hash of the question so repeats can be matched; never the question text. A failure to write is
+    swallowed: this record must never disturb a lookup.
+    """
+    try:
+        import hashlib
+
+        qhash = hashlib.sha256(repr(key).encode("utf-8", "replace")).hexdigest()[:12]
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        logs = project_data_dir() / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        with open(logs / SLOW_LOOKUP_LOG, "a", encoding="utf-8") as handle:
+            handle.write(f"{stamp} took={took:.1f}s budget={budget:g}s outcome={outcome} q={qhash}\n")
+    except Exception:  # pragma: no cover - the record never disturbs a lookup
+        logging.getLogger("synapt.recall").debug("slow-lookup record failed", exc_info=True)
+
+
+def _quick_late_keep_seconds() -> float:
+    """``RECALL_QUICK_LATE_KEEP_S``, default 600 s: how long a late answer waits for its question to come back (a lookup that itself takes about 105 s left only seconds of a 120 s window, measured live 2026-12-19)."""
+    raw = os.environ.get("RECALL_QUICK_LATE_KEEP_S", "").strip()
+    if not raw:
+        return DEFAULT_QUICK_LATE_KEEP_S
+    value = float(raw)
+    if not value >= 0 or value == float("inf"):
+        raise ValueError(f"RECALL_QUICK_LATE_KEEP_S must be a non-negative finite number, got {raw!r}")
+    return value
+
+
+def _index_executor():
+    global _index_executor_obj
+    with _index_executor_lock:
+        if _index_executor_obj is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            _index_executor_obj = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recall-index")
+        return _index_executor_obj
+
+
+def _quick_budget_seconds() -> float:
+    """``RECALL_QUICK_BUDGET_S``, default 2 s; a value that is not a positive finite number is refused (ValueError)."""
+    raw = os.environ.get("RECALL_QUICK_BUDGET_S", "").strip()
+    if not raw:
+        return DEFAULT_QUICK_BUDGET_S
+    value = float(raw)
+    if not value > 0 or value == float("inf"):
+        raise ValueError(f"RECALL_QUICK_BUDGET_S must be a positive finite number, got {raw!r}")
+    return value
+
+
+def _run_on_index_thread(fn, *args):
+    """Run ``fn`` on the index owner thread and wait for it; called from another thread (the build job), never
+    from a tool. On the owner thread itself it runs directly, so it can never wait on itself."""
+    if threading.current_thread().name.startswith("recall-index"):
+        return fn(*args)
+    return _index_executor().submit(fn, *args).result()
+
+
+def _on_index_thread(fn):
+    """An async tool that runs the sync ``fn`` on the index owner thread, so the event loop never blocks on it."""
+    import asyncio
+    import inspect
+
+    if inspect.iscoroutinefunction(fn):
+        return fn
+
+    @functools.wraps(fn)
+    async def run(*args, **kwargs):
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_index_executor(), functools.partial(fn, *args, **kwargs))
+
+    return run
+
+
+def _partial_label(budget: float) -> str:
+    now = time.monotonic()
+    if _index_loading_since is not None:
+        reason = f"the index is loading (started {now - _index_loading_since:.0f} s ago)"
+    elif _quick_running_since is not None:
+        reason = f"a lookup is still running (started {now - _quick_running_since:.0f} s ago)"
+    else:
+        reason = "the lookup is slow"
+    return (
+        f"PARTIAL: recall_quick passed its {budget:g} s budget and has no results yet: {reason}. "
+        "The work goes on in the background; ask again shortly."
+    )
+
+
+def _marks_write(fn, *, read_actions: frozenset = frozenset(), read_flag: str | None = None):
+    """A tool that writes new content to this server's store: after it runs, the next read reloads the index
+    (the freshness rule's own-write trigger). A call whose ``action`` is one of ``read_actions``, or whose
+    ``read_flag`` argument (for example ``dry_run``) is true, writes nothing."""
+
+    import inspect
+
+    sig = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            bound = sig.bind_partial(*args, **kwargs)
+            bound.apply_defaults()  # an omitted action is the function's own default, not a write
+            is_read = bound.arguments.get("action", "") in read_actions or (
+                read_flag is not None and bool(bound.arguments.get(read_flag))
+            )
+            if not is_read:
+                _note_own_write()
+
+    return run
+
+
+def _budgeted_quick(fn):
+    """recall_quick under a call budget: past it, a labelled PARTIAL answer instead of a hang; a second call while
+    one is still running gets that label at once instead of queueing behind it. A lookup that finishes after its
+    caller had the label keeps its answer for the next call asking the same question (up to
+    ``QUICK_LATE_MAX`` questions, each for ``RECALL_QUICK_LATE_KEEP_S``), so a question slower than the budget is answered on its second asking."""
+    import asyncio
+    import inspect
+
+    owned = _on_index_thread(fn)
+    signature = inspect.signature(fn)
+
+    def _key(args, kwargs):
+        # The same question asked again, whatever the caller left at its default; `fresh` asks for a new
+        # lookup, so it is not part of the question.
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        return tuple(sorted((k, repr(v)) for k, v in bound.arguments.items() if k != "fresh"))
+
+    @functools.wraps(fn)
+    async def run(*args, **kwargs):
+        global _quick_running_since
+        budget = _quick_budget_seconds()
+        key = _key(args, kwargs)
+        wants_fresh = bool(signature.bind(*args, **kwargs).arguments.get("fresh", False))
+        now = time.monotonic()
+        keep = _quick_late_keep_seconds()
+        for stale in [k for k, (_a, at, _g) in _quick_late.items() if now - at > keep]:
+            del _quick_late[stale]
+        late = None if wants_fresh else _quick_late.pop(key, None)
+        if late is not None and late[2] != _write_generation:
+            late = None  # this server wrote since that lookup began: run a new one
+        if late is not None:
+            return (
+                f"(Answer from a lookup of this same question that finished {now - late[1]:.0f} s ago, after an "
+                f"earlier call's {budget:g} s budget had passed.)\n" + late[0]
+            )
+        if _quick_running_since is not None:
+            return _partial_label(budget)
+        started = _quick_running_since = time.monotonic()
+        generation = _write_generation  # read when the lookup starts: a write during it voids its answer
+        caller_left = False
+        task = asyncio.ensure_future(owned(*args, **kwargs))
+
+        def _done(t) -> None:
+            global _quick_running_since
+            _quick_running_since = None
+            took = time.monotonic() - started
+            failure = None if t.cancelled() else t.exception()  # reading it also marks it retrieved
+            keeps = caller_left and not t.cancelled() and failure is None and generation == _write_generation
+            if took > budget or (failure is not None and caller_left):
+                _record_slow_lookup(
+                    took, budget, "failed" if failure is not None else ("kept" if keeps else "answered"), key,
+                )
+            if failure is not None and caller_left:
+                # The caller already holds the PARTIAL label, so nobody else will ever see this error.
+                logging.getLogger("synapt.recall").warning(
+                    "recall_quick lookup took %.1f s (budget %g s) and then failed: %r", took, budget, failure,
+                    exc_info=failure,
+                )
+            elif took > budget:
+                logging.getLogger("synapt.recall").warning(
+                    "recall_quick lookup took %.1f s (budget %g s)%s", took, budget,
+                    "; its answer is kept for the next identical call" if keeps else "",
+                )
+            if keeps:
+                _quick_late.pop(key, None)
+                _quick_late[key] = (t.result(), time.monotonic(), generation)
+                while len(_quick_late) > QUICK_LATE_MAX:
+                    del _quick_late[next(iter(_quick_late))]  # the oldest goes first
+
+        task.add_done_callback(_done)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), budget)
+        except asyncio.TimeoutError:
+            if task.done():
+                # The budget ran out only while the lookup was still going. A finished task means this
+                # TimeoutError is the lookup's own (a socket, a lock, a provider call; on Python 3.11 and later
+                # asyncio.TimeoutError is the builtin), so hand its outcome to the caller as the error it is.
+                return task.result()
+            caller_left = True
+            return _partial_label(budget)
+
+    return run
+
+
 def _trim_allocator() -> None:
     """Hand freed heap back to the OS: without it the index's share stayed resident (950 to 539
     MB, against 442 with the trim, measured on Linux)."""
@@ -354,6 +742,11 @@ def _release_if_idle(interval: float, now: float | None = None) -> bool:
     with _activity_lock:
         if _calls_in_flight or _cached_index is None or now < _last_activity + interval:
             return False
+        # A running chunk-embedding build holds the index in memory either way, so dropping the
+        # cache would free nothing and the next call would load a second whole index.
+        build = getattr(_cached_index, "_embedding_build_thread", None)
+        if isinstance(build, threading.Thread) and build.is_alive():
+            return False
         _invalidate_cache()
     gc.collect()
     _trim_allocator()
@@ -367,7 +760,8 @@ def _start_idle_release(interval: float) -> threading.Thread:
     def loop() -> None:
         while True:
             _time.sleep(min(interval / 4, 30.0))
-            _release_if_idle(interval)
+            # On the index owner thread: the cached index's connections belong to it (see _index_executor).
+            _index_executor().submit(_release_if_idle, interval).result()
 
     thread = threading.Thread(target=loop, name="synapt-idle-release", daemon=True)
     thread.start()
@@ -413,8 +807,17 @@ def _index_missing_message(index_dir: Path, *, historical: bool = False) -> str:
     return f"No index found at {index_dir}. Run `synapt recall setup` first."
 
 
+class _FreshnessLine(str):
+    """The freshness label, carrying its result and the call's start so the
+    footer can add call_wall when the call ends."""
+
+    result: object
+    started: float
+
+
 def _query_freshness_line(index_dir: Path) -> str:
     """Run the bounded caller-tail preflight and return its stable label."""
+    started = time.monotonic()
     from synapt.recall.query_freshness import (
         QueryFreshnessResult,
         QueryFreshnessState,
@@ -422,19 +825,104 @@ def _query_freshness_line(index_dir: Path) -> str:
         refresh_current_session,
     )
 
+    # Read before the refresh: only a cache that matched the store just before our own write may
+    # take the tail in place. A change by another writer before ours still reloads.
+    from synapt.recall.query_freshness import REFRESH_PROBE
+
+    matched = _cache_matches(index_dir)
+    before = _cached_token
+    held = _cached_index
+    probe = {"token": lambda: _cache_token(held)} if matched else None
+    global _own_refresh_in_flight
+    _own_refresh_in_flight = matched
+    token = REFRESH_PROBE.set(probe)
     try:
-        result = refresh_current_session(index_dir, Path.cwd())
-    except Exception as exc:
-        result = QueryFreshnessResult(
-            state=QueryFreshnessState.ERROR,
-            reason=f"{type(exc).__name__}:{exc}",
-        )
-    if result.index_changed:
+        try:
+            result = refresh_current_session(index_dir, Path.cwd())
+        except Exception as exc:
+            result = QueryFreshnessResult(
+                state=QueryFreshnessState.ERROR,
+                reason=f"{type(exc).__name__}:{exc}",
+            )
+        ours = _only_our_write(before, probe)
+        if result.index_changed:
+            _take_tail(index_dir, ours)
+        elif ours is not None:
+            _rebaseline(index_dir, ours)
+    finally:
+        REFRESH_PROBE.reset(token)
+        _own_refresh_in_flight = False
+    line = _FreshnessLine(format_query_freshness(result))
+    line.result = result
+    line.started = started
+    return line
+
+
+def _only_our_write(before, probe: dict | None):  # noqa: ANN001, ANN201
+    """The cache token our own refresh left, or None when another connection may have committed.
+
+    The refresh reads its own connection's data_version, THEN the cached token, when it opens; and the
+    cached token, THEN its data_version again, just before it releases the build lock. None unless the
+    cached token at open still equals the one the cache matched (no commit since that check), and the
+    refresh's data_version never moved (no other connection committed to its file while it ran, up to
+    the last token read), and nothing in the token moved but that file's data_version (no data shard, no
+    generation, and not its path or inode). Then the last token read is the new baseline: it differs only
+    by our own commits.
+    """
+    if not probe or "open" not in probe or "after" not in probe:
+        return None
+    (v_open, at_open), (base, v_after) = probe["open"], probe["after"]
+    if before is None or at_open != before or v_open is None or v_open != v_after or base is None:
+        return None
+    # Only the data_version of the token's first part (the refresh's own file) may move. Any other part (a
+    # data shard), the CURRENT generation, or the first part's path or inode that moved inside the window
+    # was another writer: a file replaced under the refresh does not move its connection's data_version.
+    if at_open[0] != base[0] or at_open[1][1:] != base[1][1:] or at_open[1][0][:2] != base[1][0][:2]:
+        return None
+    return base
+
+
+def _rebaseline(index_dir: Path, token) -> None:  # noqa: ANN001
+    """Our own refresh committed and changed no searchable rows: the cache still stands, at a new baseline."""
+    global _cached_mtime, _cached_token
+    _cached_token = token
+    _cached_mtime = _index_cache_stamp(index_dir)
+
+
+def _take_tail(index_dir: Path, token) -> None:  # noqa: ANN001
+    """After our own refresh changed the query tail: swap in the cached index with the new tail, or reload.
+
+    The swap is one assignment of a NEW index (TranscriptIndex.with_tail), so a reader holding the
+    old one keeps a whole index, and the new one starts with an empty query cache. It is built
+    without embeddings, so a semantic call after it loads again.
+    """
+    global _cached_index, _cached_mtime, _cached_has_embeddings
+    fresh = None
+    if token is not None:
+        try:
+            fresh = TranscriptIndex.with_tail(_cached_index)
+        except Exception as e:
+            # The store could not be read just now, or a tail row went between two reads. The held
+            # index no longer knows the rows our refresh wrote, so it is dropped and the call loads again.
+            logging.getLogger("synapt.recall").warning("Tail swap failed, loading again: %s", e)
+    if fresh is None:
         _invalidate_cache()
-    return format_query_freshness(result)
+        return
+    fresh._own_write = lambda: _own_write(index_dir)
+    fresh._current_session_id = _cached_index._current_session_id
+    _cached_index = fresh
+    _cached_has_embeddings = False
+    _rebaseline(index_dir, token)
 
 
 def _with_query_freshness(result: str, freshness_line: str) -> str:
+    if isinstance(freshness_line, _FreshnessLine):
+        from synapt.recall.query_freshness import format_query_freshness
+
+        freshness_line = format_query_freshness(
+            freshness_line.result,
+            call_wall_seconds=time.monotonic() - freshness_line.started,
+        )
     return f"{result}\n\n{freshness_line}"
 
 
@@ -617,8 +1105,11 @@ def recall_search(
         max_chunks: Maximum number of result chunks to return.
         max_tokens: Approximate token budget for the response.
         max_sessions: If set, only search the N most recent sessions.
-        after: Only include results from after this date (ISO 8601, e.g. "2026-02-28").
-        before: Only include results from before this date (ISO 8601, e.g. "2026-03-01").
+        after: Only include results from after this date (ISO 8601, e.g. "2026-02-28"). Chunks are bounded by their own
+            time; saved knowledge by its validity window and by the dates of the sessions it came from (a node whose newest
+            session is before this date is left out). A node with no date information is kept.
+        before: Only include results from before this date (ISO 8601, e.g. "2026-03-01"). Same reading: a node whose
+            oldest session is at or after this date is left out.
         half_life: Days for recency decay to reach ~50%. 0 disables decay.
                    Default 60: a session from 2 months ago scores ~50% of today's,
                    making work from past quarters still discoverable.
@@ -804,7 +1295,7 @@ def recall_search(
 
 
 @_memory_op_tap("mem_read")
-def recall_quick(query: str, detect_contradictions: bool = True) -> str:
+def recall_quick(query: str, detect_contradictions: bool = True, fresh: bool = False) -> str:
     """Quick, low-cost memory check. Use this speculatively — when you're
     not sure if past context exists but want to check.
 
@@ -821,7 +1312,13 @@ def recall_quick(query: str, detect_contradictions: bool = True) -> str:
         detect_contradictions: If False, skip co-retrieval contradiction
                                detection, so the search queues no pending
                                contradictions. For background searches.
+        fresh: If True, reload the index first so the answer includes the
+               newest writes. By default an index loaded in the last
+               five minutes is reused (fast); ask fresh right after
+               another agent saved something you need.
     """
+    if fresh:
+        _note_own_write()
     # The tool's contract includes the knowledge-semantic fallback (measured
     # live: a paraphrase query misses keyword-wise and only the embeddings
     # reach the saved fact). The grep-intercept hook calls the same body
@@ -888,10 +1385,22 @@ def _recall_quick_impl(
         # fact in vector space). Retry once through an embeddings-enabled
         # index. If that also finds nothing, the miss is reported from THAT
         # index, so "semantic search was also used" reflects what ran.
+        # Let go of the keyword index first when the fallback is about to
+        # reload: a local reference here kept the old index alive through the
+        # load, so this path held two whole indexes even after _get_index
+        # dropped its own. The weak reference still tells whether the same
+        # index came back, which must not be searched twice.
+        keyword_index = weakref.ref(index)
+        if semantic_fallback and not _cached_has_embeddings:
+            index = None
         sem_index = (
             _get_index(use_embeddings=True) if semantic_fallback else None
         )
-        if sem_index is not None and sem_index is not index:
+        if index is None and sem_index is None:
+            return _with_query_freshness(
+                _index_missing_message(project_index_dir()), freshness_line,
+            )
+        if sem_index is not None and sem_index is not keyword_index():
             result = sem_index.lookup(
                 query,
                 max_chunks=5,
@@ -905,7 +1414,40 @@ def _recall_quick_impl(
             )
             if result:
                 return _with_query_freshness(result, freshness_line)
+        if sem_index is not None:
             index = sem_index
+        # A fresh index holds chunks and no clusters or saved knowledge, and
+        # concise/summary depth cannot see a chunk that has no parent cluster.
+        # Retry once at full depth (raw chunk keyword search) before saying
+        # nothing matched. The fast path (semantic_fallback off: the
+        # grep-intercept hook's 500 ms budget) skips the retry and says so.
+        # The retry runs on `index`, the one index that is still open: loading
+        # the embeddings-enabled index above closes the cached keyword index's
+        # database (_get_index), so a retry on that old object raised "Cannot
+        # operate on a closed database". When the semantic index was loaded the
+        # retry embeds the query once more; the miss line reads the same index.
+        chunks_searched = depth == "full"
+        pre = index._last_diagnostics
+        if (
+            not chunks_searched and semantic_fallback
+            and pre is not None and pre.total_chunks == 0
+        ):
+            chunks_searched = True  # an index with no chunks has nothing more to search
+        if not chunks_searched and semantic_fallback:
+            result = index.lookup(
+                query,
+                max_chunks=5,
+                max_tokens=quick_budget,
+                half_life=params.get("half_life"),
+                depth="full",
+                threshold_ratio=0.2,
+                knowledge_boost=params.get("knowledge_boost"),
+                max_knowledge=params.get("max_knowledge"),
+                detect_contradictions=False,
+            )
+            if result:
+                return _with_query_freshness(result, freshness_line)
+            chunks_searched = True
         diag = index._last_diagnostics
         if diag:
             sessions = f"{diag.total_sessions} session"
@@ -922,6 +1464,13 @@ def _recall_quick_impl(
                     "corpus to search."
                 ), freshness_line)
             if diag.reason == "no_matches":
+                if not chunks_searched:
+                    held = f"the index holds {sessions} across {chunks}"
+                    if diag.oldest_indexed_at:
+                        held += f", indexed back to {diag.oldest_indexed_at}"
+                    return _with_query_freshness(
+                        no_chunk_search_message(query, held), freshness_line,
+                    )
                 coverage = f"searched {sessions} across {chunks}"
                 if diag.oldest_indexed_at:
                     coverage += f", indexed back to {diag.oldest_indexed_at}"
@@ -938,6 +1487,17 @@ def _recall_quick_impl(
         return _with_query_freshness("No results found.", freshness_line)
     except Exception as exc:
         return _with_query_freshness(f"Search failed: {exc}", freshness_line)
+
+
+def no_chunk_search_message(query: str, held: str) -> str:
+    """The miss answer for the fast path, which checks saved knowledge and topic
+    clusters only. It must not claim a keyword check of transcript chunks."""
+    return (
+        f"No saved knowledge or topic cluster matched '{query}'.\n"
+        f"On this fast path raw transcript chunks were not searched; {held}.\n"
+        "Run recall_search for a full keyword search over the transcript chunks "
+        "before concluding nothing was discussed."
+    )
 
 
 def no_match_message(
@@ -1329,6 +1889,7 @@ def recall_resume(
             freshness_line,
         )
 
+    caller_sources = caller_transcripts(Path.cwd())
     index = load_resume_index(index_dir)
     try:
         try:
@@ -1337,7 +1898,7 @@ def recall_resume(
                 session_id=session_id,
                 limit=turns,
                 journal_path=_journal_path(),
-                caller_sources=caller_transcripts(Path.cwd()),
+                caller_sources=caller_sources,
                 agent_id=os.environ.get("SYNAPT_AGENT_ID"),
             )
         except ResumeError as exc:
@@ -1366,7 +1927,10 @@ def recall_resume(
     except Exception:
         pass
 
-    return _with_query_freshness(format_resume(view), freshness_line)
+    from synapt.recall.resume import what_changed_block
+
+    block = what_changed_block(caller_sources, index_dir, None, os.environ.get("SYNAPT_AGENT_ID"))
+    return _with_query_freshness(block + "\n\n" + format_resume(view), freshness_line)
 
 _BUILD_RECEIPT_LOCK = threading.Lock()
 _BUILD_ID_RE = re.compile(r"^build_[0-9a-f]{12}$")
@@ -1377,6 +1941,9 @@ _BUILD_RUNNING_PHASES = {
     "starting",
     "waiting_for_lock",
     "lock_timeout",
+    "stopped_before_save",
+    "stopped_first_build",
+    "stopped_after_save",
     "archiving",
     "parsing",
     "indexing",
@@ -1586,7 +2153,7 @@ def _index_file_snapshot(project: Path) -> dict[str, tuple[int, ...]]:
 
 
 def _run_build_job(project: Path, receipt: dict, incremental: bool) -> None:
-    from synapt.recall.cli import _archive_and_build
+    from synapt.recall.cli import BUILD_NOT_FINISHED, _archive_and_build
 
     before = _index_file_snapshot(project)
 
@@ -1609,6 +2176,11 @@ def _run_build_job(project: Path, receipt: dict, incremental: bool) -> None:
         )
         if receipt.get("phase") == "lock_timeout":
             raise RuntimeError("timed out waiting for the build lock")
+        if receipt.get("phase") in BUILD_NOT_FINISHED:
+            raise RuntimeError(
+                "the build was stopped because the computer ran short of memory. "
+                + BUILD_NOT_FINISHED[receipt["phase"]]
+            )
         after = _index_file_snapshot(project)
         receipt["state"] = "completed"
         receipt["phase"] = "completed"
@@ -1643,7 +2215,8 @@ def _run_build_job(project: Path, receipt: dict, incremental: bool) -> None:
     finally:
         try:
             try:
-                _invalidate_cache()
+                # The cached index's connections belong to the owner thread; close them there.
+                _run_on_index_thread(_invalidate_cache)
             except Exception as exc:
                 receipt["cache_warning"] = f"{type(exc).__name__}: {exc}"
             finally:
@@ -1762,28 +2335,50 @@ def recall_build_status(build_id: str = "") -> str:
     return json.dumps(receipt, indent=2, sort_keys=True)
 
 
-def recall_setup(no_hook: bool = False) -> str:
+def recall_setup(install_hooks: bool = False, no_hook: bool = False) -> str:
     """Initialize synapt recall for the current project.
 
-    Archives transcripts, builds the search index, installs global hooks
-    (SessionStart, SessionEnd, PreCompact), and adds .synapt/ to .gitignore.
+    Archives transcripts, builds the search index, and adds .synapt/ to .gitignore. That is all it does by default:
+    the result says what it left undone, with the command for each. Only the user's own request should set
+    install_hooks, since it edits ~/.claude/settings.json outside the project; MCP registration needs the CLI
+    (synapt setup --register-mcp) and is never done here.
 
     Args:
-        no_hook: If True, skip installing global hooks.
+        install_hooks: If True, also write the three global hooks (SessionStart, SessionEnd, PreCompact) into
+            ~/.claude/settings.json, each calling the absolute path of this synapt.
+        no_hook: Accepted for older callers; hooks are off by default, so it changes nothing.
     """
-    from synapt.recall.cli import _archive_and_build, _ensure_gitignore, _install_global_hooks
+    from synapt.recall.cli import (
+        BUILD_NOT_FINISHED,
+        HookSettingsError,
+        _archive_and_build,
+        _ensure_gitignore,
+        _install_global_hooks,
+        _setup_not_done_lines,
+        _synapt_executable,
+    )
 
-    # Two different concerns, two different roots. .gitignore (step 3) must
+    # Two different concerns, two different roots. .gitignore (step 1) must
     # stay tied to the ACTUAL cwd -- it belongs to the git repo standing
-    # here, regardless of where the store lives. The index build (step 1)
+    # here, regardless of where the store lives. The index build (step 2)
     # is store resolution and must honor an env override the same way
     # recall_build does: forward None, never a pre-resolved cwd.
     cwd = Path.cwd().resolve()
     steps: list[str] = []
 
-    # 1. Archive transcripts + build index
+    # 1. Add .synapt/ to .gitignore, before any transcript is put there
     try:
-        final_index = _archive_and_build(None, use_embeddings=True)
+        store = project_data_dir(None)
+    except Exception as e:  # no store may lie here: the home folder, or a root that is not there
+        return f"Setup failed: {e}"
+    not_ignored = _ensure_gitignore(cwd, store)
+    steps.append(f"NOT ignored by git: {not_ignored}"
+                 if not_ignored else ".synapt/ ensured in .gitignore")
+
+    # 2. Archive transcripts + build index
+    try:
+        phases: list[str] = []
+        final_index = _archive_and_build(None, use_embeddings=True, progress=phases.append)
     except Exception as e:
         return f"Setup failed during index build: {e}"
     finally:
@@ -1795,31 +2390,38 @@ def recall_setup(no_hook: bool = False) -> str:
             f"Index built: {stats['chunk_count']} chunks from "
             f"{stats['session_count']} sessions"
         )
+    elif phases and phases[-1] in BUILD_NOT_FINISHED:
+        steps.append(f"The index build did not finish. {BUILD_NOT_FINISHED[phases[-1]]}")
     else:
         steps.append(
             "No transcripts found yet. Start a session, then run recall_setup again to index."
         )
 
-    # 2. Install global hooks (user-level ~/.claude/settings.json)
-    if not no_hook:
-        installed = _install_global_hooks()
-        if installed:
-            steps.append(f"Installed {installed} global hook(s)")
+    # 3. Install global hooks (user-level ~/.claude/settings.json), only when asked
+    hooks_done = False
+    if install_hooks and not no_hook:
+        exe = _synapt_executable()
+        if exe is None:
+            steps.append("No synapt executable found on PATH, so no hook was written")
         else:
-            steps.append("Global hooks already registered")
-    else:
-        steps.append("Hook installation skipped (no_hook=True)")
+            try:
+                installed = _install_global_hooks(exe)
+            except HookSettingsError as exc:
+                steps.append(f"Hooks NOT written: {exc.path} {exc.reason}; nothing was changed")
+            else:
+                hooks_done = True
+                if installed:
+                    steps.append(f"Installed {installed} global hook(s), each calling {exe}")
+                else:
+                    steps.append("Global hooks already registered")
 
-    # 3. Add .synapt/ to .gitignore
-    _ensure_gitignore(cwd)
-    steps.append(".synapt/ ensured in .gitignore")
-
-    # Summary: same root as step 1's build -- forward None, never cwd.
+    # Summary: same root as step 2's build -- forward None, never cwd.
     index_dir = project_index_dir(None)
     if index_dir.exists() and any(index_dir.iterdir()):
         total_size = sum(fp.stat().st_size for fp in index_dir.iterdir() if fp.is_file())
         steps.append(f"Index size: {format_size(total_size)}")
 
+    steps.extend(_setup_not_done_lines(False, hooks_done))
     return "Setup complete.\n" + "\n".join(f"  - {s}" for s in steps)
 
 
@@ -1858,14 +2460,15 @@ def recall_export(
     )
 
 
-def recall_import(archive_path: str, mode: str = "replace") -> str:
+def recall_import(archive_path: str, mode: str | None = None) -> str:
     """Import portable recall state from a .synapt-archive file.
 
     Args:
         archive_path: Path to the exported .synapt-archive file.
-        mode: Either "replace" or "merge".
+        mode: Either "replace" or "merge". Needed when the store already holds data;
+            ask the user which one they want. A replace keeps the earlier store beside the new one.
     """
-    from synapt.recall.archive import import_recall_archive
+    from synapt.recall.archive import import_notes, import_recall_archive
 
     try:
         summary = import_recall_archive(None, Path(archive_path), mode=mode)
@@ -1878,6 +2481,7 @@ def recall_import(archive_path: str, mode: str = "replace") -> str:
         f"  - chunks: {summary.get('chunk_count', 0)}\n"
         f"  - knowledge: {summary.get('knowledge_count', 0)}\n"
         f"  - store: {summary.get('data_dir', '?')}"
+        + "".join(f"\n  - {line}" for line in import_notes(summary))
     )
 
 
@@ -1898,18 +2502,24 @@ def recall_stats() -> str:
     ):
         return f"No index found at {index_dir}. Run `synapt recall setup` first."
 
-    index = _get_index()
-    if index is None:
-        return f"No index found at {index_dir}."
+    from synapt.recall.sharded_db import ShardedRecallDB, open_for_stats
+
+    # Counts come from the store. Loading the index for them held over 1 GB in this server until the idle release.
+    db, stats = open_for_stats(index_dir)
+    index = None
+    if db is None:
+        # An older layout, or a store that does not open read-only: load it, which migrates it or names what is wrong.
+        index = _get_index()
+        if index is None:
+            return f"No index found at {index_dir}."
+        db, stats = index._db, index.stats()
 
     try:
-        stats = index.stats()
-
         # Load manifest from DB or legacy file
         manifest: dict = {}
         try:
-            if index._db:
-                manifest = index._db.load_manifest()
+            if db:
+                manifest = db.load_manifest()
             elif (index_dir / "manifest.json").exists():
                 with open(index_dir / "manifest.json", encoding="utf-8") as f:
                     manifest = json.load(f)
@@ -1928,10 +2538,52 @@ def recall_stats() -> str:
         lines.append(f"Unique tools: {stats.get('total_tools_used', 0)}")
         lines.append(f"Unique files: {stats.get('total_files_touched', 0)}")
 
-        # Embedding status
-        if stats.get("embeddings_active"):
+        # Embedding status: ask the store, not this load's own flag. The flag says "not
+        # requested" for a store with no vectors, whatever the load asked for; the chunk
+        # vectors on disk are what search will actually use.
+        embedded = None
+        building = False
+        total_chunks = stats.get("chunk_count", 0)
+        waiting = ""
+        if db is not None:
+            try:
+                embedded = db.embedded_chunk_count()
+                # The chunks said since the last build are in a side table and get a vector when a build has moved
+                # them into the base, so the line counts the base and names them beside it.
+                if isinstance(db, ShardedRecallDB) and (side := db._index.query_tail_chunk_count()):
+                    total_chunks = db.base_chunk_count()
+                    waiting = f"; {side} newer ones get theirs after the next build"
+            except Exception:
+                embedded = None
+        if embedded is not None and waiting and not total_chunks:
+            lines.append(f"Embeddings: none yet{waiting}")
+        elif embedded is not None and total_chunks:
+            if embedded == 0:
+                from synapt.recall.core import EMBED_CLAIM_STALE_S
+
+                # The claim in the store says whether anyone is building, in this process or another.
+                with contextlib.suppress(Exception):
+                    building = db.embedding_build_claim(EMBED_CLAIM_STALE_S) is not None
+                if building:
+                    lines.append(f"Embeddings: building, 0 of {total_chunks} chunks{waiting}")
+                else:
+                    lines.append(
+                        f"Embeddings: not built (0 of {total_chunks} chunks{waiting}); search is keyword-only. "
+                        "Run `synapt recall build` (it waits until done) to build them."
+                    )
+            else:
+                # Naming the provider loads no local model; it says whether search can use these embeddings.
+                provider = None
+                with contextlib.suppress(Exception):
+                    from synapt.recall.embeddings import get_embedding_provider
+
+                    provider = get_embedding_provider()
+                provider_name = type(provider).__name__ if provider else None
+                suffix = f" ({provider_name})" if provider_name else ""
+                lines.append(f"Embeddings: {embedded} of {total_chunks} chunks{suffix}{waiting}")
+        elif stats.get("embeddings_active"):
             lines.append(f"Embeddings: active ({stats.get('embedding_provider', 'unknown')})")
-        elif index._embedding_status == "unavailable":
+        elif index is not None and index._embedding_status == "unavailable":
             lines.append(
                 f"Embeddings: unavailable — using BM25 keyword search only. "
                 f"{index._embedding_reason}"
@@ -1945,16 +2597,16 @@ def recall_stats() -> str:
             lines.append(f"Knowledge nodes: {kn_count}")
 
         # Pending contradictions
-        if index._db:
-            n_pending = index._db.pending_contradiction_count()
+        if db:
+            n_pending = db.pending_contradiction_count()
             if n_pending > 0:
                 lines.append(f"Pending contradictions: {n_pending}")
 
         # Clusters
-        if index._db:
-            n_topic = index._db.cluster_count(cluster_type="topic")
-            n_timeline = index._db.cluster_count(cluster_type="timeline")
-            n_archived = index._db.index_conn.execute(
+        if db:
+            n_topic = db.cluster_count(cluster_type="topic")
+            n_timeline = db.cluster_count(cluster_type="timeline")
+            n_archived = db.index_conn.execute(
                 "SELECT COUNT(*) FROM clusters WHERE status = 'archived'"
             ).fetchone()[0]
             if n_topic > 0 or n_timeline > 0 or n_archived > 0:
@@ -1968,8 +2620,8 @@ def recall_stats() -> str:
                 lines.append(f"Clusters: {', '.join(cluster_parts)}")
 
         # Access tracking
-        if index._db:
-            access = index._db.access_summary()
+        if db:
+            access = db.access_summary()
             if access["total_events"] > 0:
                 lines.append(
                     f"Access events: {access['total_events']} "
@@ -1986,7 +2638,7 @@ def recall_stats() -> str:
                     if tier_parts:
                         lines.append(f"Promotion tiers: {', '.join(tier_parts)}")
                 # Decay distribution
-                decay = index._db.decay_distribution()
+                decay = db.decay_distribution()
                 decay_total = sum(decay.values())
                 if decay_total > 0:
                     lines.append(
@@ -2008,6 +2660,54 @@ def recall_stats() -> str:
         return "\n".join(lines)
     except Exception as exc:
         return f"Stats failed: {exc}"
+    finally:
+        if index is None:  # opened here, not the cached index's own connection
+            db.close()
+
+
+# The MCP result carries the dry-run listing up to this many characters (about
+# 10k tokens); the CLI prints it whole. A real journal's listing measured
+# 428,688 bytes, larger than a tool result is likely to be delivered whole.
+_DRY_RUN_RETURN_CAP = 40_000
+
+
+def _cap_dry_run_listing(text: str, cap: int = _DRY_RUN_RETURN_CAP) -> str:
+    """Return the dry-run listing, cut at an entry boundary when over ``cap``.
+
+    A cut ends with one line naming how many entry lines were not shown, how
+    many entries appear nowhere above the cut, and where the whole listing is,
+    so a cut never reads as complete.
+    """
+    if len(text) <= cap:
+        return text
+    lines = text.splitlines(keepends=True)
+    kept: list[str] = []
+    size = 0
+    k = 0
+    while k < len(lines):
+        block = [lines[k]]
+        if lines[k].startswith("    - #") and k + 1 < len(lines) \
+                and lines[k + 1].startswith("      [source:"):
+            block.append(lines[k + 1])
+        if size + sum(len(b) for b in block) > cap:
+            break
+        kept.extend(block)
+        size += sum(len(b) for b in block)
+        k += len(block)
+    def _ids(block_lines):
+        return {ln[len("    - #"):].split(" ", 1)[0]
+                for ln in block_lines if ln.startswith("    - #")}
+
+    entry_lines = [ln for ln in lines[k:] if ln.startswith("    - #")]
+    # An entry in two overlapping clusters may print above the cut and below
+    # it; count only the entries that appear nowhere in the kept text.
+    unseen = _ids(lines[k:]) - _ids(kept)
+    return (
+        "".join(kept)
+        + f"{len(entry_lines)} more entry lines not shown "
+        f"({len(unseen)} entries not shown above); "
+        "the whole listing: synapt recall consolidate --dry-run\n"
+    )
 
 
 def recall_consolidate(
@@ -2033,18 +2733,31 @@ def recall_consolidate(
         adapter_path: Optional LoRA adapter path for knowledge extraction.
     """
     try:
-        from synapt.recall.consolidate import consolidate
+        from synapt.recall.consolidate import (
+            consolidate, _resolve_consolidation_model, failed_groups_detail, inference_refusal_detail,
+            set_aside_detail,
+        )
         kwargs: dict = {"dry_run": dry_run, "force": force}
         if model:
             kwargs["model"] = model
         if adapter_path:
             kwargs["adapter_path"] = adapter_path
-        result = consolidate(**kwargs)
         if dry_run:
+            # The dry run prints its listing. Under the stdio transport that
+            # stdout is the protocol stream, so capture it and return it.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                result = consolidate(**kwargs)
             return (
                 f"Dry run: {result.entries_processed} entries, "
-                f"{result.clusters_found} clusters found"
+                f"{result.clusters_found} clusters found\n"
+                + _cap_dry_run_listing(buf.getvalue(), cap=_DRY_RUN_RETURN_CAP)
             )
+        result = consolidate(**kwargs)
+        aside = f" {set_aside_detail(result)}" if result.groups_set_aside else ""
+        if result.inference_unavailable:
+            resolved = _resolve_consolidation_model(model or None)
+            return f"Consolidation refused: {inference_refusal_detail(result, resolved)}{aside}"
         parts = []
         if result.nodes_created:
             parts.append(f"{result.nodes_created} created")
@@ -2056,14 +2769,17 @@ def recall_consolidate(
             parts.append(f"{result.nodes_contested} contested")
         if result.nodes_deduped:
             parts.append(f"{result.nodes_deduped} deduped")
+        if result.groups_failed:
+            nodes = f" Knowledge nodes: {', '.join(parts)}." if parts else ""
+            return f"Consolidation incomplete: {failed_groups_detail(result)}{nodes}{aside}"
         if not parts:
             return (
                 f"No knowledge extracted ({result.entries_processed} entries, "
-                f"{result.clusters_found} clusters)"
+                f"{result.clusters_found} clusters){aside}"
             )
         return (
             f"Consolidated: {', '.join(parts)} "
-            f"({result.entries_processed} entries, {result.clusters_found} clusters)"
+            f"({result.entries_processed} entries, {result.clusters_found} clusters){aside}"
         )
     except Exception as exc:
         return f"Consolidation failed: {exc}"
@@ -2081,6 +2797,7 @@ def recall_contradict(
     reason: str | None = None,
     limit: int = 5,
     order: str = "oldest",
+    successor_node_id: str | None = None,
 ) -> str:
     """Manage pending knowledge contradictions.
 
@@ -2114,17 +2831,31 @@ def recall_contradict(
         limit: Rows to show for "list" (default 5); 0 shows all. A footer names
                shown, pending and withheld when rows are cut.
         order: "oldest" (default) or "newest" for "list", by detected_at then id.
+        successor_node_id: For "correct" only: an EXISTING active knowledge node that
+                           supersedes old_node_id. No node is minted; the old node is
+                           marked contradicted with superseded_by set to it. Give it
+                           instead of claim/new_content, not with them.
     """
+    if successor_node_id and action != "correct":
+        return (
+            f"Error: successor_node_id is taken by 'correct' only, not '{action}'. Use "
+            "recall_contradict(action='correct', old_node_id=..., successor_node_id=...)."
+        )
+
     index = _get_index()
     if index is None or not index._db:
         return "No index found. Run `synapt recall setup` first."
 
+    from synapt.recall.scrub import scrub_text, scrub_to_save
+
+    (claim, new_content, reason), taken_out = scrub_to_save(claim, new_content, reason)
+    taken_out = f" {taken_out}" if taken_out else ""
     try:
         if action == "flag":
             return _handle_flag(
                 index, claim=claim, new_content=new_content,
                 old_node_id=old_node_id, reason=reason,
-            )
+            ) + taken_out
 
         if action == "list":
             if order not in ("oldest", "newest"):
@@ -2296,11 +3027,44 @@ def recall_contradict(
             # Same status in the knowledge DB (index.db when sharded, recall.db when monolithic):
             # search and quick read it there, so a jsonl-only archive left the node still being served.
             index._db.upsert_knowledge_node({**node, "status": "archived"})
-            return f"Forgotten: node '{old_node_id}' archived. Content was: {node['content'][:100]}"
+            return f"Forgotten: node '{old_node_id}' archived. Content was: {scrub_text(node['content'])[:100]}"
 
         if action == "correct":
             if not old_node_id:
                 return "Error: old_node_id is required for 'correct'. Provide the knowledge node ID to update."
+            if successor_node_id:
+                # Every refusal runs before any write, so a refused call leaves
+                # the old node exactly as it was.
+                if claim or new_content:
+                    return "Error: give successor_node_id OR claim/new_content for 'correct', not both."
+                node = index._db.get_knowledge_node(old_node_id)
+                if not node:
+                    return f"Knowledge node '{old_node_id}' not found."
+                if node.get("status", "active") != "active":
+                    # Repointing an already-superseded node orphans its first successor.
+                    return f"old node {old_node_id} is {node.get('status')}; correct an active node"
+                if successor_node_id == old_node_id:
+                    return f"Error: a node cannot supersede itself ('{old_node_id}')."
+                successor = index._db.get_knowledge_node(successor_node_id)
+                if not successor:
+                    return f"Error: successor node '{successor_node_id}' not found."
+                if successor.get("status", "active") != "active":
+                    return (
+                        f"Error: successor node '{successor_node_id}' is "
+                        f"{successor.get('status')}; name an active node."
+                    )
+                # NEITHER lineage_id moves: both nodes may already carry a
+                # lineage, and superseded_by is the edge a walk follows. The
+                # successor itself is not touched.
+                _mark_superseded(
+                    index._db,
+                    node,
+                    successor_id=successor_node_id,
+                    lineage_id=None,
+                    reason=reason or "Manual correction",
+                    now=datetime.now(timezone.utc).isoformat(),
+                )
+                return f"Corrected: '{old_node_id}' superseded by existing node '{successor_node_id}'.{taken_out}"
             if not claim and not new_content:
                 return "Error: claim or new_content is required for 'correct'. Provide the corrected information."
             node = index._db.get_knowledge_node(old_node_id)
@@ -2315,7 +3079,7 @@ def recall_contradict(
                 reason=reason or "Manual correction",
                 source_sessions=[],
             )
-            return f"Corrected: '{old_node_id}' superseded with: {corrected[:100]}"
+            return f"Corrected: '{old_node_id}' superseded with: {corrected[:100]}{taken_out}"
 
         return f"Unknown action: {action}. Use 'list', 'resolve', 'flag', 'forget', or 'correct'."
     except Exception as exc:
@@ -2374,7 +3138,8 @@ def _handle_flag(
     # Search for matching knowledge nodes via FTS
     search_text = effective_claim or effective_content
     try:
-        fts_results = index._db.knowledge_fts_search(search_text, limit=3)
+        # The claim is flagged against the first match, so a match by the end of a sentence alone is not enough
+        fts_results = index._db.knowledge_fts_search(search_text, limit=3, sentence_ends=False)
         if fts_results:
             rowids = [r[0] for r in fts_results]
             node_map = index._db.knowledge_by_rowid(rowids)
@@ -2511,40 +3276,17 @@ def _apply_supersession(
     # contradicted record is a strictly newer version of this node id, so no
     # ordering question arises even if the records are ever read out of order.
     new_id = uuid.uuid4().hex[:12]
-    updates = {
-        "lineage_id": lineage_id,
-        "status": "contradicted",
-        "valid_until": now,
-        "contradiction_note": reason,
-        "updated_at": now,
-        "superseded_by": new_id,
-    }
-    # `version` is left ALONE: it is the node's LINEAGE position (the successor
-    # below takes old_version + 1, and `knowledge_lineage` orders by it), so
-    # bumping the predecessor here would make the two share a number and the
-    # lineage would read A v2, B v3, C v3 instead of 1, 2, 3. The newest-record
-    # question is `revision`'s job, and `update_node` owns that bump.
-    old_node.update(updates)
-    db.upsert_knowledge_node(old_node)
+    _mark_superseded(
+        db, old_node, successor_id=new_id, lineage_id=lineage_id, reason=reason, now=now,
+    )
 
     from synapt.recall.knowledge import (
         KnowledgeNode,
         _knowledge_path,
         append_node,
-        update_node,
     )
 
     kn_path = _knowledge_path()
-    if not update_node(old_node_id, updates, kn_path):
-        # `update_node` returns False for a node the jsonl does not carry — a
-        # db-only node (`_create_knowledge_from_claim` produces them). Ignoring
-        # that return silently left the transition in SQLite only, where the next
-        # sync decides by the jsonl and cannot see the node at all. Append the
-        # full record instead of returning False's version of success.
-        #
-        # `append_node` stamps the revision from the file, so this transition
-        # does not set one itself.
-        append_node(KnowledgeNode.from_dict(old_node), kn_path)
 
     # Create replacement node
     new_node = {
@@ -2570,6 +3312,46 @@ def _apply_supersession(
     # from the other direction: the sync would not carry it, and the successor
     # would be invisible to every jsonl-derived reader.
     append_node(KnowledgeNode.from_dict(new_node), kn_path)
+
+
+def _mark_superseded(db, old_node: dict, successor_id: str, lineage_id: str | None, reason: str, now: str) -> None:
+    """Mark *old_node* contradicted and superseded by *successor_id*, in both stores.
+
+    The one update dict for both supersession paths (a minted replacement, or an
+    existing successor named by ``recall_contradict(action="correct",
+    successor_node_id=...)``), so the two cannot drift.
+    """
+    from synapt.recall.knowledge import KnowledgeNode, _knowledge_path, append_node, update_node
+
+    updates = {
+        "status": "contradicted",
+        "valid_until": now,
+        "contradiction_note": reason,
+        "updated_at": now,
+        "superseded_by": successor_id,
+    }
+    if lineage_id is not None:
+        # None (the existing-successor path) leaves the node's lineage as it is.
+        updates["lineage_id"] = lineage_id
+    # `version` is left ALONE: it is the node's LINEAGE position (the successor
+    # takes old_version + 1, and `knowledge_lineage` orders by it), so
+    # bumping the predecessor here would make the two share a number and the
+    # lineage would read A v2, B v3, C v3 instead of 1, 2, 3. The newest-record
+    # question is `revision`'s job, and `update_node` owns that bump.
+    old_node.update(updates)
+    db.upsert_knowledge_node(old_node)
+
+    kn_path = _knowledge_path()
+    if not update_node(old_node["id"], updates, kn_path):
+        # `update_node` returns False for a node the jsonl does not carry — a
+        # db-only node (`_create_knowledge_from_claim` produces them). Ignoring
+        # that return silently left the transition in SQLite only, where the next
+        # sync decides by the jsonl and cannot see the node at all. Append the
+        # full record instead of returning False's version of success.
+        #
+        # `append_node` stamps the revision from the file, so this transition
+        # does not set one itself.
+        append_node(KnowledgeNode.from_dict(old_node), kn_path)
 
 
 def _apply_contest_resolution(
@@ -2758,6 +3540,11 @@ def recall_correct(
     """
     from synapt.recall.corrections import log_correction
     from synapt.recall.knowledge import check_content_length
+    from synapt.recall.scrub import scrub_text, scrub_to_save
+
+    given_wrong_answer = wrong_answer  # step 3 looks for it in nodes saved before they were cleaned
+    (question, wrong_answer, correct_answer, category), taken_out = scrub_to_save(
+        question, wrong_answer, correct_answer, category)
 
     # The node is checked before the correction is logged, so a refuse
     # leaves corrections.jsonl untouched.
@@ -2787,7 +3574,36 @@ def recall_correct(
         )
         kn_path = append_node(node)
 
-        # Step 3: Sync to DB so the node is immediately searchable
+        # Step 3: Supersede any matching wrong knowledge node. It runs BEFORE the sync below, which copies
+        # knowledge.jsonl into the search index: run after it, the old node stayed active in the index
+        # while this call reported it superseded.
+        supersede_note = ""
+        try:
+            from synapt.recall.knowledge import read_nodes, update_node
+            existing = read_nodes(kn_path, status="active")
+            for existing_node in existing:
+                if existing_node.id == node.id:
+                    continue
+                # Check if existing node matches the wrong answer
+                # Require minimum length to avoid overly broad substring matches
+                if len(wrong_answer) >= 5 and any(
+                    wrong.lower() in existing_node.content.lower() for wrong in (wrong_answer, given_wrong_answer)
+                ):
+                    update_node(
+                        existing_node.id,
+                        {
+                            "status": "contradicted",
+                            "superseded_by": node.id,
+                            "contradiction_note": f"Corrected by user: {correct_answer}",
+                        },
+                        kn_path,
+                    )
+                    supersede_note = f"\n  Superseded old node: {scrub_text(existing_node.content)[:60]}"
+                    break
+        except Exception:
+            pass
+
+        # Step 4: Sync to DB so the new node, and the superseded one, are searchable as they now stand
         try:
             from synapt.recall.consolidate import _sync_knowledge_to_db
             from synapt.recall.core import project_index_dir
@@ -2814,31 +3630,6 @@ def recall_correct(
         except Exception:
             synced = "  (Will sync on next consolidation.)"
 
-        # Step 4: Search for and supersede any matching wrong knowledge node
-        supersede_note = ""
-        try:
-            from synapt.recall.knowledge import read_nodes, update_node
-            existing = read_nodes(kn_path, status="active")
-            for existing_node in existing:
-                if existing_node.id == node.id:
-                    continue
-                # Check if existing node matches the wrong answer
-                # Require minimum length to avoid overly broad substring matches
-                if len(wrong_answer) >= 5 and wrong_answer.lower() in existing_node.content.lower():
-                    update_node(
-                        existing_node.id,
-                        {
-                            "status": "contradicted",
-                            "superseded_by": node.id,
-                            "contradiction_note": f"Corrected by user: {correct_answer}",
-                        },
-                        kn_path,
-                    )
-                    supersede_note = f"\n  Superseded old node: {existing_node.content[:60]}"
-                    break
-        except Exception:
-            pass
-
         return (
             f"Correction captured:\n"
             f"  Q: {question}\n"
@@ -2847,6 +3638,7 @@ def recall_correct(
             f"  Logged to: {path.name}\n"
             f"  Knowledge node created: {node.id}\n"
             f"{synced}{supersede_note}"
+            + (f"\n  {taken_out}" if taken_out else "")
         )
     except Exception as exc:
         return f"Failed to capture correction: {exc}"
@@ -3165,6 +3957,10 @@ def recall_save(
                 return f"Knowledge node retracted: {node_id}. Hidden from search, preserved for audit."
 
             # --- Create/update path ---
+            from synapt.recall.scrub import scrub_to_save
+
+            (content, *clean_tags), taken_out = scrub_to_save(content, *(tags or []))
+            tags = clean_tags if tags else tags
             clean_content = (content or "").strip()
             if not clean_content:
                 return "Error: content is required."
@@ -3330,6 +4126,15 @@ def recall_save(
                 backfill_knowledge_embeddings(
                     db, provider, limit=KNOWLEDGE_BACKFILL_PER_SAVE
                 )
+            # A NEW node gets one line naming its closest earlier node and the call that flags it, so the
+            # writer (who holds the context) can judge a conflict now. Nothing is queued or held. An
+            # update of an existing node is not checked. Best-effort: the helper never raises, and a save
+            # with no vector says the check was skipped.
+            conflict_note = ""
+            if not existing:
+                from synapt.recall.core import closest_save_neighbor_note
+
+                conflict_note = closest_save_neighbor_note(db, node, embedding)
         finally:
             db.close()
 
@@ -3343,6 +4148,8 @@ def recall_save(
         return (
             f"Knowledge node {action}: {node.id} ({node.category}, "
             f"confidence={node.confidence:.2f}{version_tag}). {emb_status}."
+            + (f" {taken_out}" if taken_out else "")
+            + (f" {conflict_note}" if conflict_note else "")
         )
     except Exception as exc:
         return f"Knowledge save failed: {exc}"
@@ -3369,7 +4176,7 @@ def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
     import yaml
     from pathlib import Path
 
-    from synapt.recall.core import claude_projects_roots, project_slug
+    from synapt.recall.core import claude_project_folders, project_slug
 
     named = memory_dirs is not None
     failures: list[str] = []
@@ -3397,7 +4204,7 @@ def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
         # GRIPSPACE_ROOT names the coordinator's root read the coordinator's).
         project = Path.cwd()
         slug = project_slug(project)
-        candidates = [root / slug / "memory" for root in claude_projects_roots(relative_to=project)]
+        candidates = [folder / "memory" for folder in claude_project_folders(project)]
         for memory_dir in candidates:
             if memory_dir.is_dir() and memory_dir.resolve() not in seen:
                 seen.add(memory_dir.resolve())
@@ -3514,7 +4321,10 @@ def recall_remind(
                 return "Error: text is required for 'add' action."
             reminder = add_reminder(text, sticky=sticky)
             sticky_label = " (sticky)" if sticky else ""
-            return f"Added reminder{sticky_label}: {reminder.text} (id: {reminder.id})"
+            from synapt.recall.scrub import TAKEN_OUT
+
+            taken_out = f" {TAKEN_OUT}" if reminder.text != text else ""
+            return f"Added reminder{sticky_label}: {reminder.text} (id: {reminder.id}){taken_out}"
 
         if action == "list":
             reminders = load_reminders()
@@ -3996,7 +4806,7 @@ def _check_channel_activity() -> str:
                 # Update marker only AFTER successful read
                 marker.write_text(str(max_mtime))
                 channels = ", ".join(f"#{ch}: {n}" for ch, n in sorted(counts.items()) if n > 0)
-                return f"[channel] {total} new message(s): {channels}. Use recall_channel(action='read') to see them."
+                return f"[channel] {total} new message(s): {channels}. Use recall_channel(action='unread') to see them."
 
         # No unread messages — still update marker to avoid re-checking
         marker.write_text(str(max_mtime))
@@ -4227,32 +5037,32 @@ def register_tools(mcp) -> None:
     above), not of this registration step -- the caller must construct a
     ``ValidatingFastMCP`` for that protection to take effect.
     """
-    mcp.tool()(_with_directive_check(recall_search))
-    mcp.tool()(_with_directive_check(recall_quick))
-    mcp.tool()(_with_directive_check(recall_files))
-    mcp.tool()(_with_directive_check(recall_code))
-    mcp.tool()(_with_directive_check(recall_sessions))
-    mcp.tool()(_with_directive_check(recall_resume))
-    mcp.tool()(recall_build)
-    mcp.tool()(recall_build_status)
-    mcp.tool()(recall_setup)
-    mcp.tool()(recall_export)
-    mcp.tool()(recall_import)
-    mcp.tool()(_with_directive_check(recall_stats))
-    mcp.tool()(_with_directive_check(recall_journal))
-    mcp.tool()(_with_directive_check(recall_save))
-    mcp.tool()(recall_sync_memory)
-    mcp.tool()(_with_directive_check(recall_remind))
-    mcp.tool()(recall_enrich)
-    mcp.tool()(recall_consolidate)
-    mcp.tool()(_with_directive_check(recall_contradict))
-    mcp.tool()(_with_directive_check(recall_correct))
-    mcp.tool()(_with_directive_check(recall_context))
-    mcp.tool()(_with_directive_check(recall_timeline))
-    mcp.tool()(_with_directive_check(recall_channel))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_search)))
+    mcp.tool()(_budgeted_quick(_with_directive_check(recall_quick)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_files)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_code)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_sessions)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_resume)))
+    mcp.tool()(_on_index_thread(_marks_write(recall_build)))
+    mcp.tool()(_on_index_thread(recall_build_status))
+    mcp.tool()(_on_index_thread(_marks_write(recall_setup)))
+    mcp.tool()(_on_index_thread(recall_export))
+    mcp.tool()(_on_index_thread(_marks_write(recall_import)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_stats)))
+    mcp.tool()(_on_index_thread(_marks_write(_with_directive_check(recall_journal), read_actions=frozenset({"read", "list", "pending"}))))
+    mcp.tool()(_on_index_thread(_marks_write(_with_directive_check(recall_save))))
+    mcp.tool()(_on_index_thread(_marks_write(recall_sync_memory)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_remind)))
+    mcp.tool()(_on_index_thread(_marks_write(recall_enrich, read_flag="dry_run")))
+    mcp.tool()(_on_index_thread(_marks_write(recall_consolidate, read_flag="dry_run")))
+    mcp.tool()(_on_index_thread(_marks_write(_with_directive_check(recall_contradict), read_actions=frozenset({"list"}))))
+    mcp.tool()(_on_index_thread(_marks_write(_with_directive_check(recall_correct))))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_context)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_timeline)))
+    mcp.tool()(_on_index_thread(_with_directive_check(recall_channel)))
     from synapt.recall.direct import speak_to_agent
-    mcp.tool()(speak_to_agent)
-    mcp.tool()(recall_reload)
+    mcp.tool()(_on_index_thread(speak_to_agent))
+    mcp.tool()(_on_index_thread(recall_reload))
 
 
 def _sync_claude_memory_source_on_startup() -> None:
@@ -4317,13 +5127,22 @@ except Exception:  # pragma: no cover - never block server start on a version pr
     _PRODUCT_VERSION = ""
 
 
-def main():
-    """Entry point for standalone synapt-recall-server."""
+def _prepare_server_process() -> float:
+    """The process setup every server entry runs before it builds anything: CPU by default, torch in
+    a child, and the idle interval read (a bad value refuses here, before anything is built). Returns
+    the interval; the caller starts the release thread with it just before it runs. Both entries call
+    this: `synapt server` (synapt/server.py) is what clients start, and this module's main() is the
+    standalone one, so a setup kept in only one of them leaves the other holding its index for life."""
     from synapt.recall.embeddings import set_process_default_device, use_child_embedder
 
     set_process_default_device("cpu")  # see its docstring; SYNAPT_EMBED_DEVICE still wins
     use_child_embedder(True)  # torch lives in a child that exits when idle, never in this process
-    interval = _idle_release_seconds()  # a bad value refuses before anything is built
+    return _idle_release_seconds()
+
+
+def main():
+    """Entry point for standalone synapt-recall-server."""
+    interval = _prepare_server_process()
     server = _build_validating_fastmcp_class()(
         "synapt-recall",
         instructions=MCP_INSTRUCTIONS,

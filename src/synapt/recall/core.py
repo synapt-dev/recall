@@ -16,27 +16,32 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import logging
 import math
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from synapt.recall.scrub import scrub_text
+from synapt.recall.scrub import scrub_text, scrub_value
 
 logger = logging.getLogger("synapt.recall")
 
-from synapt.recall.bm25 import BM25, _tokenize
+from synapt.recall.bm25 import BM25, _search_tokens, _tokenize
 from synapt.recall.hybrid import augment_query_for_intent, extract_entities
 from synapt.recall.progress import ProgressLog, note, phase
-from synapt.recall.storage import RecallDB
+from synapt.recall.storage import RecallDB, _placed_after, _sentence_end_rows
 from synapt.recall.vector_math import cosine_similarity
 from synapt.recall.sharded_db import ShardedRecallDB
 
@@ -64,6 +69,107 @@ def _pair_clears_floor(vec_a: list[float], vec_b: list[float]) -> bool:
     worse than a loud error.
     """
     return cosine_similarity(vec_a, vec_b) >= CO_RETRIEVAL_SIMILARITY_FLOOR
+
+
+# A fresh save names its closest earlier node only above this cosine. The co-retrieval floor (0.40) is far too
+# loose for "every earlier node of the category": replayed on 120 sampled saves of a real 7,763-node store it
+# named a node for 91% of saves, 41 per save on average, and no cosine threshold separates a contradiction from a
+# restatement (the two real contradictions measured 0.614 and 0.673; the top hits at 0.70 and above were
+# duplicates, updates and overlapping rules). 0.60 names a node for about a third of saves.
+SAVE_NEIGHBOR_FLOOR = 0.60
+# Keyword overlap at or above this reads as the SAME text (a repeat), and is named as a duplicate instead of a
+# neighbour. 0.9 is a choice, not a measurement: a one-word addition to a seven-word note stays below it.
+SAVE_DUPLICATE_OVERLAP = 0.9
+
+
+def closest_save_neighbor_note(db, node, embedding) -> str:
+    """The note a NEW save appends to its reply: the single closest earlier node, and how to flag it.
+
+    Nothing is queued and nothing is written: this is a notice for the writer, who holds the context to
+    judge in a moment whether the new note contradicts the old one. The candidate is an active node of the
+    same category, not in the new node's lineage, with keyword jaccard under 0.3 (a high overlap reads as a
+    restatement) and the highest embedding cosine at or above ``SAVE_NEIGHBOR_FLOOR``.
+
+    A save whose keyword overlap with an earlier same-category node is at or above ``SAVE_DUPLICATE_OVERLAP``
+    is a repeat: the note names that node (no vector needed) and says to update it instead of adding a copy.
+
+    Returns ``""`` when there is no such node, ``"Closest-node check skipped (no embedding)."`` when the save
+    has no vector to compare (so the skip is never silent), and otherwise one sentence naming the node and the
+    exact ``recall_contradict`` call that flags it. BEST-EFFORT: any failure returns ``""`` and never fails
+    the save, which has already committed.
+    """
+    try:
+        new_id = getattr(node, "id", "")
+        category = getattr(node, "category", "")
+        new_lineage = getattr(node, "lineage_id", "") or ""
+        new_tokens = set(_tokenize(getattr(node, "content", "")))
+        if not new_id or not new_tokens:
+            return ""
+        pool = []
+        for other in db.load_knowledge_nodes("active"):
+            oid = other.get("id", "")
+            if not oid or oid == new_id or other.get("category", "") != category:
+                continue
+            if other.get("confidence", 0) < 0.4:
+                continue
+            lid = other.get("lineage_id", "") or ""
+            if lid and lid == new_lineage:
+                continue
+            pool.append(other)
+        # With a vector, score the cosine FIRST (one dot product per node) and tokenize only the nodes near
+        # the new text. Both lines need such a node, so the answer is the same, and tokenizing every node of a
+        # large category was most of the cost: 0.66 s of 0.94 s for 4,966 nodes, where 4 cleared the floor.
+        # A node with no stored vector is kept, since only the repeat line can name it.
+        cos_by_id = {}
+        if embedding is not None and pool:
+            vecs = db.get_knowledge_embeddings_by_ids([p["id"] for p in pool])
+            near = []
+            for other in pool:
+                vec = vecs.get(other["id"])
+                if vec is None:
+                    near.append(other)
+                    continue
+                cos = cosine_similarity(embedding, vec)
+                if cos >= SAVE_NEIGHBOR_FLOOR:
+                    cos_by_id[other["id"]] = cos
+                    near.append(other)
+            pool = near
+        candidates = []
+        duplicate_id, duplicate_overlap = "", 0.0
+        for other in pool:
+            other_tokens = set(_tokenize(other.get("content", "")))
+            if not other_tokens:
+                continue
+            overlap = len(new_tokens & other_tokens) / len(new_tokens | other_tokens)
+            if overlap >= SAVE_DUPLICATE_OVERLAP:
+                if overlap > duplicate_overlap:
+                    duplicate_id, duplicate_overlap = other["id"], overlap
+                continue
+            if overlap >= 0.3:
+                continue
+            candidates.append(other)
+        if duplicate_id:
+            # Needs no vector: a save that repeats an earlier node's text is told so, whatever the embedding.
+            return (
+                f"Existing node {duplicate_id} already says this ({duplicate_overlap:.0%} keyword overlap); "
+                f"to change it, save with node_id='{duplicate_id}' instead of adding a copy."
+            )
+        if embedding is None:
+            return "Closest-node check skipped (no embedding)."
+        best_id, best_cos = "", -1.0
+        for other in candidates:
+            cos = cos_by_id.get(other["id"])
+            if cos is not None and cos > best_cos:
+                best_id, best_cos = other["id"], cos
+        if not best_id:
+            return ""
+        return (
+            f"Closest existing node: {best_id} (cos {best_cos:.2f}). If your note conflicts with it: "
+            f"recall_contradict(action='flag', old_node_id='{best_id}', claim='<what conflicts>')."
+        )
+    except Exception:  # noqa: BLE001 - best-effort: the save has already committed
+        logging.getLogger("synapt.recall").debug("closest-node check failed", exc_info=True)
+        return ""
 
 # Category-intent alignment map: which knowledge node categories are most
 # relevant for each query intent. Used to boost aligned nodes by 1.5×.
@@ -244,6 +350,23 @@ class TranscriptChunk:
         )
 
 
+def _describe_dropped_range(rng: tuple[str | None, str | None]) -> str:
+    """One line for the top of an answer whose query-named date range matched nothing."""
+    after, before = rng
+    label = None
+    try:
+        if after and before:
+            a = datetime.strptime(after, "%Y-%m-%d")
+            b = datetime.strptime(before, "%Y-%m-%d")
+            if a.day == 1 and b.day == 1 and (b.year * 12 + b.month) - (a.year * 12 + a.month) == 1:
+                label = a.strftime("%B %Y")
+    except ValueError:
+        pass
+    if label is None:
+        label = f"{after or 'the start'} to {before or 'now'}"
+    return f"No memories dated {label}; showing the best matches from all dates."
+
+
 @dataclass
 class SearchDiagnostics:
     """Diagnostic info collected when a search returns no results."""
@@ -257,6 +380,8 @@ class SearchDiagnostics:
     embeddings_available: bool = True  # False when search ran without embeddings
     semantic_search_used: bool = False
     reason: str = ""                 # empty_index, empty_query, no_matches
+    # (after, before) of a date range the QUERY produced that matched no chunk and was dropped
+    date_filter_dropped: tuple[str | None, str | None] | None = None
     oldest_indexed_at: str | None = None
 
     def format_message(self) -> str:
@@ -679,6 +804,53 @@ def _short_sid(session_id: str) -> str:
     return session_id[:8] if len(session_id) >= 16 else session_id
 
 
+def _name_owner(prefix: str, named: dict[str, str]) -> str:
+    """The session that holds *prefix* as its name: the one with the lowest stored turn under it."""
+    if f"{prefix}:t0" in named:
+        return named[f"{prefix}:t0"]
+    turns = []
+    for chunk_id, session_id in named.items():
+        head, _, turn = chunk_id.rpartition(":t")
+        if head == prefix and turn.isdigit():
+            turns.append((int(turn), session_id))
+    return min(turns)[1] if turns else ""
+
+
+def settle_turn_names(chunks: list[TranscriptChunk], named: dict[str, str]) -> None:
+    """Give every turn an id no other session has, in place.
+
+    A turn is named ``<first 8 characters of the session id>:t<n>``. Codex ids start with the clock, so
+    sessions begun within about a minute share those 8. *named* is what the store already holds, id to
+    session id: a stored turn keeps its name. Otherwise the session that holds the short name gets it,
+    and any other gets its whole session id in front. With nothing stored the smallest id holds it.
+    Reading order never decides.
+    """
+    sessions: dict[str, set[str]] = {}
+    for chunk in chunks:
+        sessions.setdefault(_short_sid(chunk.session_id), set()).add(chunk.session_id)
+    owners: dict[str, str] = {}
+    for chunk in chunks:
+        sid = chunk.session_id
+        prefix = _short_sid(sid)
+        short, whole = f"{prefix}:t{chunk.turn_index}", f"{sid}:t{chunk.turn_index}"
+        if chunk.id not in (short, whole):
+            continue  # a journal or channel chunk: named another way
+        if prefix not in owners:
+            owners[prefix] = _name_owner(prefix, named) or min(sessions[prefix])
+        if named.get(whole) == sid:
+            chunk.id = whole
+        elif short in named:
+            chunk.id = short if named[short] == sid else whole
+        else:
+            chunk.id = short if owners[prefix] == sid else whole
+
+
+def _shown_sid(chunk: TranscriptChunk) -> str:
+    """The session name to print: with the turn number it is the id ``recall_context`` takes."""
+    head = chunk.id.rpartition(":t")[0]
+    return head if head == chunk.session_id else _short_sid(chunk.session_id)
+
+
 def _extract_snippet(text: str, query: str, context_lines: int = 1) -> str:
     """Extract the most query-relevant sentence from *text* with surrounding context.
 
@@ -1003,7 +1175,7 @@ def parse_transcript(
                 continue
             try:
                 entry = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):  # not JSON, or nested too deep to read
                 continue
 
             entry_type = entry.get("type", "")
@@ -1019,6 +1191,13 @@ def parse_transcript(
                 if dedup_key in seen_uuids:
                     continue
                 seen_uuids.add(dedup_key)
+
+            # Here, before anything is picked out of it or cut: half a key no longer looks like one.
+            if "message" in entry:
+                try:
+                    entry["message"] = scrub_value(entry["message"])
+                except RecursionError:
+                    continue  # nested too deep to scrub, so it is left out
 
             if _is_real_user_message(entry):
                 # Flush previous turn — end boundary is this line's start
@@ -1220,6 +1399,29 @@ def backfill_knowledge_embeddings(db, provider, limit: int | None = None) -> int
 # TranscriptIndex
 # ---------------------------------------------------------------------------
 
+NOT_BUILT_REASON = (
+    "Chunk embeddings are not built for this store; search is keyword-only. "
+    "Run `synapt recall build` (it waits until the embeddings are done) to build them."
+)
+
+# Chunks embedded per provider call. One name, so the build and its progress
+# line cannot drift apart.
+EMBED_BATCH = 64
+# Chunk texts are read this many rows at a time by the build, so the build thread holds one slice of
+# text rather than the whole store (a 353,165-chunk store grew the owner process from 825 M to 1.6 G
+# when every text was read up front).
+EMBED_SLICE = 4096
+# The claim thread stops refreshing once no slice read or batch has finished for this many times the
+# stale limit, so a build that is hung for good (a provider call that never returns) goes stale and the
+# takeover path still works. A GUESS, like the stale limit itself.
+EMBED_CLAIM_STALL_FACTOR = 4
+
+# Several recall servers share one store, and a store allows one writer: only ONE process may embed it
+# (the claim in the metadata table). A claim whose owner has not heartbeated for this long is its dead
+# owner's, and the next opener takes it over. A POLICY GUESS: a batch of 64 took about 2 s in the box.
+EMBED_CLAIM_STALE_S = 300.0
+
+
 class TranscriptIndex:
     """Searchable index over transcript chunks.
 
@@ -1227,6 +1429,8 @@ class TranscriptIndex:
     Chunks are organized by session and sorted newest-first for progressive
     time-ordered retrieval.
     """
+
+    chunks_saved = False  # True once save() has put the chunks in the store, even if a later step of it stops
 
     def __init__(
         self,
@@ -1306,8 +1510,13 @@ class TranscriptIndex:
         self._rowid_to_idx: dict[int, int] = {}
         self._idx_to_rowid: dict[int, int] = {}
 
-        if db is not None and db.chunk_count() > 0:
+        if db is not None and db.has_chunks():
             self._refresh_rowid_map()
+        # The sessions the query tail suppressed when this index was read; with_tail compares them.
+        self._suppressed_sessions: set[str] = set()
+        if db is not None:
+            with contextlib.suppress(Exception):
+                self._suppressed_sessions = set(db.query_tail_suppressed_sessions())
 
         # Content profile — adapts filters and retrieval to content type
         from synapt.recall.content_profile import (
@@ -1346,20 +1555,12 @@ class TranscriptIndex:
                 self.content_profile.total_chunks,
             )
 
-        if self._rowid_to_idx:
-            # FTS5 is ready — skip in-memory BM25
-            self._bm25 = None
-        else:
-            # Build in-memory BM25 index (no DB or DB not yet populated)
-            self._bm25 = BM25()
-            corpus = []
-            for chunk in self.chunks:
-                tokens = _tokenize(chunk.text)
-                # Boost tools and files by repeating them
-                boost_text = " ".join(chunk.tools_used + chunk.files_touched)
-                tokens.extend(_tokenize(boost_text))
-                corpus.append(tokens)
-            self._bm25.index(corpus)
+        # In-memory BM25 serves search only while FTS5 does not hold these
+        # chunks. With a DB (the build path, which saves straight to FTS5) it
+        # is built on first need, so a build never holds the token corpus.
+        self._bm25: BM25 | None = None
+        if self._db is None:
+            self._bm25 = self._build_bm25()
 
         # Optional embedding index
         self._embeddings: list[list[float]] | None = None
@@ -1375,9 +1576,32 @@ class TranscriptIndex:
         self._embeddings_loaded: bool = False
         self._cache_dir = cache_dir
         # Track embedding status for user-facing messages
-        self._embedding_status: str = "disabled"  # disabled | active | unavailable
+        # disabled | active | unavailable | building | not built
+        self._embedding_status: str = "disabled"
         self._embedding_reason: str = ""
-        if use_embeddings:
+        # (chunks embedded so far, chunks to embed) while a build runs; the
+        # build thread writes it, search and stats read it.
+        self._embedding_progress: tuple[int, int] = (0, 0)
+        self._embedding_build_thread = None
+        # Bumped under the lock each time a build finishes writing vectors, so
+        # a search that loaded an older (or empty) matrix reloads on its next call.
+        self._embeddings_generation: int = 0
+        self._embeddings_seen_generation: int = 0
+        self._embeddings_requested: bool = bool(use_embeddings)
+        self._embeddings_generation_lock = threading.Lock()
+        # Another process is filling this store right now: its vectors cover only part of the chunks
+        # until it ends, and a search over part of them would rank the embedded chunks ahead of the
+        # rest. Report "building" and stay keyword-only for this open (it picks the vectors up at its
+        # next open).
+        building_elsewhere = bool(use_embeddings and self._db is not None and self._building_elsewhere())
+        if building_elsewhere:
+            self._embedding_status = "building"
+            self._embedding_progress = (self._db.embedded_chunk_count(), len(self._base_positions()))
+            self._embedding_reason = (
+                "Chunk embeddings are being built by another process; "
+                "search is keyword-only for this session until it finishes."
+            )
+        if use_embeddings and not building_elsewhere:
             try:
                 has_chunk_embeddings = self._db.has_embeddings() if self._db is not None else True
                 # Only build embeddings if storage is available.
@@ -1395,7 +1619,17 @@ class TranscriptIndex:
                 # the first query that uses them, so a store with neither
                 # chunk nor knowledge embeddings keeps the BM25-only fast
                 # path and pays nothing.
-                if not has_chunk_embeddings:
+                if not has_chunk_embeddings and (
+                    self._embedding_build_thread is not None or self._embedding_status == "building"
+                ):
+                    # A first build was started by the load above, and it set
+                    # the status and provider itself BEFORE its thread started
+                    # (a fast build can finish before this line runs, so this
+                    # branch must not write them). Searches stay keyword-only
+                    # until it finishes, then pick the vectors up (see
+                    # _ensure_embeddings_loaded).
+                    pass
+                elif not has_chunk_embeddings:
                     has_knowledge_embeddings = bool(
                         self._db.get_knowledge_embeddings()
                     ) if self._db is not None else False
@@ -1418,10 +1652,8 @@ class TranscriptIndex:
                                 "pip install sentence-transformers"
                             )
                     else:
-                        self._embedding_reason = (
-                            "Chunk embeddings are not available for this index yet; "
-                            "using BM25-only search."
-                        )
+                        self._embedding_status = "not built"
+                        self._embedding_reason = NOT_BUILT_REASON
                 else:
                     from synapt.recall.embeddings import get_embedding_provider
                     provider = get_embedding_provider()
@@ -1454,42 +1686,203 @@ class TranscriptIndex:
             return self._db
         return ShardedRecallDB.open(self._cache_dir)
 
-    def _build_embeddings_background(self, content_hash: str) -> None:
-        """Build chunk + knowledge embeddings in a background thread."""
-        db = None
-        try:
-            from synapt.recall.embeddings import get_embedding_provider
+    def _chunk_texts_for_build(self, db, start: int, stop: int) -> list[str]:
+        """Chunk text for index positions ``start`` to ``stop``, read through ``db``: the thread's OWN handle.
 
+        A lazily loaded store keeps its chunk text in the database, and the index's own handle belongs
+        to the thread that opened the index, so a build thread must never read through it (SQLite
+        refuses, and the build used to fail at once on every real store). Nothing is written back into
+        the index from this thread either: hydrating ``self.chunks`` is the search path's job.
+        """
+        chunks = self.chunks[start:stop]
+        if not self._lazy_chunks or self._db is None:
+            return [c.text[:500] for c in chunks]
+        texts: list[str | None] = [None] * len(chunks)
+        to_load: dict[int, int] = {}
+        for k, chunk in enumerate(chunks):
+            if chunk.user_text or chunk.assistant_text or chunk.tool_content or chunk.transcript_path:
+                texts[k] = chunk.text[:500]
+                continue
+            rowid = self._idx_to_rowid.get(start + k)
+            if rowid is not None:
+                to_load[rowid] = k
+        if to_load:
+            loaded = db.load_chunks_by_rowids(list(to_load.keys()))
+            for rowid, k in to_load.items():
+                hydrated = loaded.get(rowid)
+                if hydrated is not None:
+                    texts[k] = hydrated.text[:500]
+        return [t if t is not None else chunks[k].text[:500] for k, t in enumerate(texts)]
+
+    def _start_claim_keeper(self, stop: threading.Event, lost: threading.Event, progress_at: list):
+        """Refresh this build's claim every third of the stale limit until ``stop``; set ``lost`` if it is gone.
+
+        It also gives up, and sets ``lost``, when ``progress_at[0]`` (a monotonic stamp the build moves after
+        every slice read and batch) is older than EMBED_CLAIM_STALL_FACTOR stale limits: a hung build must
+        not hold the claim for ever.
+
+        It runs on its own database handle. Returns the thread, or None when this process holds no claim.
+        """
+        owner = getattr(self, "_embedding_build_owner", None)
+        if owner is None:
+            return None
+
+        def keep() -> None:
+            beat_db = None
+            try:
+                beat_db = self._open_background_db()
+                if beat_db is None:
+                    return
+                interval = max(EMBED_CLAIM_STALE_S / 3.0, 0.2)
+                while not stop.wait(interval):
+                    if time.monotonic() - progress_at[0] > EMBED_CLAIM_STALL_FACTOR * EMBED_CLAIM_STALE_S:
+                        logger.warning("Chunk-embedding build made no progress; letting its claim go stale.")
+                        lost.set()
+                        return
+                    try:
+                        if not beat_db.heartbeat_embedding_build(owner, EMBED_CLAIM_STALE_S):
+                            lost.set()
+                            return
+                    except Exception as e:  # a busy store: try again at the next interval
+                        logger.debug("Claim refresh failed, will retry: %s", e)
+            except Exception as e:
+                logger.warning("Claim keeper could not start: %s", e)
+            finally:
+                if beat_db is not None and beat_db is not self._db:
+                    with contextlib.suppress(Exception):
+                        beat_db.close()
+
+        thread = threading.Thread(target=keep, name="recall-claim-keeper", daemon=True)
+        thread.start()
+        return thread
+
+    def _build_embeddings_background(self, content_hash: str, first: bool = False, provider=None) -> None:
+        """Build chunk + knowledge embeddings in a background thread.
+
+        ``first`` is True for a store that had no chunk vectors: only then does
+        this thread own the status ("building" while it runs, "active" when it
+        ends, "not built" when it cannot finish).
+        """
+        db = None
+        built = False
+        keeper = None
+        keeper_stop = threading.Event()
+        try:
             db = self._open_background_db()
             if db is None:
                 return
-            provider = get_embedding_provider()
+            if provider is None:
+                from synapt.recall.embeddings import get_build_embedding_provider
+                provider = get_build_embedding_provider()
             if provider is None:
                 return
 
-            texts = [c.text[:500] for c in self._materialize_all_chunks()]
-            all_embs: list[list[float]] = []
-            for i in range(0, len(texts), 64):
-                batch = texts[i:i + 64]
-                all_embs.extend(provider.embed(batch))
+            # A side-table row has a negative rowid and nowhere to keep a vector; it is embedded once a build has
+            # moved it into the base.
+            base = self._base_positions()
+            if not base:
+                self._build_knowledge_embeddings(db=db, provider=provider)
+                with self._embeddings_generation_lock:
+                    self._embeddings_generation += 1  # what a search loaded while this ran is not the whole any more
+                return
+            total = len(base)
+            if first:
+                self._embedding_progress = (0, total)
+            # A slice read, the child starting and the model loading can each outlast the stale limit on
+            # a big store, and a claim that has gone stale cannot be revived (that is what lets a second
+            # opener take it). So a thread refreshes the claim for as long as this build runs.
+            claim_lost = threading.Event()
+            keeper_stop = threading.Event()
+            progress_at = [time.monotonic()]
+            keeper = self._start_claim_keeper(keeper_stop, claim_lost, progress_at)
+            # Save each batch as it is made: holding every vector as Python floats until the end
+            # (what this did) is about 12 KB per chunk, so a 350,000-chunk store would need several
+            # GB, and an interrupted build would lose everything it had done. The texts are read a
+            # slice at a time for the same reason.
+            # Only chunks with no vector are embedded, so a build that was interrupted resumes where it was.
+            embedded = db.embedded_rowids()
+            pending = {i for i in base if self._idx_to_rowid[i] not in embedded}
+            done = total - len(pending)
+            if first:
+                self._embedding_progress = (done, total)
+            # The flat mirror is synced once when the loop ends, however it ends, not after every batch.
+            sync_mirror = getattr(db, "sync_flat_mirror", None)
+            dirty: set = set()
+            saved = 0
+            try:
+                for s in range(0, len(self.chunks), EMBED_SLICE):
+                    stop = min(s + EMBED_SLICE, len(self.chunks))
+                    positions = [i for i in range(s, stop) if i in pending]
+                    if not positions:
+                        continue
+                    texts = self._chunk_texts_for_build(db, s, stop)
+                    progress_at[0] = time.monotonic()
+                    if claim_lost.is_set():
+                        logger.warning("Chunk-embedding build lost its claim; another process has the store.")
+                        return
+                    for b in range(0, len(positions), EMBED_BATCH):
+                        batch = positions[b:b + EMBED_BATCH]
+                        embs = provider.embed([texts[i - s] for i in batch])
+                        if claim_lost.is_set():
+                            logger.warning("Chunk-embedding build lost its claim; not writing.")
+                            return
+                        batch_mapping: dict[int, list[float]] = {
+                            self._idx_to_rowid[i]: emb for i, emb in zip(batch, embs)
+                        }
+                        if batch_mapping:
+                            if sync_mirror is None:
+                                db.save_embeddings(batch_mapping)
+                            else:
+                                dirty |= db.save_embeddings(batch_mapping, mirror=False)
+                            saved += len(batch_mapping)
+                        progress_at[0] = time.monotonic()
+                        done += len(batch)
+                        if first:
+                            self._embedding_progress = (done, total)
+                        owner = getattr(self, "_embedding_build_owner", None)
+                        if owner is not None and not db.heartbeat_embedding_build(owner, EMBED_CLAIM_STALE_S):
+                            logger.warning("Chunk-embedding build lost its claim; another process has the store.")
+                            return
+            finally:
+                if sync_mirror is not None:
+                    sync_mirror(dirty)
 
-            emb_mapping: dict[int, list[float]] = {}
-            for i, emb in enumerate(all_embs):
-                rowid = self._idx_to_rowid.get(i)
-                if rowid is not None:
-                    emb_mapping[rowid] = emb
-            if emb_mapping:
-                db.save_embeddings(emb_mapping)
+            if saved or not pending:
                 db.set_metadata("embedding_hash", content_hash)
+                built = True
                 logger.info(
                     "Background embedding build complete: %d chunks",
-                    len(emb_mapping),
+                    saved,
                 )
+                # The vectors are written: a search that loaded an older matrix
+                # must reload on its next call.
+                with self._embeddings_generation_lock:
+                    self._embeddings_generation += 1
+                if first:
+                    self._embedding_status = "active"
+                    self._embedding_reason = ""
 
             self._build_knowledge_embeddings(db=db, provider=provider)
         except Exception as e:
             logger.warning("Background embedding build failed: %s", e)
+            if first and not built:
+                self._embedding_status = "not built"
+                self._embedding_reason = f"{NOT_BUILT_REASON} (the build failed: {e})"
         finally:
+            if keeper is not None:
+                keeper_stop.set()
+                keeper.join(10)
+            owner = getattr(self, "_embedding_build_owner", None)
+            if owner is not None and db is not None:
+                with contextlib.suppress(Exception):
+                    db.release_embedding_build(owner)
+            close = getattr(provider, "close", None) if provider is not None else None
+            if close is not None and provider is not self._embed_provider:
+                with contextlib.suppress(Exception):
+                    close()  # the build's own reniced child, not the shared one
+            if first and not built and self._embedding_status == "building":
+                self._embedding_status = "not built"
+                self._embedding_reason = NOT_BUILT_REASON
             if db is not None and db is not self._db:
                 with contextlib.suppress(Exception):
                     db.close()
@@ -1515,6 +1908,8 @@ class TranscriptIndex:
         if rowid is None:
             return chunk
         loaded = self._db.load_chunk_by_rowid(rowid)
+        if loaded is None and rowid < 0:
+            loaded = self._load_rows({rowid: idx}).get(rowid)
         if loaded is None:
             return chunk
         self.chunks[idx] = loaded
@@ -1527,8 +1922,21 @@ class TranscriptIndex:
             self._turn_lookup[(loaded.session_id, loaded.turn_index)] = loaded
         return loaded
 
-    def _materialize_all_chunks(self) -> list[TranscriptChunk]:
-        """Force hydration of all chunks when a full-scan path needs raw text.
+    def _load_rows(self, rows: dict[int, int]) -> dict[int, TranscriptChunk]:
+        """Read chunks by row number, given ``{row number: index into self.chunks}``.
+
+        Another process that refreshes a session deletes its last side-table turns and writes them again under
+        new numbers, and a full build moves them to the base. An index opened before that holds the old number,
+        so a side-table row that is gone is read by its id.
+        """
+        loaded = self._db.load_chunks_by_rowids(list(rows))
+        moved = {self.chunks[idx].id: rowid for rowid, idx in rows.items() if rowid < 0 and rowid not in loaded}
+        if moved:
+            loaded.update({moved[c.id]: c for c in self._db.load_chunks_by_ids(list(moved))})
+        return loaded
+
+    def _materialize_all_chunks(self, session_id: str | None = None) -> list[TranscriptChunk]:
+        """Force hydration of all chunks, or of one session's, when a full-scan path needs raw text.
 
         recall#435: this used to call _get_chunk(i) once per chunk, issuing one
         single-row DB query per chunk (the dominant cost of a cold `stats` run
@@ -1559,6 +1967,8 @@ class TranscriptIndex:
             sid = chunk.session_id
             session_position[i] = session_counts.get(sid, 0)
             session_counts[sid] = session_position[i] + 1
+            if session_id is not None and sid != session_id:
+                continue
             if chunk.user_text or chunk.assistant_text or chunk.tool_content or chunk.transcript_path:
                 continue
             rowid = self._idx_to_rowid.get(i)
@@ -1566,7 +1976,7 @@ class TranscriptIndex:
                 to_load[rowid] = i
         if not to_load:
             return self.chunks
-        loaded_by_rowid = self._db.load_chunks_by_rowids(list(to_load.keys()))
+        loaded_by_rowid = self._load_rows(to_load)
         for rowid, idx in to_load.items():
             loaded = loaded_by_rowid.get(rowid)
             if loaded is None:
@@ -1596,17 +2006,21 @@ class TranscriptIndex:
 
         Populates ``_emb_matrix`` / ``_emb_rowids`` from the DB using
         numpy-backed bulk loading, avoiding millions of Python float
-        objects.  Also populates the legacy ``_all_embeddings`` dict
+        objects.  The legacy ``_all_embeddings`` dict is filled only on the no-numpy path
         for any code paths that still reference it, and loads knowledge
         embeddings.
 
         Skips loading if embeddings were already injected (e.g. by tests).
         """
-        if self._embeddings_loaded:
+        generation = self._embeddings_generation
+        if self._embeddings_loaded and self._embeddings_seen_generation == generation:
             return
+        # A second pass happens only because a build finished since the first load.
+        reloading = self._embeddings_loaded
         self._embeddings_loaded = True
+        self._embeddings_seen_generation = generation
         # Respect manually injected embeddings (used in integration tests)
-        if self._all_embeddings:
+        if self._all_embeddings and not reloading:
             return
         if self._db is None:
             return
@@ -1615,17 +2029,28 @@ class TranscriptIndex:
             matrix, rowids = self._db.get_all_embeddings_numpy()
             self._emb_matrix = matrix
             self._emb_rowids = rowids
-            # Build legacy dict from numpy for backward-compat paths
-            self._all_embeddings = {
-                rowids[i]: matrix[i].tolist()
-                for i in range(len(rowids))
-            } if len(rowids) > 0 else {}
-        except Exception:
-            # Fallback to the dict loader if numpy is unavailable
+            # The matrix is the only copy: a dict of Python float lists built from it held about nine times
+            # the matrix's memory (969 MB beside 104 MB at 65k chunks). The dict stays for the no-numpy path.
+            self._all_embeddings = {}
+        except ImportError:
+            # numpy is not installed: the dict loader is the only way to hold the vectors
+            self._all_embeddings = self._db.get_all_embeddings()
+            self._emb_matrix = None
+            self._emb_rowids = []
+        except Exception as exc:
+            # Any other failure still falls back, but says so: the dict costs about nine times the matrix's memory.
+            logger.warning("numpy embedding load failed (%r); loading embeddings as Python lists instead", exc)
             self._all_embeddings = self._db.get_all_embeddings()
             self._emb_matrix = None
             self._emb_rowids = []
         self._knowledge_embeddings = self._db.get_knowledge_embeddings()
+
+    def _has_chunk_embeddings(self) -> bool:
+        """Chunk embeddings are loaded: the numpy matrix with at least one row, or (no numpy, or injected by a
+        test) the legacy dict."""
+        if self._emb_matrix is not None and len(self._emb_rowids) > 0:
+            return True
+        return bool(self._all_embeddings)
 
     def _rerank_candidates(
         self,
@@ -1671,7 +2096,7 @@ class TranscriptIndex:
             return 0
         with phase("cross-session links: load embeddings"):
             self._ensure_embeddings_loaded()
-        if not self._db or not self._all_embeddings:
+        if not self._db or not self._has_chunk_embeddings():
             return 0
         import numpy as np
 
@@ -1838,6 +2263,25 @@ class TranscriptIndex:
                 self._rowid_to_idx[rowid] = i
                 self._idx_to_rowid[i] = rowid
 
+    def _build_bm25(self) -> BM25:
+        """Index every chunk's tokens in an in-memory BM25."""
+        bm25 = BM25()
+        corpus = []
+        for chunk in self.chunks:
+            tokens = _tokenize(chunk.text)
+            # Boost tools and files by repeating them
+            boost_text = " ".join(chunk.tools_used + chunk.files_touched)
+            tokens.extend(_tokenize(boost_text))
+            corpus.append(tokens)
+        bm25.index(corpus)
+        return bm25
+
+    def _ensure_bm25(self) -> BM25:
+        """The in-memory BM25, built on first need when a DB deferred it."""
+        if self._bm25 is None:
+            self._bm25 = self._build_bm25()
+        return self._bm25
+
     def _load_or_build_embeddings(self, cache_dir: Path | None):
         """Build or load cached embeddings for all chunks."""
         if self._db is not None:
@@ -1858,13 +2302,22 @@ class TranscriptIndex:
             except (json.JSONDecodeError, KeyError):
                 pass
 
-        # Build embeddings
+        # Build embeddings. The caller has not set self._embed_provider yet on
+        # this path (the constructor sets it after this returns), so resolve it
+        # here; without it every legacy build failed on None.embed.
+        provider = self._embed_provider
+        if provider is None:
+            from synapt.recall.embeddings import get_embedding_provider
+            provider = get_embedding_provider()
+        if provider is None:
+            self._embeddings = None
+            return
         texts = [c.text[:500] for c in self._materialize_all_chunks()]  # cap text length
         try:
             all_embs = []
             for i in range(0, len(texts), 64):
                 batch = texts[i:i + 64]
-                all_embs.extend(self._embed_provider.embed(batch))
+                all_embs.extend(provider.embed(batch))
             self._embeddings = all_embs
 
             if cache_path:
@@ -1884,6 +2337,9 @@ class TranscriptIndex:
         pick up the fresh embeddings via _ensure_embeddings_loaded().
         """
         if not self._db.has_embeddings():
+            # A store with chunks and NO chunk embeddings used to return here,
+            # so nothing ever built the first one. Start the build.
+            self._start_first_chunk_embedding_build()
             return
 
         content_hash = self._content_hash()
@@ -1899,14 +2355,63 @@ class TranscriptIndex:
             "Rebuilding in background...",
             (stored_hash or "none")[:8], content_hash[:8],
         )
-        import threading
+        self._start_embedding_thread(content_hash)
+
+    def _building_elsewhere(self) -> bool:
+        """True when a live claim on this store belongs to another index (this process or another)."""
+        try:
+            claim = self._db.embedding_build_claim(EMBED_CLAIM_STALE_S)
+        except Exception:
+            return False
+        return claim is not None and claim[0] != getattr(self, "_embedding_build_owner", None)
+
+    def _start_first_chunk_embedding_build(self) -> None:
+        """Start the background build for a store that holds chunks and no chunk vectors.
+
+        The ONE place the first build is started. The constructor calls the loader
+        only when the index holds chunks, so there is no chunk-count test here (it
+        was unreachable, and a mutant that removed it survived). With no provider
+        it does nothing and the constructor reports "not built" with the command.
+        """
+        from synapt.recall.embeddings import get_embedding_provider
+        provider = get_embedding_provider()
+        if provider is None:
+            return
+        self._embed_provider = provider
+        self._embedding_status = "building"
+        self._embedding_reason = (
+            "Chunk embeddings are being built in the background; "
+            "search is keyword-only until they finish."
+        )
+        self._embedding_progress = (0, len(self._base_positions()))
+        # False means another index (this process or another server) already holds the build: this one
+        # reports "building" from the store and starts nothing.
+        self._start_embedding_thread(self._content_hash(), first=True)
+
+    def _base_positions(self) -> list[int]:
+        """Positions of the chunks that can hold a vector: stored, and in a file that takes one."""
+        can_store = getattr(self._db, "can_store_vector", lambda rowid: rowid >= 0)
+        return [i for i in range(len(self.chunks)) if can_store(self._idx_to_rowid.get(i, -1))]
+
+    def _start_embedding_thread(self, content_hash: str, first: bool = False) -> bool:
+        # Resolve the build's provider HERE, in the caller's thread, and hand it over: the
+        # constructor decided to build because a provider exists, and a second lookup inside
+        # the thread could find a different answer (a patched or reset provider cache).
+        owner = f"{os.getpid()}:{id(self)}"
+        if self._db is not None and not self._db.claim_embedding_build(owner, EMBED_CLAIM_STALE_S):
+            logger.info("Chunk-embedding build already running on this store; not starting another.")
+            return False
+        from synapt.recall.embeddings import get_build_embedding_provider
+        provider = get_build_embedding_provider()
+        self._embedding_build_owner = owner
         self._embedding_build_thread = threading.Thread(
             target=self._build_embeddings_background,
-            args=(content_hash,),
+            args=(content_hash, first, provider),
             daemon=True,
             name="synapt-embedding-build",
         )
         self._embedding_build_thread.start()
+        return True
 
     def _content_hash(self) -> str:
         """Hash of chunk IDs + text content for embedding cache invalidation.
@@ -1986,15 +2491,84 @@ class TranscriptIndex:
                 pass
         return result
 
+    def _admitted(
+        self, rows: list[tuple[int, float]], date_filter: set[int] | None, depth: str, agent_id: str | None, read: bool = True,
+    ) -> list[tuple[int, float]]:
+        """Search rows as (chunk index, score), without those the date, depth or agent filter leaves out.
+
+        With *read* off the headers decide and no text is read. A turn whose text has been read is shown as context
+        of the next one, so reading an added line this early would make a line of today longer.
+        """
+        kept: list[tuple[int, float]] = []
+        for rowid, score in rows:
+            idx = self._rowid_to_idx.get(rowid)
+            if idx is None:
+                continue
+            if date_filter is not None and idx not in date_filter:
+                continue
+            chunk = self._get_chunk(idx) if read else self.chunks[idx]
+            # In summary mode, only include journal chunks (turn_index == -1)
+            if depth == "summary" and chunk.turn_index >= 0:
+                continue
+            # Agent scoping: when agent_id is set, only return chunks owned
+            # by this agent or legacy chunks (agent_id=None)
+            if agent_id not in (None, "*") and chunk.agent_id is not None and chunk.agent_id != agent_id:
+                continue
+            kept.append((idx, score))
+        return kept
+
+    def _weigh_added(
+        self, more: list[tuple[int, float]], hits: list[tuple[int, float]], threshold_ratio: float,
+        half_life: float, now: datetime | None,
+    ) -> list[tuple[int, float]]:
+        """The lines that only the end of a sentence brings in, weighted by age, best first.
+
+        They have to pass the threshold set by *hits*, the scores of the plain search before age.
+        """
+        bar = max((score for _, score in hits or more), default=0.0) * max(threshold_ratio, 0.0)
+        more = self._decay_candidates([row for row in more if row[1] >= bar], half_life, now=now, read=False)
+        return sorted(more, key=lambda x: x[1], reverse=True)
+
+    def _added_after(self, top: list[tuple[int, float]], more: list[tuple[int, float]], room: int, query: str) -> list[tuple[int, float]]:
+        """The lines of *more* for the *room* left beside *top*, which is finished without them."""
+        shown = {idx for idx, _ in top}
+        rows = [row for row in more if row[0] not in shown]
+        return self._rerank_candidates(query, rows)[:room] if rows and room > 0 else []
+
+    def _with_neighbours(self, rows: list[tuple[int, float]], context: int, seen: set[int]) -> list[tuple[int, float]]:
+        """Each line with the turns around it (grep -C), without those in *seen*."""
+        expanded = []
+        for idx, score in rows:
+            if idx >= len(self.chunks):
+                continue
+            chunk = self._get_chunk(idx)
+            sid = chunk.session_id
+            ti = chunk.turn_index
+            # Add surrounding turns from same session
+            for offset in range(-context, context + 1):
+                target_ti = ti + offset
+                if target_ti < 0:
+                    continue
+                # Find chunk with matching session_id and turn_index
+                for ci, c in enumerate(self.chunks):
+                    if c.session_id == sid and c.turn_index == target_ti and ci not in seen:
+                        # Context chunks get the matched chunk's score (discounted)
+                        ctx_score = score if offset == 0 else score * 0.5
+                        expanded.append((ci, ctx_score))
+                        seen.add(ci)
+                        break
+        return expanded
+
     def _decay_candidates(
         self,
         candidates: list[tuple[int, float]],
         half_life: float,
         now: datetime | None = None,
+        read: bool = True,
     ) -> list[tuple[int, float]]:
         """Apply recency decay to (chunk_idx, score) candidate pairs.
 
-        Same formula as _apply_recency_decay but for sparse candidate lists.
+        Same formula as _apply_recency_decay but for sparse candidate lists. For *read* see _admitted.
         """
         if half_life <= 0 or not candidates:
             return candidates
@@ -2004,7 +2578,7 @@ class TranscriptIndex:
             now = now.replace(tzinfo=timezone.utc)
         decay_rate = math.log(2) / half_life
         for j, (idx, score) in enumerate(candidates):
-            chunk = self._get_chunk(idx)
+            chunk = self._get_chunk(idx) if read else self.chunks[idx]
             if not chunk.timestamp:
                 continue
             try:
@@ -2102,7 +2676,15 @@ class TranscriptIndex:
         """Find the chunk with turn_index - 1 in the same session (O(1) lookup)."""
         if chunk.turn_index == 0:
             return None
-        return self._turn_lookup.get((chunk.session_id, chunk.turn_index - 1))
+        prev = self._turn_lookup.get((chunk.session_id, chunk.turn_index - 1))
+        if prev is None or prev.agent_id not in (None, chunk.agent_id):
+            return None  # another agent's turn is not context for this one
+        if not self._lazy_chunks:
+            return prev
+        # The lookup holds headers. A side-table turn is read here, since the caller shows its text; a base turn
+        # shows only when something else has read it, as before the side table had headers.
+        idx = self._id_to_idx.get(prev.id)
+        return self._get_chunk(idx) if idx is not None and self._idx_to_rowid.get(idx, 0) < 0 else prev
 
     def lookup(
         self,
@@ -2187,6 +2769,9 @@ class TranscriptIndex:
             half_life, threshold_ratio, depth, include_archived,
             include_historical, now, knowledge_boost, max_knowledge,
             agent_id, detect_contradictions,
+            # An answer cached while a build ran is keyword-only; once the build writes its vectors
+            # the same question must be computed again, so the generation is part of the key.
+            self._embeddings_generation,
         )
         cached = self._query_cache.get(cache_key)
         if cached is not None:
@@ -2208,6 +2793,7 @@ class TranscriptIndex:
         emb_weight = 1.0
         kb_default = 2.0
         intent = ""
+        auto_range: tuple[str | None, str | None] | None = None  # a range the QUERY produced
         caller_set_half_life = half_life is not None
         if half_life is None:
             half_life = 60.0
@@ -2241,6 +2827,7 @@ class TranscriptIndex:
                 if extracted_after is not None:
                     after = extracted_after
                     before = extracted_before
+                    auto_range = (after, before)
                     logger.debug(
                         "Auto-extracted date range: after=%s, before=%s",
                         after, before,
@@ -2275,6 +2862,14 @@ class TranscriptIndex:
 
         date_filter = self._filter_by_date(after, before)
 
+        # A range the query itself produced ("in March") that matches no chunk would empty the whole
+        # answer; the caller never asked for it, so drop it and say so. A range the caller passed stays.
+        dropped_range = None
+        if auto_range is not None and date_filter is not None and not date_filter:
+            dropped_range = auto_range
+            date_filter = None
+            after = before = None
+
         if max_sessions is not None:
             result = self._progressive_lookup(
                 retrieval_query, query_tokens, max_chunks, max_tokens, max_sessions,
@@ -2296,6 +2891,14 @@ class TranscriptIndex:
                 intent=intent, min_confidence=min_confidence, context=context,
                 agent_id=agent_id,
                 detect_contradictions=detect_contradictions,
+            )
+
+        if dropped_range is not None:
+            if result:
+                result = f"{_describe_dropped_range(dropped_range)}\n{result}"
+            self._last_diagnostics = replace(
+                self._last_diagnostics or SearchDiagnostics(total_chunks=len(self.chunks)),
+                date_filter_dropped=dropped_range,
             )
 
         # Cache the result (LRU eviction when full)
@@ -2416,6 +3019,7 @@ class TranscriptIndex:
             )
 
         fts_results = self._db.fts_search(query, limit=max_chunks * 10)
+        sentence_ends = _sentence_end_rows(self._db.fts_search_raw, query, max_chunks * 10 - len(fts_results))
 
         # Entity-anchored supplementary search: when the query mentions
         # entities, run two additional searches:
@@ -2519,24 +3123,10 @@ class TranscriptIndex:
                         seen_rowids.add(rowid)
 
         # Convert rowids to chunk indices, applying date, depth, and agent filters
-        candidates: list[tuple[int, float]] = []
         _agent_filter = agent_id not in (None, "*")
-        for rowid, score in fts_results:
-            idx = self._rowid_to_idx.get(rowid)
-            if idx is None:
-                continue
-            if date_filter is not None and idx not in date_filter:
-                continue
-            chunk = self._get_chunk(idx)
-            # In summary mode, only include journal chunks (turn_index == -1)
-            if depth == "summary" and chunk.turn_index >= 0:
-                continue
-            # Agent scoping: when agent_id is set, only return chunks owned
-            # by this agent or legacy chunks (agent_id=None)
-            if _agent_filter and chunk.agent_id is not None and chunk.agent_id != agent_id:
-                continue
-            candidates.append((idx, score))
-
+        candidates = self._admitted(fts_results, date_filter, depth, agent_id)
+        shown = {rowid for rowid, _ in fts_results}
+        more = self._admitted([row for row in sentence_ends if row[0] not in shown], date_filter, depth, agent_id, read=False)
         reference_candidates = sorted(candidates, key=lambda x: x[1], reverse=True)
 
         # Recency decay — applied BEFORE RRF intentionally.
@@ -2546,12 +3136,14 @@ class TranscriptIndex:
         # naturally promotes them. This differs from pure RRF (score-agnostic)
         # but produces better results for session recall where recency matters.
         candidates = self._decay_candidates(candidates, half_life, now=now)
+        more = self._weigh_added(more, reference_candidates, threshold_ratio, half_life, now)
 
         # Hybrid search: RRF fusion between BM25/FTS and embedding similarity.
         # Unlike the old additive boost (score + sim * 3.0), RRF can surface
         # results that BM25 missed entirely — critical for paraphrased queries.
-        self._ensure_embeddings_loaded()
-        if self._embed_provider and self._all_embeddings:
+        if self._embed_provider:  # a keyword-only search has nothing to compare the vectors with
+            self._ensure_embeddings_loaded()
+        if self._embed_provider and self._has_chunk_embeddings():
             try:
                 from synapt.recall.hybrid import (
                     embedding_search, embedding_search_numpy,
@@ -2617,7 +3209,7 @@ class TranscriptIndex:
         # tells an agent to install what it already has (measured: the line told an agent to install what it already has).
         has_emb = bool(
             self._embed_provider
-            and (self._all_embeddings or self._knowledge_embeddings)
+            and (self._has_chunk_embeddings() or self._knowledge_embeddings)
         )
         top = self._apply_threshold_with_diagnostics(
             top, threshold_ratio, "fts_global",
@@ -2640,33 +3232,16 @@ class TranscriptIndex:
         # near-duplicate filtering — the token budget is the real limiter.
         # Context expansion (grep -C): for each matched chunk, also include
         # surrounding chunks from the same session.
-        if context > 0:
-            expanded = []
-            seen = set()
-            for idx, score in top:
-                if idx >= len(self.chunks):
-                    continue
-                chunk = self._get_chunk(idx)
-                sid = chunk.session_id
-                ti = chunk.turn_index
-                # Add surrounding turns from same session
-                for offset in range(-context, context + 1):
-                    target_ti = ti + offset
-                    if target_ti < 0:
-                        continue
-                    # Find chunk with matching session_id and turn_index
-                    for ci, c in enumerate(self.chunks):
-                        if c.session_id == sid and c.turn_index == target_ti and ci not in seen:
-                            # Context chunks get the matched chunk's score (discounted)
-                            ctx_score = score if offset == 0 else score * 0.5
-                            expanded.append((ci, ctx_score))
-                            seen.add(ci)
-                            break
-            top = expanded
-
         dedup_headroom = _dedup_limit(max_chunks)
+        if context > 0:
+            top = self._with_neighbours(top, context, set())
+        top = top[:dedup_headroom]
+        room = dedup_headroom - len(top)
+        more = self._added_after(top, more, room, query)
+        if context > 0:
+            more = self._with_neighbours(more, context, {idx for idx, _ in top})[:room]
         return self._format_results(
-            top[:dedup_headroom], max_tokens,
+            [*top, *more], max_tokens, added={idx for idx, _ in more},
             knowledge_results=knowledge_results,
             query=query,
             max_knowledge=max_knowledge,
@@ -2689,7 +3264,7 @@ class TranscriptIndex:
         individual chunk details. Each cluster is rendered as a compact block.
         """
         cluster_hits = self._db.cluster_fts_search(
-            query, limit=max_chunks * 3, include_archived=include_archived,
+            query, limit=max_chunks * 3, include_archived=include_archived, sentence_ends=False,
         )
         # Fallback: if cluster FTS found nothing, search chunks and map to
         # parent clusters so concise mode has the same coverage as full mode.
@@ -2697,7 +3272,12 @@ class TranscriptIndex:
             cluster_hits = self._db.chunk_fts_to_clusters(
                 query, limit=max_chunks * 3, include_archived=include_archived,
             )
-        if not cluster_hits and not knowledge_results:
+        # What only the end of a sentence brings in comes after all of the above and takes only the room left
+        found = {cluster_id for cluster_id, _ in cluster_hits}
+        more_hits = [row for row in self._db.cluster_fts_search(
+            query, limit=max_chunks * 3, include_archived=include_archived,
+        ) if row[0] not in found]
+        if not cluster_hits and not knowledge_results and not more_hits:
             self._last_diagnostics = SearchDiagnostics(
                 total_chunks=len(self.chunks),
                 total_sessions=len(self.sessions),
@@ -2726,15 +3306,19 @@ class TranscriptIndex:
         # live: off-topic knowledge rows scoring 27-44 ran ahead of clusters
         # on-topic for the query, scoring ~12.65).
         _durability_mult = {"durable": 1.0, "mixed": 0.8, "ephemeral": 0.5}
-        ranked_hits = []
-        for cluster_id, score in cluster_hits:
-            info = self._db.get_cluster(cluster_id)
-            if info is None:
-                continue
-            dur = info.get("durability", "")
-            mult = _durability_mult.get(dur, 0.7)  # unclassified = 0.7
-            ranked_hits.append((cluster_id, score * mult, info))
-        ranked_hits.sort(key=lambda x: x[1], reverse=True)
+
+        def ranked(rows: list[tuple[str, float]]) -> list[tuple[str, float, dict]]:
+            hits = []
+            for cluster_id, score in rows:
+                info = self._db.get_cluster(cluster_id)
+                if info is None:
+                    continue
+                dur = info.get("durability", "")
+                mult = _durability_mult.get(dur, 0.7)  # unclassified = 0.7
+                hits.append((cluster_id, score * mult, info))
+            return sorted(hits, key=lambda x: x[1], reverse=True)
+
+        ranked_hits = ranked(cluster_hits)
 
         # Reserve budget for at least the top MIN_CLUSTER_SURVIVORS cluster
         # hits so an off-topic knowledge row can never fully displace them —
@@ -2756,36 +3340,41 @@ class TranscriptIndex:
         # hits) -- otherwise a single oversized knowledge block would still
         # consume the whole budget on its first iteration and defeat the
         # reservation above before it ever gets a chance to matter.
-        for node in (knowledge_results or []):
-            block = self._format_knowledge_block(node)
-            block_tokens = len(block) // 4
-            allow_oversized_first = len(lines) == 1 and not ranked_hits
-            if token_count + block_tokens > knowledge_ceiling and not allow_oversized_first:
-                break
-            lines.append(block)
-            token_count += block_tokens
-            item_id = node.get("id", "")
-            access_items.append({
-                "item_type": "knowledge",
-                "item_id": item_id,
-                "score": node.get("score", 0.0),
-            })
-            wm.record("knowledge", item_id, node.get("content", ""))
+        plain_nodes = [node for node in knowledge_results or [] if not node.get("added")]
+        more_nodes = [node for node in knowledge_results or [] if node.get("added")]
+        for nodes, hits, ceiling in (
+            (plain_nodes, ranked_hits, knowledge_ceiling), (more_nodes, ranked(more_hits), max_tokens),
+        ):
+            for node in nodes:
+                block = self._format_knowledge_block(node)
+                block_tokens = len(block) // 4
+                allow_oversized_first = len(lines) == 1 and not ranked_hits
+                if token_count + block_tokens > ceiling and not allow_oversized_first:
+                    break
+                lines.append(block)
+                token_count += block_tokens
+                item_id = node.get("id", "")
+                access_items.append({
+                    "item_type": "knowledge",
+                    "item_id": item_id,
+                    "score": node.get("score", 0.0),
+                })
+                wm.record("knowledge", item_id, node.get("content", ""))
 
-        # Cluster summaries — pass query for snippet extraction
-        for cluster_id, score, info in ranked_hits:
-            block = self._format_cluster_block(cluster_id, info, query=query)
-            block_tokens = len(block) // 4
-            if token_count + block_tokens > max_tokens and len(lines) > 1:
-                break
-            lines.append(block)
-            token_count += block_tokens
-            access_items.append({
-                "item_type": "cluster",
-                "item_id": cluster_id,
-                "score": score,
-            })
-            wm.record("cluster", cluster_id, info.get("topic", ""))
+            # Cluster summaries — pass query for snippet extraction
+            for cluster_id, score, info in hits:
+                block = self._format_cluster_block(cluster_id, info, query=query)
+                block_tokens = len(block) // 4
+                if token_count + block_tokens > max_tokens and len(lines) > 1:
+                    break
+                lines.append(block)
+                token_count += block_tokens
+                access_items.append({
+                    "item_type": "cluster",
+                    "item_id": cluster_id,
+                    "score": score,
+                })
+                wm.record("cluster", cluster_id, info.get("topic", ""))
 
         # Record access (fire-and-forget)
         for item in access_items:
@@ -2848,7 +3437,7 @@ class TranscriptIndex:
             )
             return ""
 
-        scores = self._bm25.score(query_tokens)
+        scores = self._ensure_bm25().score(query_tokens)
 
         # In summary mode, zero out non-journal chunks
         if depth == "summary":
@@ -3020,6 +3609,7 @@ class TranscriptIndex:
         sessions_searched = 0
         BM25_THRESHOLD = 2.0
         _agent_filter = agent_id not in (None, "*")
+        searched: set[str] = set()
 
         for session_id in self._session_order:
             if sessions_searched >= max_sessions:
@@ -3028,24 +3618,12 @@ class TranscriptIndex:
             fts_results = self._db.fts_search_by_session(
                 query, [session_id], limit=max_chunks * 5,
             )
-            session_hits: list[tuple[int, float]] = []
-            for rowid, score in fts_results:
-                idx = self._rowid_to_idx.get(rowid)
-                if idx is None:
-                    continue
-                if date_filter is not None and idx not in date_filter:
-                    continue
-                chunk = self._get_chunk(idx)
-                # In summary mode, skip raw transcript chunks (keep journal only)
-                if depth == "summary" and chunk.turn_index >= 0:
-                    continue
-                if _agent_filter and chunk.agent_id is not None and chunk.agent_id != agent_id:
-                    continue
-                session_hits.append((idx, score))
+            session_hits = self._admitted(fts_results, date_filter, depth, agent_id)
 
             if not session_hits:
                 continue
 
+            searched.add(session_id)
             hits.extend(session_hits)
             sessions_searched += 1
 
@@ -3053,20 +3631,30 @@ class TranscriptIndex:
             if high_quality >= 3 and len(hits) >= max_chunks:
                 break
 
+        # Sentence ends: from the sessions above, then from the newest others while max_sessions allows
+        shown = {idx for idx, _ in hits}
+        sentence_ends = _sentence_end_rows(self._db.fts_search_raw, query, max_chunks * 2 - len(hits))
+        more = [row for row in self._admitted(sentence_ends, date_filter, depth, agent_id, read=False) if row[0] not in shown]
+        holding = {self.chunks[idx].session_id for idx, _ in more} - searched
+        searched.update([sid for sid in self._session_order if sid in holding][:max(0, max_sessions - len(searched))])
+        more = [row for row in more if self.chunks[row[0]].session_id in searched]
+        sessions_searched = len(searched)
         reference_hits = sorted(hits, key=lambda x: x[1], reverse=True)
 
         # Recency decay — applied BEFORE RRF intentionally (see _global_lookup_fts
         # for rationale). Both BM25 and embedding lists are decayed symmetrically
         # so RRF ranks reflect recency bias consistently.
         hits = self._decay_candidates(hits, half_life, now=now)
+        more = self._weigh_added(more, reference_hits, threshold_ratio, half_life, now)
 
         # Hybrid: merge FTS progressive hits with global embedding search.
         # Progressive FTS is session-scoped, but embeddings intentionally
         # search globally — semantic recall should be broader than keyword
         # recall, surfacing paraphrased matches from any session even when
         # max_sessions limits the BM25 search window.
-        self._ensure_embeddings_loaded()
-        if self._embed_provider and self._all_embeddings:
+        if self._embed_provider:  # a keyword-only search has nothing to compare the vectors with
+            self._ensure_embeddings_loaded()
+        if self._embed_provider and self._has_chunk_embeddings():
             try:
                 from synapt.recall.hybrid import (
                     embedding_search, embedding_search_numpy,
@@ -3127,10 +3715,12 @@ class TranscriptIndex:
 
         # Cross-encoder reranking (Phase 2): after threshold (see fts_global)
         hits = self._rerank_candidates(query, hits)
-        hits = self._expand_cross_session(hits, max_chunks)
+        hits = self._expand_cross_session(hits, max_chunks)[:max_chunks]
+        room = max_chunks - len(hits)
+        more = self._added_after(hits, more, room, query)
 
         return self._format_results(
-            hits[:max_chunks], max_tokens,
+            [*hits, *more], max_tokens, added={idx for idx, _ in more},
             knowledge_results=knowledge_results,
             query=query,
             max_knowledge=max_knowledge,
@@ -3153,7 +3743,7 @@ class TranscriptIndex:
         agent_id: str | None = None,
     ) -> str:
         """Progressive session search using in-memory BM25 (legacy fallback)."""
-        bm25_scores = self._bm25.score(query_tokens)
+        bm25_scores = self._ensure_bm25().score(query_tokens)
 
         # In summary mode, zero out raw transcript chunks (keep journal only)
         if depth == "summary":
@@ -3223,6 +3813,41 @@ class TranscriptIndex:
             agent_id=agent_id,
         )
 
+    def _session_time_bounds(self, session_id: str) -> tuple[str, str] | None:
+        """The earliest and latest chunk timestamp of one session, as the chunk date filter reads timestamps.
+
+        None when the session has no chunk here (pruned, archived, never indexed) or no chunk carries a timestamp.
+        Cached per index: one pass over a session's chunks, however many nodes cite it.
+        """
+        cache = self.__dict__.setdefault("_session_bounds_cache", {})
+        if session_id in cache:
+            return cache[session_id]
+        stamps = [c.timestamp for c in self.sessions.get(session_id, ()) if c.timestamp]
+        cache[session_id] = (min(stamps), max(stamps)) if stamps else None
+        return cache[session_id]
+
+    def _knowledge_evidence_outside(
+        self, node: dict, after: str | None, before: str | None,
+    ) -> bool:
+        """True when after/before exclude a knowledge node by the dates of the sessions it came from.
+
+        created_at and updated_at are consolidation run-time, not event-time, so they are never used. The node's
+        evidence is its source sessions, read with the chunk rule's own meaning: the node is out of ``after`` when the
+        NEWEST chunk across its sessions is before ``after``, and out of ``before`` when the OLDEST chunk across them is
+        at or after ``before``. A session that straddles the bound keeps the node. A node with no source session, or
+        whose sessions resolve to no chunk, is kept: its chronology is unknown, and unknown is not excluded.
+        """
+        bounds = [
+            b for b in (self._session_time_bounds(sid) for sid in node.get("source_sessions") or ()) if b
+        ]
+        if not bounds:
+            return False
+        if after and max(hi for _, hi in bounds) < after:
+            return True
+        if before and min(lo for lo, _ in bounds) >= before:
+            return True
+        return False
+
     def _search_knowledge(
         self,
         query: str,
@@ -3249,10 +3874,19 @@ class TranscriptIndex:
             # Aggregation queries gather facts scattered across many sessions,
             # so widen the search net to surface more knowledge nodes.
             search_mult = 4 if intent == "aggregation" else 2
+            if after or before:
+                # The date rule drops nodes AFTER this cut, so with a bound the cut must be wide enough that older
+                # nodes outranking the in-window ones cannot fill it (measured on a real store: the plain top-2x came
+                # back short in 6 of 36 query/bound pairs).
+                search_mult *= 10
             fts_hits = self._db.knowledge_fts_search(
                 query, limit=max_results * search_mult,
-                include_historical=include_historical,
+                include_historical=include_historical, sentence_ends=False,
             )
+            # Kept apart from fts_hits: the merge and the gates below judge by what the plain search finds
+            with_sentence_ends = dict(self._db.knowledge_fts_search(
+                query, limit=max_results * search_mult, include_historical=include_historical,
+            ))
 
             # Aggregation entity-only search: for queries like "What activities
             # does Melanie do?", content words ("activities", "do") are too
@@ -3263,15 +3897,20 @@ class TranscriptIndex:
                 for ent in sorted(query_entities):
                     ent_hits = self._db.knowledge_fts_search(
                         ent, limit=max_results * 3,
-                        include_historical=include_historical,
+                        include_historical=include_historical, sentence_ends=False,
                     )
+                    for rowid, score in self._db.knowledge_fts_search(
+                        ent, limit=max_results * 3, include_historical=include_historical,
+                    ):
+                        with_sentence_ends.setdefault(rowid, score * 0.90)
                     for rowid, score in ent_hits:
                         if rowid not in seen_kn:
                             fts_hits.append((rowid, score * 0.90))
                             seen_kn.add(rowid)
 
             # Hybrid: also search knowledge embeddings
-            self._ensure_embeddings_loaded()
+            if self._embed_provider:  # a keyword-only search has nothing to compare the vectors with
+                self._ensure_embeddings_loaded()
             emb_hits: list[tuple[int, float]] = []
             if self._embed_provider and self._knowledge_embeddings:
                 try:
@@ -3296,6 +3935,10 @@ class TranscriptIndex:
             elif emb_hits:
                 merged = emb_hits
             else:
+                merged = []
+            plain_rowids = {rowid for rowid, _ in merged}
+            merged = _placed_after(merged, sorted(with_sentence_ends.items(), key=lambda x: x[1], reverse=True))
+            if not merged:
                 return []
 
             all_rowids = [r for r, _ in merged]
@@ -3308,8 +3951,10 @@ class TranscriptIndex:
             # semantic matches through even when BM25 tokens don't overlap.
             # Knowledge nodes are already distilled facts, so a single token
             # overlap (e.g. a person's name) is a meaningful signal.
-            query_tokens = set(_tokenize(query))
+            query_tokens = set(_search_tokens(query))
             min_matches = max(1, round(len(query_tokens) * 0.2))
+            plain_tokens = set(_tokenize(query))
+            plain_min = max(1, round(len(plain_tokens) * 0.2))
             # Coverage gate: with keyword hits present, only a strong
             # embedding match (>0.4) bypasses the token-overlap requirement —
             # the merged ranking has keyword context, so weak semantic extras
@@ -3343,6 +3988,7 @@ class TranscriptIndex:
 
             results = []
             seen_ids: set[str] = set()
+            plain_ids: set[str] = set()
             for rowid in all_rowids:
                 node = nodes_by_rowid.get(rowid)
                 if not node:
@@ -3365,17 +4011,25 @@ class TranscriptIndex:
                         pass  # Invalid date format — don't filter
                 temporal_overlap = True
                 has_temporal_bounds = False
-                if intent == "temporal" and (after or before):
+                if after or before:
+                    # after/before bound saved knowledge for EVERY intent, as they bound chunks. A node is out when its
+                    # validity window misses the bound, or when the sessions it came from do (see _knowledge_evidence_outside).
                     temporal_overlap, has_temporal_bounds = (
                         _knowledge_overlaps_temporal_window(node, after, before)
                     )
                     if not temporal_overlap:
                         continue
+                    if self._knowledge_evidence_outside(node, after, before):
+                        continue
                 node_content = node.get("content", "")
-                node_tokens = set(_tokenize(node_content))
+                node_tokens = set(_search_tokens(node_content))
                 token_overlap = len(query_tokens & node_tokens) >= min_matches
                 strong_emb = rowid in emb_rowids
-                if token_overlap or strong_emb:
+                # what today's gate lets in stays in: "release ... release." are two of its words and one of the search's
+                plain_hit = rowid in plain_rowids and (
+                    strong_emb or len(plain_tokens & set(_tokenize(node_content))) >= plain_min
+                )
+                if token_overlap or plain_hit or strong_emb:
                     conf = node.get("confidence", 0.5)
                     if not isinstance(conf, (int, float)):
                         conf = 0.5
@@ -3423,8 +4077,21 @@ class TranscriptIndex:
                     node["score"] = raw_score * effective_boost
                     results.append(node)
                     seen_ids.add(node_id)
+                    if plain_hit:
+                        plain_ids.add(node_id)
 
             results.sort(key=lambda n: n.get("score", 0.0), reverse=True)
+            # Nodes that only the end of a sentence brings in come last, after the weighting, so none pushes another out
+            by_id = {n.get("id", ""): n for n in results}
+            plain = [(key, n["score"]) for key, n in by_id.items() if key in plain_ids]
+            added = [(key, n["score"]) for key, n in by_id.items() if key not in plain_ids]
+            if plain and added:
+                results = []
+                for key, score in _placed_after(plain, added):
+                    by_id[key]["score"] = score
+                    results.append(by_id[key])
+            for key, _ in added:
+                by_id[key]["added"] = True
 
             # Confidence-based dedup: when multiple nodes share a lineage
             # (i.e. one superseded another), keep the highest-confidence one
@@ -3438,8 +4105,9 @@ class TranscriptIndex:
             # pending contradiction for user review. Has its own try/except
             # internally — never disrupts search results. Callers that run many
             # searches nobody asked about pass detect_contradictions=False.
+            # A node found by the end of a sentence alone is shown, but queues nothing.
             self._last_conflicts = (
-                self._detect_co_retrieval_conflicts(results)
+                self._detect_co_retrieval_conflicts([n for n in results if n.get("id") in plain_ids])
                 if detect_contradictions else []
             )
 
@@ -3722,8 +4390,12 @@ class TranscriptIndex:
         max_knowledge: int | None = None,
         intent: str = "",
         agent_id: str | None = None,
+        added: set[int] | frozenset[int] = frozenset(),
     ) -> str:
         """Format ranked chunk indices into a context string.
+
+        The lines in *added*, and the facts marked so, are those that only the end of a sentence brings in.
+        They are chosen after all others and by the limits those set, so none takes the room of a line of today.
 
         When clusters exist in the DB, chunks sharing a cluster are grouped
         and displayed as a single cluster summary block — saving token budget
@@ -3740,7 +4412,9 @@ class TranscriptIndex:
         if os.environ.get("SYNAPT_DISABLE_CLUSTERS"):
             cluster_groups, ungrouped = {}, ranked
         else:
-            cluster_groups, ungrouped = self._group_by_cluster(ranked)
+            cluster_groups, ungrouped = self._group_by_cluster([row for row in ranked if row[0] not in added])
+            ungrouped = [*ungrouped, *(row for row in ranked if row[0] in added)]
+        later: set[tuple[str, str]] = set()  # (item type, item id) of what is chosen last
 
         # Build a unified emit list sorted by relevance.
         # Knowledge nodes, clusters, and raw chunks all compete on score.
@@ -3753,7 +4427,7 @@ class TranscriptIndex:
         # with chunks/clusters — irrelevant knowledge nodes drop below
         # high-quality transcript chunks.
         # Track which chunk indices are already in ranked results
-        ranked_indices = {idx for idx, _ in ranked}
+        ranked_indices = {idx for idx, _ in ranked if idx not in added}
 
         # Limit source expansion to prevent knowledge nodes from crowding out
         # regular ranked chunks. Each expanded knowledge node adds source chunks
@@ -3779,6 +4453,8 @@ class TranscriptIndex:
             node_score = node.get("score", 0.0)
             sort_ts = node.get("valid_from") or node.get("valid_until") or ""
             emit_items.append((node_score, block, "knowledge", node.get("id", ""), sort_ts))
+            if node.get("added"):
+                later.add(("knowledge", node.get("id", "")))
 
         # Source expansion only for the top knowledge nodes that will be emitted.
         # Use the unboosted base score (from FTS5/embedding) for source chunk
@@ -3796,6 +4472,7 @@ class TranscriptIndex:
             _chunks_by_session.setdefault(chunk.session_id, []).append(i)
 
         max_per_node = 1 if max_knowledge is not None else 3
+        sources: set[int] = set()
         for node in knowledge_to_expand:
             node_score = node.get("score", 0.0)
             base_score = node.get("base_score", node_score)
@@ -3804,6 +4481,8 @@ class TranscriptIndex:
             if node_score <= 0:
                 continue
             if not source_offsets and not source_sessions:
+                continue
+            if node.get("added"):  # shown without its sources: reading them here would change the lines of today (see _admitted)
                 continue
 
             # Offset-based source expansion: emit compact snippets
@@ -3835,7 +4514,7 @@ class TranscriptIndex:
                         fname = Path(fpath).name
                         source_label = f"{fname} turn {tidx}"
                     else:
-                        source_label = f"{_short_sid(sid)} turn {tidx}"
+                        source_label = f"{_shown_sid(chunk)} turn {tidx}"
                     block = (
                         f"--- [source: {source_label}] ---\n"
                         f"{snippet}"
@@ -3843,6 +4522,7 @@ class TranscriptIndex:
                     source_score = base_score * 0.6
                     emit_items.append((source_score, block, "chunk", chunk.id, chunk.timestamp))
                     ranked_indices.add(i)
+                    sources.add(i)
                     snippets_emitted += 1
                 if snippets_emitted > 0:
                     continue  # Skip keyword fallback
@@ -3876,6 +4556,7 @@ class TranscriptIndex:
                         (source_score, cblock, "chunk", self._get_chunk(i).id, self._get_chunk(i).timestamp)
                     )
                     ranked_indices.add(i)
+                    sources.add(i)
 
         for cluster_id, (cluster_info, member_indices, max_score) in cluster_groups.items():
             block = self._format_cluster_block(cluster_id, cluster_info, query=query)
@@ -3887,7 +4568,11 @@ class TranscriptIndex:
         _subchunk_ids: set[str] = set()
 
         for idx, score in ungrouped:
+            if idx in added and idx in sources:
+                continue
             chunk = self._get_chunk(idx)
+            if idx in added:
+                later.add(("chunk", chunk.id))
             if chunk.user_text.startswith("(context:"):
                 _subchunk_ids.add(chunk.id)
             # Journal decision boost: journal chunks with "Decisions:" content
@@ -3930,6 +4615,9 @@ class TranscriptIndex:
 
         # Sort by score descending (highest relevance first)
         emit_items.sort(key=lambda x: x[0], reverse=True)
+        # What only the end of a sentence brings in comes after everything else
+        ranks = sorted(range(len(emit_items)), key=lambda n: emit_items[n][2:4] in later)
+        counted = [item for item in emit_items if item[2] == "chunk" and item[2:4] not in later] or emit_items
 
         # Deduplication: skip chunks that are near-duplicates of already-
         # emitted items (Jaccard similarity > 0.6 on token sets). This frees
@@ -3949,13 +4637,13 @@ class TranscriptIndex:
             _MAX_SUBCHUNKS_PER_SESSION = int(os.environ.get("SYNAPT_MAX_SUBCHUNKS_PER_SESSION", str(max(1, int(_cap_override) // 2))))
         else:
             _chunk_sessions = set()
-            for _, _, itype, iid, _ in emit_items:
+            for _, _, itype, iid, _ in counted:
                 if itype == "chunk":
                     sid = iid.split(":")[0] if ":" in iid else ""
                     if sid:
                         _chunk_sessions.add(sid)
             _n_sessions = max(1, len(_chunk_sessions))
-            _budget = sum(1 for _, _, t, _, _ in emit_items if t == "chunk")
+            _budget = sum(1 for _, _, t, _, _ in counted if t == "chunk")
             _MAX_PER_SESSION = max(2, _budget // _n_sessions)
             _MAX_SUBCHUNKS_PER_SESSION = max(1, _MAX_PER_SESSION // 2)
         session_emit_counts: dict[str, int] = {}
@@ -3963,7 +4651,8 @@ class TranscriptIndex:
         selected_blocks: list[tuple[str, int, str]] = []
 
         emitted_access: list[dict] = []
-        for score, block, item_type, item_id, sort_ts in emit_items:
+        for rank in ranks:
+            score, block, item_type, item_id, sort_ts = emit_items[rank]
             # Cap knowledge blocks to prevent them from crowding out raw chunks
             if item_type == "knowledge" and max_knowledge is not None:
                 if knowledge_emitted >= max_knowledge:
@@ -3999,7 +4688,7 @@ class TranscriptIndex:
             block_tokens = len(block) // 4
             if token_count + block_tokens > max_tokens and selected_blocks:
                 break
-            selected_blocks.append((sort_ts, len(selected_blocks), block))
+            selected_blocks.append((sort_ts, rank, block))
             token_count += block_tokens
             emitted_token_sets.append(block_tokens_set)
             # Track session counts (total + sub-chunk separately)
@@ -4322,7 +5011,7 @@ class TranscriptIndex:
                     freshness = f", {days_ago // 7}w ago"
             except (ValueError, TypeError):
                 pass
-        header = f"--- [{ts_display} session {_short_sid(chunk.session_id)}] {turn_label}{freshness} ---"
+        header = f"--- [{ts_display} session {_shown_sid(chunk)}] {turn_label}{freshness} ---"
 
         # Query-aware snippet extraction (#340).  Configurable via
         # SYNAPT_SNIPPET_CONTEXT (#344):
@@ -4409,6 +5098,12 @@ class TranscriptIndex:
         """
         # Find chunk by ID (O(1) via index map)
         idx = self._id_to_idx.get(chunk_id)
+        if idx is None:
+            # The whole session id also finds a turn stored under the short name.
+            sid, _, turn = chunk_id.rpartition(":t")
+            held = self._id_to_idx.get(f"{_short_sid(sid)}:t{turn}")
+            if held is not None and self.chunks[held].session_id == sid:
+                idx = held
         chunk = self._get_chunk(idx) if idx is not None else None
         if chunk is None and self._db:
             # Try DB lookup
@@ -4448,7 +5143,7 @@ class TranscriptIndex:
         parts = []
         ts = chunk.timestamp[:19] if chunk.timestamp else "unknown"
         parts.append(
-            f"=== Full context: session {_short_sid(chunk.session_id)} "
+            f"=== Full context: session {_shown_sid(chunk)} "
             f"turn {chunk.turn_index} [{ts}] ==="
         )
 
@@ -4457,7 +5152,7 @@ class TranscriptIndex:
             if not line:
                 continue
             try:
-                entry = json.loads(line)
+                entry = scrub_value(json.loads(line))  # the archived file may be older than a pattern
             except json.JSONDecodeError:
                 continue
             etype = entry.get("type", "")
@@ -4527,9 +5222,11 @@ class TranscriptIndex:
         if self._db is not None:
             # SQLite path
             self._db.save_chunks(self._materialize_all_chunks())
+            self.chunks_saved = True
             self._db.retire_absorbed_query_tails()
             self._db.save_manifest(manifest)
             self._refresh_rowid_map()
+            self._start_first_build_after_save()
             return
 
         # Legacy file-based path
@@ -4546,6 +5243,54 @@ class TranscriptIndex:
         manifest["chunks_hash"] = h.hexdigest()[:16]
         atomic_json_write(manifest, directory / "manifest.json")
 
+    def _start_first_build_after_save(self) -> None:
+        """Start the first chunk-embedding build for an index whose chunks were saved only now.
+
+        `synapt build` constructs the index BEFORE it saves the chunks, so the constructor saw a store
+        with no chunks, reported "not built" and started nothing; once `save` has written the chunks
+        and the row map is filled, nothing else would ever start the build, and the command printed
+        that it was building the embeddings and finished without them. Only an index that asked for
+        embeddings, was left "not built", and has chunks and no vectors starts one.
+        """
+        if (
+            self._embeddings_requested
+            and self._embedding_status == "not built"
+            and self._db is not None
+            and self._idx_to_rowid
+            and not self._db.has_embeddings()
+        ):
+            self._start_first_chunk_embedding_build()
+
+    @classmethod
+    def with_tail(cls, old: TranscriptIndex) -> TranscriptIndex | None:
+        """A new index over old's base chunks and the store's current query tail, or None to reload.
+
+        A caller-tail refresh writes only the query-tail tables, so the base chunks a load would read
+        are the ones old already holds. The tail's headers are read again, all of them, and the merge is
+        the loader's own (sharded_db.ShardedRecallDB._merge_overlay_chunks): base chunks the tail
+        replaces by id or suppresses by session drop out, the tail is added. old is not changed, so a
+        reader still holding it sees one whole index. None when old cannot rebuild the merge: it is not
+        a lazy store index, or a suppression or a tail id it hid has gone, since the base chunks that
+        would come back are not in old.
+        """
+        db = old._db
+        if db is None or not old._lazy_chunks or not old._idx_to_rowid:
+            return None
+        overlay = db.load_query_tail_chunk_headers()
+        overlay_ids = {chunk.id for chunk in overlay}
+        suppressed = db.query_tail_suppressed_sessions()
+        old_overlay_ids = {old.chunks[i].id for i, rowid in old._idx_to_rowid.items() if rowid < 0}
+        if not old_overlay_ids <= overlay_ids or not old._suppressed_sessions <= suppressed:
+            return None
+        # old's own tail chunks drop out here too: the check above put every one of their ids in overlay_ids.
+        base = [
+            chunk for chunk in old.chunks
+            if chunk.id not in overlay_ids and chunk.session_id not in suppressed
+        ]
+        index = cls(base + overlay, use_embeddings=False, cache_dir=None, db=db, lazy_chunks=True)
+        index._suppressed_sessions = suppressed
+        return index
+
     @classmethod
     def load(cls, directory: Path, use_embeddings: bool = False) -> TranscriptIndex:
         """Load a saved index from disk.
@@ -4560,19 +5305,28 @@ class TranscriptIndex:
         # Prefer ShardedRecallDB (auto-detects monolithic recall.db or sharded layout)
         from synapt.recall.sharding import is_sharded
         if db_path.exists() or is_sharded(directory):
-            from synapt.recall.storage import _schema_reads_alone, quarantine_recall_db, wait_for_store
+            import time
+
+            from synapt.recall.storage import (
+                LOAD_BUSY_TIMEOUT_S,
+                _schema_reads_alone,
+                quarantine_recall_db,
+                wait_for_store,
+            )
+            # One bound for the whole load: the schema wait and every shard's open share it.
+            t_end = time.monotonic() + LOAD_BUSY_TIMEOUT_S
             # A second pass opens the store another load put in place while this one waited on the quarantine lock.
             for _attempt in range(2):
                 db = None
                 try:
                     if db_path.exists() and _schema_reads_alone(db_path):
                         # Only a main file that reads gets a plain connection: closing one on a damaged file drops its -wal.
-                        wait_for_store(db_path)
+                        wait_for_store(db_path, deadline=t_end)
                     elif db_path.exists() and not is_sharded(directory):
                         # No read-write connection may open on it: sqlite deletes the -wal when it closes one, and
                         # Windows cannot move a file this process holds open.
                         raise sqlite3.DatabaseError("recall.db is not a database")
-                    db = ShardedRecallDB.open(directory)
+                    db = ShardedRecallDB.open(directory, deadline=t_end)
                     chunks = db.load_chunk_headers()
                     return cls(
                         chunks,
@@ -4581,11 +5335,15 @@ class TranscriptIndex:
                         db=db,
                         lazy_chunks=True,
                     )
-                except sqlite3.OperationalError:
+                except sqlite3.OperationalError as exc:
                     # A healthy store raises it too ("database is locked", "disk I/O error"); the file is never touched.
                     if db is not None:
                         with contextlib.suppress(Exception):
                             db.close()
+                    if "locked" in str(exc).lower():
+                        raise sqlite3.OperationalError(
+                            f"database is locked: {db_path} (waited {LOAD_BUSY_TIMEOUT_S:g} s)"
+                        ) from exc
                     raise
                 except sqlite3.DatabaseError as exc:
                     if db is not None:
@@ -4678,8 +5436,7 @@ class TranscriptIndex:
         pattern_lower = pattern.lower()
 
         hits: list[tuple[int, float]] = []
-        for i in range(len(self.chunks)):
-            chunk = self._get_chunk(i)
+        for i, chunk in enumerate(self._materialize_all_chunks()):  # read together, not one query a row
             if date_filter is not None and i not in date_filter:
                 continue
             if not chunk.files_touched:
@@ -4736,17 +5493,14 @@ class TranscriptIndex:
 
         hydrated_by_id: dict[str, TranscriptChunk] = {}
         if self._lazy_chunks and self._db is not None:
-            rowids = []
+            rows: dict[int, int] = {}
             for _, chunks, _, _ in candidates:
                 for chunk in chunks:
                     idx = self._id_to_idx.get(chunk.id)
                     rowid = self._idx_to_rowid.get(idx) if idx is not None else None
                     if rowid is not None:
-                        rowids.append(rowid)
-            hydrated_by_id = {
-                chunk.id: chunk
-                for chunk in self._db.load_chunks_by_rowids(rowids).values()
-            }
+                        rows[rowid] = idx
+            hydrated_by_id = {chunk.id: chunk for chunk in self._load_rows(rows).values()}
         else:
             hydrated_by_id = {
                 chunk.id: chunk
@@ -4793,6 +5547,7 @@ class TranscriptIndex:
         Chunks with a negative ``turn_index`` are excluded: that value is the
         sentinel for synthesized journal content, not conversation.
         """
+        self._materialize_all_chunks(session_id)
         turns = [
             self._get_chunk(self._id_to_idx[header.id])
             for header in self.sessions.get(session_id, [])
@@ -4892,6 +5647,43 @@ _gripspace_cache: dict[str, tuple[Path | None, float]] = {}
 _GRIPSPACE_CACHE_TTL = 60.0  # seconds
 
 
+def _is_gr1_cache_root(home: Path) -> bool:
+    """True when ``home/.grip`` is gr1's machine-level bare-repo cache and not a gr2 workspace.
+
+    gr1 keeps that cache at ``$GRIP_CACHE_DIR`` or ``$HOME/.grip/cache`` (grip
+    src/core/workspace_cache.rs), so at $HOME the ``.grip`` marker is ambiguous. Read as a
+    workspace, every folder under $HOME resolved to $HOME, and with any repo directly under it
+    (``~/.nvm``) the env-bound marker write planted ``$HOME/.synapt/gripspace-root``. A
+    ``.grip`` holding nothing but ``cache`` (dotfiles aside), with no ``grip.toml`` beside it,
+    is the cache; anything else gr2 writes there (a spec, per-desk state) keeps it a workspace.
+    """
+    if (home / "grip.toml").is_file():
+        return False
+    try:
+        names = {p.name for p in (home / ".grip").iterdir() if not p.name.startswith(".")}
+    except OSError:
+        return False
+    return names <= {"cache"}
+
+
+def _has_workspace_grip(folder: Path) -> bool:
+    """True when ``folder/.grip`` marks a workspace, and is not only gr1's machine cache.
+
+    That cache sits in the REAL home folder, which is not always ``Path.home()``: a process whose
+    HOME is redirected (a test, a sandbox) walks up through it from below, took it for a workspace
+    and read and wrote the real store. So a cache-only ``.grip`` is no workspace anywhere, with two
+    exceptions away from HOME: an EMPTY ``.grip`` still counts, and so does one beside a
+    ``.gitgrip``, because gr1 once kept its cache inside each workspace.
+    """
+    if not (folder / ".grip").is_dir():
+        return False
+    if not _is_gr1_cache_root(folder):
+        return True
+    if folder.resolve() == Path.home().resolve():
+        return False
+    return not (folder / ".grip" / "cache").is_dir() or (folder / ".gitgrip").is_dir()
+
+
 def _find_gripspace_root(path: Path) -> Path | None:
     """Walk up from *path* to find the gr1 or gr2 workspace root.
 
@@ -4987,7 +5779,7 @@ def _find_gripspace_root(path: Path) -> Path | None:
         # membership claim entirely: the directory resolves to itself, its
         # data lands where no other surface in that workspace looks, and
         # nothing anywhere reports a problem.
-        if (current / ".grip").is_dir():
+        if _has_workspace_grip(current):
             _gripspace_cache[cache_key] = (current, time.monotonic())
             return current
         # Don't walk above $HOME
@@ -5030,6 +5822,96 @@ def _is_initialized_store(recall_dir: Path) -> bool:
     return False
 
 
+BEFORE_IMPORT_PREFIX = "recall.before-import-"
+INCOMING_PREFIX = "recall.incoming-"
+INDEX_BEFORE_PREFIX = "index.before-merge-"
+INDEX_INCOMING_PREFIX = "index.incoming-"
+
+
+def _by_stamp(folder: Path, prefix: str) -> dict[str, Path]:
+    """The folders in *folder* whose name starts with *prefix*, keyed by the stamp after it."""
+    return {p.name[len(prefix):]: p for p in sorted(folder.glob(prefix + "*")) if p.is_dir()}
+
+
+def _import_leftovers(store: Path) -> tuple[dict[str, Path], dict[str, Path]]:
+    """The earlier stores and the incoming copies beside *store*, each keyed by the stamp in its name."""
+    return _by_stamp(store.parent, BEFORE_IMPORT_PREFIX), _by_stamp(store.parent, INCOMING_PREFIX)
+
+
+def _import_stopped_midway(store: Path) -> bool:
+    """True when *store* is missing and an earlier store sits beside an incoming copy."""
+    if store.exists():
+        return False
+    before, incoming = _import_leftovers(store)
+    return bool(before and incoming)
+
+
+def _repair_stopped_import(store: Path) -> None:
+    """Put the earlier store back when a replace import stopped between its two renames.
+
+    Only a pair with one stamp says so. An earlier store alone is a finished import whose new store was removed
+    later, maybe on purpose, so it is left where it is. Anything else is refused, never answered with an empty store.
+    """
+    before, incoming = _import_leftovers(store)
+    if not before or not incoming:
+        return
+    pairs = before.keys() & incoming.keys()
+    if len(pairs) != 1:
+        raise ValueError(
+            f"No recall store at {store}. Earlier stores: {', '.join(map(str, before.values()))}. "
+            f"Unfinished imports: {', '.join(map(str, incoming.values()))}. Nothing was changed. "
+            f"To go back to an earlier store, rename it to {store}. To start empty, move all of these away."
+        )
+    stamp = pairs.pop()
+    kept = before[stamp]
+    try:
+        kept.rename(store)
+    except OSError:
+        if not store.exists():
+            raise
+        return  # another process put it back first
+    print(f"synapt: an import stopped before it finished. Your earlier store is back at {store}. "
+          f"What the import had copied is at {incoming[stamp]}. You can delete it.", file=sys.stderr)
+
+
+def repair_stopped_merge(store: Path) -> None:
+    """Put the earlier index back when a merge stopped between its two renames, and remove what a stop left behind.
+
+    Call it with the build lock of *store* held. An earlier index and an incoming copy with one stamp say that the
+    second rename never came. An earlier index alone is left from a finished swap.
+    """
+    index = store / "index"
+    before, incoming = _by_stamp(store, INDEX_BEFORE_PREFIX), _by_stamp(store, INDEX_INCOMING_PREFIX)
+    for stamp in sorted(before.keys() & incoming.keys()):
+        made = ""
+        if index.exists():  # a program made a new one in the gap; keep it, out of the way
+            aside = store / f"index.made-during-merge-{stamp}"
+            index.rename(aside)
+            made = f" A program had made a new index in between; it is kept at {aside}."
+        before.pop(stamp).rename(index)
+        print(f"synapt: an import stopped before it finished. Your earlier index is back at {index}.{made} "
+              "Run the same import again to finish it.", file=sys.stderr)
+    # A copy that never came into place is not needed: the same import makes it again. An earlier index goes only when
+    # there is one in use.
+    for left in (*incoming.values(), *(before.values() if index.exists() else ())):
+        shutil.rmtree(left, ignore_errors=True)
+
+
+def _repair_missing_index(store: Path) -> None:
+    """Repair a stopped merge in *store*, whose index is missing. Does nothing while a merge or a build still runs."""
+    if not _by_stamp(store, INDEX_BEFORE_PREFIX):
+        return
+    from synapt.recall.cli import _acquire_build_lock, _release_build_lock
+
+    lock = _acquire_build_lock(store, timeout=0)
+    if lock is None:
+        return
+    try:
+        repair_stopped_merge(store)
+    finally:
+        _release_build_lock(lock)
+
+
 def _nearest_existing_store_root(path: Path, stop_at: Path | None = None) -> Path | None:
     """Walk up from *path* and return the NEAREST ancestor (including
     *path* itself) that already has an initialized ``.synapt/recall``
@@ -5066,7 +5948,8 @@ def _nearest_existing_store_root(path: Path, stop_at: Path | None = None) -> Pat
     limit = stop_at.resolve() if stop_at is not None else home
     current = path.resolve()
     while True:
-        if _is_initialized_store(current / ".synapt" / "recall"):
+        store = current / ".synapt" / "recall"
+        if _is_initialized_store(store) or _import_stopped_midway(store):
             return current
         if current == limit or current == home or current == current.parent:
             return None
@@ -5113,20 +5996,118 @@ def _resolve_griptree_parent(griptree_path: Path) -> Path | None:
     return None
 
 
+# Claude Code cuts a longer project folder name here and adds a hash.
+_CLAUDE_NAME_LIMIT = 200
+
+
 def project_slug(project_dir: Path | None = None) -> str:
     """Convert a project path to Claude Code's directory slug format.
 
     Claude Code stores per-project data at ~/.claude/projects/<slug>/
-    where the slug is the absolute path with path separators replaced by
-    ``-``. Windows drive separators are normalized as path separators too.
+    where the slug is the absolute path with every character that is no
+    ASCII letter or digit replaced by ``-``: separators, spaces, dots and
+    underscores alike. A name longer than 200 is cut there and ends in ``-``
+    and a short hash of the path.
 
     Examples:
         /Users/me/Development/synapse → -Users-me-Development-synapse
+        /Users/me/my app/web_ui.v2 → -Users-me-my-app-web-ui-v2
         C:\\Code\\fp-loom → C--Code-fp-loom
     """
     p = (project_dir or Path.cwd()).resolve()
-    # Normalize Windows separators before deriving Claude Code's slug.
+    # Counted as JavaScript counts: a character beyond the 16-bit range is two.
+    raw = str(p).encode("utf-16-le", "surrogatepass")
+    units = [raw[i] | raw[i + 1] << 8 for i in range(0, len(raw), 2)]
+    name = "".join(chr(u) if u < 128 and chr(u).isalnum() else "-" for u in units)
+    if len(name) <= _CLAUDE_NAME_LIMIT:
+        return name
+    number = 0
+    for unit in units:
+        number = (number * 31 + unit) & 0xFFFFFFFF
+    number = min(number, 0x100000000 - number)  # the size of a signed 32-bit number
+    ending = ""
+    while number or not ending:
+        number, digit = divmod(number, 36)
+        ending = "0123456789abcdefghijklmnopqrstuvwxyz"[digit] + ending
+    return f"{name[:_CLAUDE_NAME_LIMIT]}-{ending}"
+
+
+def separator_slug(project_dir: Path | None = None) -> str:
+    """The path with only its separators replaced by ``-``, the name recall itself has always given a project.
+
+    It still names what recall wrote under it, and it is a second place to look for a project's transcripts.
+    """
+    p = (project_dir or Path.cwd()).resolve()
     return str(p).replace("\\", "/").replace(":", "/").replace("/", "-")
+
+
+def _first_cwd(transcript: Path) -> str | None:
+    """The directory a Claude Code session was started in, or None when its first lines do not say."""
+    try:
+        with open(transcript, encoding="utf-8", errors="replace") as f:
+            for line in itertools.islice(f, 50):
+                if '"cwd"' not in line:
+                    continue
+                try:
+                    cwd = json.loads(line).get("cwd")
+                except (ValueError, AttributeError, RecursionError):
+                    continue
+                if isinstance(cwd, str) and cwd:
+                    return cwd
+    except OSError:
+        pass
+    return None
+
+
+def _same_directory(cwd: str, project: Path) -> bool:
+    """The disk decides: another case, or an accent stored apart, can still be the same directory."""
+    try:
+        return os.path.samefile(cwd, project)
+    except (OSError, ValueError):
+        return os.path.normcase(Path(cwd).resolve()) == os.path.normcase(project.resolve())
+
+
+def _is_another_project(folder: Path, project: Path) -> bool:
+    """True when the sessions in *folder* that name a directory all name another one than *project*.
+
+    ``my_app`` and ``my-app`` share one Claude Code folder. One that names none, or holds both, is taken.
+    """
+    seen = False
+    for transcript in folder.glob("*.jsonl"):
+        cwd = _first_cwd(transcript)
+        if cwd is None:
+            continue  # it says nothing, so it does not outweigh the ones that do
+        if _same_directory(cwd, project):
+            return False
+        seen = True
+    return seen
+
+
+def _holds_a_session_of(folder: Path, project: Path) -> bool:
+    """True when a session in *folder* says that it was started in *project*."""
+    cwds = (_first_cwd(transcript) for transcript in folder.glob("*.jsonl"))
+    return any(cwd is not None and _same_directory(cwd, project) for cwd in cwds)
+
+
+def claude_project_folders(project_dir: Path | None = None) -> list[Path]:
+    """Every folder in which Claude Code may keep *project_dir*, existing or not, configured root first."""
+    project = (project_dir or Path.cwd()).resolve()
+    name, other = project_slug(project), separator_slug(project)
+    found: list[Path] = []
+    for root in claude_projects_roots(relative_to=project_dir or Path.cwd()):
+        if name == other or not _is_another_project(root / name, project):
+            found.append(root / name)
+        if len(name) > _CLAUDE_NAME_LIMIT:
+            # An earlier Claude Code ended a cut name in another way. Other
+            # projects share the first part, so a session has to say it is ours.
+            start = name[: _CLAUDE_NAME_LIMIT + 1]
+            found.extend(
+                folder for folder in sorted(root.glob(f"{start}*"))
+                if folder.name != name and _holds_a_session_of(folder, project)
+            )
+        elif name != other:
+            found.append(root / other)
+    return found
 
 
 def _worktree_name(project_dir: Path | None = None) -> str:
@@ -5177,7 +6158,7 @@ def _worktree_name(project_dir: Path | None = None) -> str:
         home = Path.home().resolve()
         candidate = current
         while candidate != candidate.parent:
-            if (candidate / ".grip").is_dir():
+            if _has_workspace_grip(candidate):
                 return candidate.name
             if candidate == home:
                 break
@@ -5517,7 +6498,7 @@ def _is_gripspace_root_marker_dir(path: Path) -> bool:
     which coordinate the marker names rather than correctly reporting the
     recorded one as gone).
     """
-    return (path / ".gitgrip").is_dir() or (path / ".grip").is_dir()
+    return (path / ".gitgrip").is_dir() or _has_workspace_grip(path)
 
 
 def _read_shared_gripspace_root_marker() -> tuple[Path | None, Path | None]:
@@ -5652,6 +6633,46 @@ def describe_root_source(project_dir: Path | None = None) -> str:
     return _resolve_root_and_source(project_dir)[1]
 
 
+def _root_around(root: Path, *, nearest_store: bool) -> Path | None:
+    """The root whose store recall uses from *root*, or None when nothing around it says so."""
+    # Priority 1: git worktree → resolve to main worktree root
+    main_root = _git_main_worktree_root(root)
+    boundary = main_root
+
+    # Priority 2: GitGrip gripspace → resolve to gripspace root
+    # If CWD (or resolved root) is inside a gripspace, prefer the
+    # gripspace root so all constituent repos share one recall index.
+    grip_root = _find_gripspace_root(boundary if boundary is not None else root)
+    if grip_root is not None:
+        boundary = grip_root
+
+    # Priority 0c (ambient only): an already-initialized store nested
+    # strictly between `root` and `boundary` (inclusive of both ends)
+    # wins over the boundary -- it is the more specific, already-
+    # established coordinate, and the walk-up must not skip past it to
+    # an enclosing desk's root. Bounded at `boundary` on purpose: a
+    # store existing further out, between the boundary and $HOME, is
+    # not nested under this project and must never hijack resolution --
+    # see _nearest_existing_store_root's docstring for the leaked-store
+    # incident that made this bound load-bearing rather than cosmetic.
+    # Skipped when project_data_dir was passed a project_dir: a deliberate
+    # root is the caller's own choice, same as its env-override suppression.
+    nearest_store_root = (
+        _nearest_existing_store_root(
+            root, stop_at=boundary if boundary is not None else root
+        )
+        if nearest_store
+        else None
+    )
+    return nearest_store_root if nearest_store_root is not None else boundary
+
+
+def store_used_from(folder: Path) -> Path:
+    """The store recall uses when run in *folder* with no root set. Only looks; nothing is made or moved."""
+    folder = folder.resolve()
+    return (_root_around(folder, nearest_store=True) or folder) / ".synapt" / "recall"
+
+
 def project_data_dir(project_dir: Path | None = None) -> Path:
     """Return the root synapt recall data directory.
 
@@ -5696,40 +6717,9 @@ def project_data_dir(project_dir: Path | None = None) -> Path:
     else:
         root = (project_dir or Path.cwd()).resolve()
 
-        # Priority 1: git worktree → resolve to main worktree root
-        main_root = _git_main_worktree_root(root)
-        boundary = main_root
-
-        # Priority 2: GitGrip gripspace → resolve to gripspace root
-        # If CWD (or resolved root) is inside a gripspace, prefer the
-        # gripspace root so all constituent repos share one recall index.
-        grip_root = _find_gripspace_root(boundary if boundary is not None else root)
-        if grip_root is not None:
-            boundary = grip_root
-
-        # Priority 0c (ambient only): an already-initialized store nested
-        # strictly between `root` and `boundary` (inclusive of both ends)
-        # wins over the boundary -- it is the more specific, already-
-        # established coordinate, and the walk-up must not skip past it to
-        # an enclosing desk's root. Bounded at `boundary` on purpose: a
-        # store existing further out, between the boundary and $HOME, is
-        # not nested under this project and must never hijack resolution --
-        # see _nearest_existing_store_root's docstring for the leaked-store
-        # incident that made this bound load-bearing rather than cosmetic.
-        # Skipped when project_dir was explicitly passed: a deliberate root
-        # is the caller's own choice, same as the env-override suppression
-        # above.
-        nearest_store_root = (
-            _nearest_existing_store_root(
-                root, stop_at=boundary if boundary is not None else root
-            )
-            if project_dir is None
-            else None
-        )
-        if nearest_store_root is not None:
-            root = nearest_store_root
-        elif boundary is not None:
-            root = boundary
+        around = _root_around(root, nearest_store=project_dir is None)
+        if around is not None:
+            root = around
         elif project_dir is None and root == Path.home().resolve():
             # AMBIENT inference (no project_dir passed) that falls all the way to
             # $HOME — a store sitting above every project on the machine — is
@@ -5745,12 +6735,26 @@ def project_data_dir(project_dir: Path | None = None) -> Path:
                 "spawn) or SYNAPT_RECALL_ROOT, or run from inside the workspace."
             )
 
+    return store_at_root(root)
+
+
+def store_at_root(root: Path) -> Path:
+    """The store inside *root* itself, for a root that is already worked out.
+
+    Never walks up, so a plain folder inside a workspace or a checkout keeps its own store. Moves a store from its
+    two older places when the new one does not exist.
+    """
     new_dir = root / ".synapt" / "recall"
 
     # Guarded before the legacy-migration tail below, which renames real
     # directories on disk. A consumer may install a policy that refuses a
     # resolved data root; with none installed this is a no-op.
     _guard_data_root("project_data_dir", new_dir)
+
+    if not new_dir.exists():
+        _repair_stopped_import(new_dir)
+    elif not (new_dir / "index").exists():
+        _repair_missing_index(new_dir)
 
     if not new_dir.exists():
         # Tier 1: .synapse/recall/ (intermediate rename era)
@@ -5892,13 +6896,7 @@ def project_transcript_dirs_any_root(project_dir: Path | None = None) -> list[Pa
     """Every Claude Code transcript directory for one project, across the roots of
     ``claude_projects_roots``, configured root first. Only directories holding a
     transcript are returned."""
-    slug = project_slug(project_dir)
-    found: list[Path] = []
-    for root in claude_projects_roots(relative_to=project_dir or Path.cwd()):
-        d = root / slug
-        if d.is_dir() and any(d.glob("*.jsonl")):
-            found.append(d)
-    return found
+    return [d for d in claude_project_folders(project_dir) if d.is_dir() and any(d.glob("*.jsonl"))]
 
 
 def project_transcript_dir(project_dir: Path | None = None) -> Path | None:
@@ -5928,17 +6926,14 @@ def project_transcript_dirs(project_dir: Path | None = None) -> list[Path]:
     """
     actual_dir = (project_dir or Path.cwd()).resolve()
     dirs: list[Path] = []
-    seen_slugs: set[str] = set()
+    seen: set[Path] = set()
 
     def _maybe_add_transcript_dir(path: Path) -> None:
-        slug = project_slug(path)
-        if slug in seen_slugs:
+        if path.resolve() in seen:
             return
-        seen_slugs.add(slug)
-        for root in claude_projects_roots(relative_to=path):
-            transcript_dir = root / slug
-            if transcript_dir.is_dir() and any(transcript_dir.glob("*.jsonl")):
-                dirs.append(transcript_dir)
+        seen.add(path.resolve())
+        # Two projects can share a folder: it is added once.
+        dirs.extend(d for d in project_transcript_dirs_any_root(path) if d not in dirs)
 
     # Always include the actual CWD's transcript dir
     _maybe_add_transcript_dir(actual_dir)
@@ -6045,7 +7040,7 @@ def _journal_entry_to_chunk(entry, scrub_text) -> TranscriptChunk:
         turn_index=-1,
         user_text=user_text,
         assistant_text=assistant_text,
-        files_touched=list(entry.files_modified),
+        files_touched=[scrub_text(f) for f in entry.files_modified],
         # Journal entries are session-bound display metadata. The journal
         # schema does not carry source-authored stable agent identity, so the
         # ambient runtime must not turn them into session-routing evidence.
@@ -6368,6 +7363,7 @@ def build_index(
                         pass
                 print(f"[synapt] Re-parsed: {len(all_chunks)} chunks (sub-chunking disabled)")
 
+    settle_turn_names(all_chunks, {})  # the full build settles them again, against the store
     result = TranscriptIndex(all_chunks, use_embeddings=use_embeddings, cache_dir=cache_dir, db=db)
     result.skipped_oversize = skipped_oversize
     result.config_warnings = config_warnings

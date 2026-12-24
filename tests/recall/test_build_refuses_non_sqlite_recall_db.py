@@ -51,7 +51,9 @@ def _listing(index_dir: Path):
 def _cmd_build(store):
     args = argparse.Namespace(source=[str(store["source"])], hf=None, chatgpt_archive=None,
                               no_embeddings=True, incremental=False)
-    with mock.patch("synapt.recall.cli.Path.cwd", return_value=store["project"]):
+    # no provider, whatever the host has installed: these rows are about the refusal, not about embeddings
+    with mock.patch("synapt.recall.embeddings.get_embedding_provider", return_value=None), \
+            mock.patch("synapt.recall.cli.Path.cwd", return_value=store["project"]):
         cli.cmd_build(args)
 
 
@@ -145,7 +147,10 @@ def test_with_embeddings_on_the_keyword_only_line_prints_then_the_refusal(corrup
     # The embedding check before the build reads the corrupt store as having none; the build's own open then refuses.
     args = argparse.Namespace(source=[str(corrupt_store["source"])], hf=None, chatgpt_archive=None,
                               no_embeddings=False, incremental=False)
-    with mock.patch("synapt.recall.cli.Path.cwd", return_value=corrupt_store["project"]):
+    # No provider resolves here: with one, the line is the building line, and whether one resolves
+    # depends on the machine, so the row fixes it.
+    with mock.patch("synapt.recall.embeddings.get_embedding_provider", return_value=None), \
+            mock.patch("synapt.recall.cli.Path.cwd", return_value=corrupt_store["project"]):
         with pytest.raises(SystemExit) as exc:
             cli.cmd_build(args)
     assert exc.value.code == 2

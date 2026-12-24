@@ -1054,6 +1054,37 @@ CREATE TABLE IF NOT EXISTS mentions (
 
 CREATE INDEX IF NOT EXISTS idx_mentions_mentioned ON mentions(mentioned);
 
+-- Which posts name an id (a post id or a dotted key), so a lookup does not
+-- scan every room. excerpt is the body's first 80 characters, for display.
+CREATE TABLE IF NOT EXISTS id_refs (
+    token TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    from_agent TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    excerpt TEXT NOT NULL DEFAULT '',
+    UNIQUE (token, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_id_refs_token_ts ON id_refs(token, timestamp);
+
+-- How far into each room's log id_refs has read. It only moves forward over
+-- lines it indexed, so a gap between it and the file's end reads as behind.
+CREATE TABLE IF NOT EXISTS id_refs_cursor (
+    channel TEXT PRIMARY KEY,
+    byte_offset INTEGER NOT NULL,
+    last_message_id TEXT NOT NULL DEFAULT ''
+);
+
+-- Complete log lines the id index could not parse and moved past, one row
+-- per line, so a reader can say a line was skipped instead of hiding it.
+CREATE TABLE IF NOT EXISTS id_refs_skips (
+    channel TEXT NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    skipped_at TEXT NOT NULL,
+    UNIQUE (channel, byte_offset)
+);
+
 CREATE TABLE IF NOT EXISTS wake_requests (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     target TEXT NOT NULL,
@@ -1089,6 +1120,16 @@ CREATE TABLE IF NOT EXISTS unread_flags (
     dirty INTEGER DEFAULT 0,
     last_cleared_at TEXT,
     PRIMARY KEY (agent_id, channel)
+);
+
+-- What a read showed in full while it left the read mark where it was, because
+-- it hid another unread message. check_directives leaves these out; the rows of
+-- a channel go when its mark moves.
+CREATE TABLE IF NOT EXISTS shown_unread (
+    agent_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (agent_id, channel, message_id)
 );
 
 -- tracked privately: a post knows only the session's own id (s_<griptree:datadir:ppid>,
@@ -1541,6 +1582,347 @@ def _emit_message_wakes(msg: ChannelMessage, project_dir: Path | None = None) ->
         conn.close()
 
 
+# Ids a post can name: post ids, dotted numeric keys and short dotted keys.
+# Matched whole, so 1.234567 never matches inside 1.23456789.
+_ID_TOKEN_RE = re.compile(
+    r"(?<![\w.])(?:m_[0-9a-f]{8}|[0-9]\.[0-9]{5,}|c[0-9]{1,3}\.[0-9]{2,4})(?!\w|\.\w)"
+)
+
+# A room whose index cursor trails its log by more than this many bytes reads
+# as unknown ("?"); a smaller gap is read from the log in memory.
+BEHIND_BOUND = 65_536
+
+_EXCERPT_CHARS = 80
+
+
+def _id_tokens(body: str) -> list[str]:
+    """Return the distinct ids named in *body*, in order of first use."""
+    return list(dict.fromkeys(m.group(0) for m in _ID_TOKEN_RE.finditer(body or "")))
+
+
+def _id_ref_rows(d: dict, channel: str) -> list[tuple]:
+    """id_refs rows for one log record (the dict form of a message)."""
+    body = d.get("body") or ""
+    return [
+        (tok, d.get("id", ""), channel, d.get("from", ""), d.get("timestamp", ""),
+         body[:_EXCERPT_CHARS])
+        for tok in _id_tokens(body)
+    ]
+
+
+def _insert_id_refs(conn: sqlite3.Connection, rows: list[tuple]) -> None:
+    conn.executemany(
+        "INSERT OR IGNORE INTO id_refs "
+        "(token, message_id, channel, from_agent, timestamp, excerpt) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+
+
+def _read_id_cursor(conn: sqlite3.Connection, channel: str) -> int | None:
+    row = conn.execute(
+        "SELECT byte_offset FROM id_refs_cursor WHERE channel = ?", (channel,)
+    ).fetchone()
+    return row[0] if row is not None else None
+
+
+def _move_id_cursor(
+    conn: sqlite3.Connection, channel: str, stored: int | None, new_offset: int,
+    message_id: str,
+) -> bool:
+    """Move *channel*'s cursor from *stored* to *new_offset*; False if it is not at *stored*.
+
+    *stored* is the offset read in this transaction (None: no cursor row).
+    The update is conditional on it, so a cursor another writer moved is
+    never written over.
+    """
+    if stored is None:
+        cur = conn.execute(
+            "INSERT INTO id_refs_cursor (channel, byte_offset, last_message_id) "
+            "VALUES (?, ?, ?) ON CONFLICT(channel) DO NOTHING",
+            (channel, new_offset, message_id),
+        )
+    else:
+        cur = conn.execute(
+            "UPDATE id_refs_cursor SET byte_offset = ?, last_message_id = ? "
+            "WHERE channel = ? AND byte_offset = ?",
+            (new_offset, message_id, channel, stored),
+        )
+    return cur.rowcount == 1
+
+
+def _parse_log_lines(data: bytes, offset: int) -> tuple[list[dict], list[int], int]:
+    """Parse the complete lines of *data*, read from *offset* of a log.
+
+    Returns the records, the log offsets of the complete lines that did not
+    parse (skipped) and the end of the last complete line. A last line with
+    no newline is not read: a writer may still be writing it.
+    """
+    cut = data.rfind(b"\n") + 1
+    records: list[dict] = []
+    skipped: list[int] = []
+    pos = 0
+    for line in data[:cut].splitlines(keepends=True):
+        try:
+            d = json.loads(line)
+        except (ValueError, UnicodeDecodeError):
+            d = None
+        if isinstance(d, dict):
+            records.append(d)
+        else:
+            skipped.append(offset + pos)
+        pos += len(line)
+    return records, skipped, offset + cut
+
+
+def _record_id_skips(conn: sqlite3.Connection, channel: str, offsets: list[int]) -> None:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn.executemany(
+        "INSERT OR IGNORE INTO id_refs_skips (channel, byte_offset, skipped_at) "
+        "VALUES (?, ?, ?)",
+        [(channel, off, now) for off in offsets],
+    )
+
+
+def id_refs_skip_counts(conn: sqlite3.Connection) -> dict[str, list[str]]:
+    """Each room's skip times, from id_refs_skips, DM rooms left out; an index without the table has none."""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "id_refs_skips" not in tables:
+        return {}
+    skips: dict[str, list[str]] = {}
+    for room, at in conn.execute("SELECT channel, skipped_at FROM id_refs_skips"):
+        if is_dm_channel(room):
+            continue  # a DM's name holds its two participants; never print it
+        skips.setdefault(room, []).append(at)
+    return skips
+
+
+def _fill_gap(
+    path: Path, stored: int, start: int,
+) -> tuple[list[dict], int, str, list[int]]:
+    """Parse the lines of *path* in [stored, start).
+
+    Returns the records, how far the cursor may go, the id of the last
+    record before that point and the offsets of the lines skipped.
+
+    Only whole lines are read. A complete line that does not parse is
+    skipped and the cursor may go past it; a last line with no newline
+    stops the cursor before it.
+    """
+    with open(path, "rb") as f:
+        f.seek(stored)
+        data = f.read(start - stored)
+    records, skipped, reach = _parse_log_lines(data, stored)
+    reach_id = records[-1].get("id", "") if records else ""
+    return records, reach, reach_id, skipped
+
+
+def _index_appended_line(
+    msg: ChannelMessage,
+    path: Path,
+    start: int,
+    end: int,
+    project_dir: Path | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> Exception | None:
+    """Index the ids of the line just written at [start, end) of *path*.
+
+    The cursor read, the read of any gap before *start*, the tokens and the
+    cursor move are one write transaction. A gap of at most BEHIND_BOUND
+    bytes (lines another writer did not index) is indexed here too, and the
+    cursor moves over it only as far as its lines parsed. The cursor only
+    moves forward. An error is returned, not raised: the line is already in
+    the log, and the cursor left behind it makes the room read behind.
+    """
+    owns_conn = conn is None
+    try:
+        if owns_conn:
+            conn = _open_db(project_dir)
+        try:
+            try:
+                if conn.in_transaction:
+                    # take the write lock before the cursor is read
+                    conn.execute("UPDATE id_refs_cursor SET byte_offset = byte_offset "
+                                 "WHERE channel = ?", (msg.channel,))
+                else:
+                    conn.execute("BEGIN IMMEDIATE")
+                stored = _read_id_cursor(conn, msg.channel)
+                at = stored or 0
+                rows = _id_ref_rows(msg.to_dict(), msg.channel)
+                new_offset, last_id = None, msg.id
+                if at == start:
+                    new_offset = end
+                elif at < start and start - at <= BEHIND_BOUND:
+                    records, reach, reach_id, skipped = _fill_gap(path, at, start)
+                    rows = [r for d in records for r in _id_ref_rows(d, msg.channel)] + rows
+                    _record_id_skips(conn, msg.channel, skipped)
+                    if reach == start:
+                        new_offset = end
+                    elif reach > at:
+                        new_offset, last_id = reach, reach_id
+                _insert_id_refs(conn, rows)
+                if new_offset is not None:
+                    _move_id_cursor(conn, msg.channel, stored, new_offset, last_id)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            if owns_conn:
+                conn.close()
+    except Exception as exc:
+        return exc
+    return None
+
+
+def _read_log_records(path: Path, offset: int, size: int) -> tuple[list[dict], int]:
+    """Parse the complete lines of *path* in [offset, size); return them and the end of the last."""
+    if size <= offset:
+        return [], offset
+    records, _, stop = _read_log_lines(path, offset, size)
+    return records, stop
+
+
+def _read_log_lines(path: Path, offset: int, size: int) -> tuple[list[dict], list[int], int]:
+    """_parse_log_lines over [offset, size) of *path*."""
+    if size <= offset:
+        return [], [], offset
+    with open(path, "rb") as f:
+        f.seek(offset)
+        data = f.read(size - offset)
+    return _parse_log_lines(data, offset)
+
+
+def _indexed_rooms(project_dir: Path | None = None) -> list[tuple[str, Path]]:
+    return [(room, _channel_path(room, project_dir))
+            for room in channel_list_channels(project_dir)]
+
+
+def id_refs_catch_up(project_dir: Path | None = None) -> dict[str, int]:
+    """Index every room's log from its cursor to its end; return bytes read per room.
+
+    This writes (and creates the store if needed). It is run on request,
+    never by a read.
+    """
+    read: dict[str, int] = {}
+    conn = _open_db(project_dir)
+    try:
+        for room, path in _indexed_rooms(project_dir):
+            if not path.exists():
+                continue
+            # the log is read and parsed before the write lock is taken
+            stored = _read_id_cursor(conn, room)
+            cursor = stored or 0
+            size = path.stat().st_size
+            start = cursor if cursor <= size else 0  # a rewritten log is read again
+            records, skipped, stop = _read_log_lines(path, start, size)
+            rows = [r for d in records for r in _id_ref_rows(d, room)]
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if cursor > size and _read_id_cursor(conn, room) == stored:
+                    # the old skips name offsets of a log that is gone; a writer that
+                    # moved the cursor since the parse has already cleared them
+                    conn.execute("DELETE FROM id_refs_skips WHERE channel = ?", (room,))
+                _insert_id_refs(conn, rows)
+                _record_id_skips(conn, room, skipped)
+                last_id = records[-1].get("id", "") if records else ""
+                if stop != cursor:
+                    _move_id_cursor(conn, room, stored, stop, last_id)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            read[room] = stop - start
+    finally:
+        conn.close()
+    return read
+
+
+class IdIndexUnknown(Exception):
+    """The id index cannot answer; the message says why."""
+
+
+def open_id_index_ro(
+    project_dir: Path | None = None,
+) -> tuple[sqlite3.Connection, list[tuple]]:
+    """Open the id index read-only and read each room's unindexed gap once.
+
+    Returns the connection and the id_refs rows of the log lines past each
+    room's cursor (a gap of at most BEHIND_BOUND bytes, read in memory).
+    Nothing is created. Raises IdIndexUnknown when the index cannot answer.
+    The caller closes the connection.
+    """
+    db_path = _db_path(project_dir)
+    if not db_path.exists():
+        raise IdIndexUnknown("index absent")
+    try:
+        conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error as exc:
+        raise IdIndexUnknown(f"store not readable: {exc}") from None
+    try:
+        try:
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        except sqlite3.Error as exc:
+            raise IdIndexUnknown(f"store not readable: {exc}") from None
+        if not {"id_refs", "id_refs_cursor"} <= tables:
+            raise IdIndexUnknown("index absent")
+        cursors = dict(conn.execute("SELECT channel, byte_offset FROM id_refs_cursor"))
+        gap_rows: list[tuple] = []
+        for room, path in _indexed_rooms(project_dir):
+            size = path.stat().st_size if path.exists() else 0
+            cursor = cursors.get(room, 0)
+            if cursor > size:
+                raise IdIndexUnknown(f"{room} log is shorter than its index")
+            if size - cursor > BEHIND_BOUND:
+                raise IdIndexUnknown(f"{room} behind by {size - cursor} bytes")
+            records, _ = _read_log_records(path, cursor, size)
+            gap_rows.extend(r for d in records for r in _id_ref_rows(d, room))
+    except BaseException:
+        conn.close()
+        raise
+    return conn, gap_rows
+
+
+def channel_latest(
+    token: str, n: int = 3, project_dir: Path | None = None,
+) -> dict:
+    """The newest *n* posts naming *token* across rooms, read from the id index.
+
+    Read-only: the store is opened mode=ro and nothing is created. Returns
+    ``{"posts": [...], "unknown": None}`` or, when the index cannot answer,
+    ``{"posts": [], "unknown": "<why>"}``. A room behind by at most
+    BEHIND_BOUND bytes has its gap read from the log in memory.
+    """
+    try:
+        conn, gap_rows = open_id_index_ro(project_dir)
+    except IdIndexUnknown as exc:
+        return {"posts": [], "unknown": str(exc)}
+    try:
+        found: dict[str, dict] = {}
+        for row in gap_rows:
+            if row[0] == token:
+                found[row[1]] = {"message_id": row[1], "channel": row[2],
+                                 "from": row[3], "timestamp": row[4], "excerpt": row[5]}
+        for mid, room, agent, ts, excerpt in conn.execute(
+            "SELECT message_id, channel, from_agent, timestamp, excerpt FROM id_refs "
+            "WHERE token = ?",
+            (token,),
+        ):
+            if is_dm_channel(room):
+                continue
+            found.setdefault(mid, {"message_id": mid, "channel": room, "from": agent,
+                                   "timestamp": ts, "excerpt": excerpt})
+        skipped = {room: len(at) for room, at in id_refs_skip_counts(conn).items()}
+    finally:
+        conn.close()
+    posts = sorted(found.values(), key=lambda p: p["timestamp"], reverse=True)[:n]
+    result = {"posts": posts, "unknown": None}
+    if skipped:
+        result["skipped"] = skipped
+    return result
+
+
 def _append_message(
     msg: ChannelMessage,
     project_dir: Path | None = None,
@@ -1579,14 +1961,35 @@ def _append_message(
     from synapt.recall._filelock import lock_exclusive
     with open(path, "a", encoding="utf-8") as f:
         lock_exclusive(f)
+        # Offsets are taken under the lock: another writer may have appended
+        # between open() and the lock.
+        f.seek(0, os.SEEK_END)
+        start = f.tell()
+        # A writer killed mid-line left no newline: end its line first, or
+        # this post would join it and no reader could parse either.
+        with open(path, "rb") as tail:
+            tail.seek(max(start - 1, 0))
+            last = tail.read(1)
+        if start and last != b"\n":
+            f.write("\n")
+            f.flush()
+            start = f.tell()
         f.write(json.dumps(msg.to_dict()) + "\n")
         f.flush()
+        end = f.tell()
+    # The id index is part of the post, not a hook: its error is returned.
+    # It holds this project's logs only: a post written to another project's
+    # log (channels_dir) is not indexed, or that log's offsets would move the
+    # local cursor. Paths are compared resolved, since the store may be
+    # reached through a symlink.
+    state_error = None
+    if path.resolve() == _channel_path(msg.channel, project_dir).resolve():
+        state_error = _index_appended_line(msg, path, start, end, project_dir, conn=conn)
     # Set dirty flag for all other members of this channel (OSS substrate)
     try:
         _set_dirty_flags(msg.channel, msg.from_agent, project_dir, conn=conn)
-        state_error = None
     except Exception as exc:
-        state_error = exc
+        state_error = state_error or exc
     # Fire registered hooks (mention storage, wake emission, etc.)
     for hook in _message_posted_hooks:
         try:
@@ -2321,6 +2724,63 @@ def channel_post(
     return result
 
 
+# Lines the room writes about itself; a read that leaves one out hid no message.
+_ROOM_EVENT_TYPES = frozenset({"join", "leave", "claim", "unclaim"})
+
+
+def _set_unread_flag(conn: sqlite3.Connection, aid: str, channel: str, *, dirty: bool) -> None:
+    if dirty:
+        conn.execute(
+            "UPDATE unread_flags SET dirty = 1 WHERE agent_id = ? AND channel = ?",
+            (aid, channel),
+        )
+    else:
+        conn.execute(
+            "UPDATE unread_flags SET dirty = 0, last_cleared_at = ? "
+            "WHERE agent_id = ? AND channel = ?",
+            (_now_iso(), aid, channel),
+        )
+
+
+def _advance_read_mark(
+    aid: str,
+    channel: str,
+    log: list[ChannelMessage],
+    now: str,
+    project_dir: Path | None = None,
+) -> None:
+    """Move the read mark to the newest message in ``log``.
+
+    Never past ``now`` (a post dated ahead must not hide later ones) and never
+    back: a slower reader of the same identity cannot undo a faster one.
+    """
+    now_dt = _parse_iso(now)
+    seen = [t for t in (_since_instant(str(m.timestamp)) for m in log) if t is not None]
+    newest = min(max(seen), now_dt) if seen else None
+    conn = _open_db(project_dir)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT last_read_at FROM cursors WHERE agent_id = ? AND channel = ?",
+            (aid, channel),
+        ).fetchone()
+        if newest is not None and (
+            row is None or newest > _since_or_epoch(row["last_read_at"])
+        ):
+            conn.execute(
+                "INSERT INTO cursors (agent_id, channel, last_read_at) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(agent_id, channel) DO UPDATE SET last_read_at = excluded.last_read_at",
+                (aid, channel, newest.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")),
+            )
+            conn.execute(
+                "DELETE FROM shown_unread WHERE agent_id = ? AND channel = ?", (aid, channel)
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def channel_read(
     channel: str = "dev",
     limit: int = 20,
@@ -2333,8 +2793,14 @@ def channel_read(
     max_body_chars: int = MAX_BODY_CHARS,
     max_read_chars: int = MAX_READ_CHARS,
     surface: str = "mcp",
+    _catch_up: bool = False,
 ) -> str:
     """Read recent messages from a channel.
+
+    The read mark moves only when this read showed every unread message; a
+    ``limit``, ``msg_type`` or ``since`` that hid one leaves it where it was.
+    ``_catch_up`` is for the ``unread`` action: the mark always moves, and a
+    first line says how many unread messages were left out.
 
     Every body is capped at ``max_body_chars`` and the read as a whole at
     ``max_read_chars`` (0 means unbounded); the rest is reachable through
@@ -2413,48 +2879,73 @@ def channel_read(
             (channel,),
         ).fetchall()
 
-        # Update read cursor and clear dirty flag
-        conn.execute(
-            "INSERT INTO cursors (agent_id, channel, last_read_at) "
-            "VALUES (?, ?, ?) "
-            "ON CONFLICT(agent_id, channel) DO UPDATE SET last_read_at = ?",
-            (aid, channel, now, now),
-        )
-        conn.execute(
-            "UPDATE unread_flags SET dirty = 0, last_cleared_at = ? "
-            "WHERE agent_id = ? AND channel = ?",
-            (now, aid, channel),
-        )
+        mark = conn.execute(
+            "SELECT last_read_at FROM cursors WHERE agent_id = ? AND channel = ?",
+            (aid, channel),
+        ).fetchone()
+        # Cleared before the log is read: a post landing after this sets it again.
+        _set_unread_flag(conn, aid, channel, dirty=False)
         conn.commit()
     finally:
         conn.close()
 
     path = _channel_path(channel, project_dir)
+    # One look at the log: what is shown, what counts as unread and where the
+    # mark goes all come from it, so a post landing meanwhile stays unread.
+    log = _read_messages(path)
+    messages = log
+    if since:
+        since_dt = _since_or_epoch(since)
+        messages = [m for m in log if _posted_after(m.timestamp, since_dt)]
+    selected = [
+        m for m in messages
+        if (not msg_type or m.type == msg_type) and m.from_agent not in muted
+    ]
+    shown = {id(m) for m in selected[-limit:]}
+    hidden = []
+    if mark:  # no mark: never joined, so nothing is unread yet
+        mark_dt = _since_or_epoch(mark["last_read_at"])
+        hidden = [
+            m for m in log
+            if id(m) not in shown
+            and m.type not in _ROOM_EVENT_TYPES
+            and m.from_agent not in muted
+            and _posted_after(m.timestamp, mark_dt)
+        ]
+    mark_stays = bool(hidden) and not _catch_up
+    if not mark_stays:
+        _advance_read_mark(aid, channel, log, now, project_dir)
+    else:
+        conn = _open_db(project_dir)
+        try:
+            _set_unread_flag(conn, aid, channel, dirty=True)
+            conn.commit()
+        finally:
+            conn.close()
+
     if not path.exists():
         return f"Channel #{channel} has no messages yet."
 
-    messages = _read_messages(path, since=since)
     if not messages:
         if since:
             return f"No messages in #{channel} since {since}."
         return f"Channel #{channel} has no messages yet."
 
-    # Filter by message type
-    if msg_type:
-        messages = [m for m in messages if m.type == msg_type]
-
-    # Filter muted agents
-    if muted:
-        messages = [m for m in messages if m.from_agent not in muted]
-
-    # Take last N messages
-    messages = messages[-limit:]
+    messages = selected[-limit:]
 
     # Zero-token response for empty polls (#441)
     if not messages and since:
         return ""
 
     lines = []
+    if _catch_up and hidden:
+        first = next(i for i, m in enumerate(selected) if m is hidden[0])
+        lines.append(
+            f"{len(hidden)} older unread in #{channel} not shown and now marked read; see them with "
+            f"action='read', channel='{channel}', limit={len(selected) - first}"
+            # The limit counts back from the newest, so a post landing before that read pushes the oldest out.
+            + (f". The oldest is {hidden[0].id}; if it is not in the list, raise the limit" if hidden[0].id else "")
+        )
 
     def _capped_len(m) -> int:
         n = len(m.body)
@@ -2525,6 +3016,7 @@ def channel_read(
     if own_display:
         self_names.add(own_display.casefold())
     truncated_messages: list[tuple[str, int]] = []
+    told: list[str] = []  # shown here in full, and check_directives would say them again
     for idx, msg in enumerate(messages):
         ts = _render_ts(msg.timestamp)
         display = msg.from_display or display_map.get(msg.from_agent, msg.from_agent)
@@ -2553,6 +3045,8 @@ def channel_read(
             for mention in _extract_mentions(body)
         )
         actionable = (msg.type == "directive" and msg.to in (aid, "*")) or mentions_self
+        if msg.id and (actionable or msg.type == "intent"):
+            told.append(msg.id)
         truncation_tag = ""
         if _truncate and not actionable and len(body) > _truncate:
             omitted_tokens = _estimate_token_count(body[_truncate:])
@@ -2573,7 +3067,7 @@ def channel_read(
         wt_tag = ""
         if _detail == "max" and msg.worktree:
             wt_tag = f" @{msg.worktree}"
-        if msg.type in ("join", "leave", "claim", "unclaim"):
+        if msg.type in _ROOM_EVENT_TYPES:
             if _one_line:
                 continue
             lines.append(f"  {ts}{inline_mid}  -- {body}{truncation_tag}")
@@ -2589,6 +3083,17 @@ def channel_read(
                 f"  {ts}{inline_mid}  {display}{role_tag}{wt_tag}: "
                 f"{body}{truncation_tag}{attachment_tag}{claim_tag}"
             )
+
+    if mark_stays and told:
+        conn = _open_db(project_dir)
+        try:
+            conn.executemany(
+                "INSERT OR IGNORE INTO shown_unread (agent_id, channel, message_id) VALUES (?, ?, ?)",
+                [(aid, channel, message_id) for message_id in told],
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
     if truncated_messages:
         total_omitted = sum(tokens for _, tokens in truncated_messages)
@@ -2872,6 +3377,7 @@ def channel_unread_read(
             project_dir=project_dir,
             show_pins=show_pins,
             detail=detail,
+            _catch_up=True,
         )
         sections.append(rendered)
 
@@ -3665,6 +4171,10 @@ def check_directives(
             (aid, *channels),
         ).fetchall()
         cursors = {r["channel"]: r["last_read_at"] for r in cursor_rows}
+        told = {
+            r["message_id"]
+            for r in conn.execute("SELECT message_id FROM shown_unread WHERE agent_id = ?", (aid,))
+        }
 
         # Also heartbeat while we're here (one UPDATE, already have the conn)
         now = _now_iso()
@@ -3727,6 +4237,8 @@ def check_directives(
         if not path.exists():
             continue
         for msg in _read_messages(path, since=since):
+            if msg.id in told:
+                continue
             if msg.type == "directive" and (msg.to == aid or msg.to == "*"):
                 # Skip broadcast directives claimed by another agent
                 claimer = all_claims.get(msg.id)
@@ -3758,7 +4270,7 @@ def check_directives(
         if not path.exists():
             continue
         for msg in _read_messages(path, since=since):
-            if msg.type == "intent" and msg.from_agent != aid:
+            if msg.type == "intent" and msg.from_agent != aid and msg.id not in told:
                 intents.append((ch, msg))
 
     seen_mentions: list[tuple[str, ChannelMessage]] = []

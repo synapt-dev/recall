@@ -386,6 +386,54 @@ class ConsolidationResult:
     nodes_emitted: int = 0
     nodes_rejected: int = 0
     rejected_preview: list[str] = field(default_factory=list)
+    # Model calls tried and failed (no backend, or the backend raised). An unparseable reply
+    # counts as tried, not failed: the model ran. A cache hit or a dry run counts nothing.
+    inference_attempts: int = 0
+    inference_failures: int = 0
+    backend_error: str = ""
+    # One reason per group that was not read to its end. Those groups are kept for the next run.
+    group_errors: list[str] = field(default_factory=list)
+    # Groups that failed in MAX_GROUP_TRIES runs: all of them, and those that got there in this run.
+    groups_set_aside: int = 0
+    groups_newly_set_aside: int = 0
+
+    @property
+    def groups_failed(self) -> int:
+        return len(self.group_errors)
+
+    @property
+    def inference_unavailable(self) -> bool:
+        """True when inference was tried and every attempt failed: the model never ran."""
+        return self.inference_failures > 0 and self.inference_failures == self.inference_attempts
+
+
+def inference_refusal_detail(result: ConsolidationResult, model: str) -> str:
+    """The reason text shown when a run is refused because no model backend could run."""
+    return (
+        f"no model backend could run ({result.backend_error}). "
+        f"{result.inference_failures} of {result.inference_attempts} inference attempts "
+        f"failed; nothing was extracted. The groups are kept and the next run tries them again. "
+        f"Model: {model}."
+    )
+
+
+def failed_groups_detail(result: ConsolidationResult) -> str:
+    """The line shown when some groups were not read: how many, why, and what happens to them."""
+    done = result.clusters_found - result.groups_failed
+    reasons = "; ".join(list(dict.fromkeys(result.group_errors))[:3])
+    line = f"{done} of {result.clusters_found} groups done, {result.groups_failed} failed: {reasons}."
+    again = result.groups_failed - result.groups_newly_set_aside
+    if again == result.groups_failed:
+        return f"{line} The next run tries the failed ones again."
+    return f"{line} The next run tries {again} of them again." if again else line
+
+
+def set_aside_detail(result: ConsolidationResult) -> str:
+    """The line on groups a plain run no longer asks about, or an empty string."""
+    n = result.groups_set_aside
+    if not n:
+        return ""
+    return f"{n} group{'s' * (n > 1)} set aside after {MAX_GROUP_TRIES} failed runs; --force tries again."
 
 
 def _validate_iso_date(value: str | None) -> str | None:
@@ -4228,6 +4276,59 @@ def _rejoin_create_actions(
     return output
 
 
+# Every line break str.splitlines knows, so one entry always prints as one line.
+_LINE_BREAKS = re.compile("\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+_BREAK_ESCAPES = {"\r\n": "\\r\\n", "\n": "\\n", "\r": "\\r"}
+
+
+def _one_line(text: str) -> str:
+    """Return text with every line break escaped as visible characters."""
+    def _escape(m: re.Match) -> str:
+        s = m.group(0)
+        if s in _BREAK_ESCAPES:
+            return _BREAK_ESCAPES[s]
+        return f"\\x{ord(s):02x}" if ord(s) < 0x100 else f"\\u{ord(s):04x}"
+    return _LINE_BREAKS.sub(_escape, text)
+
+
+def _print_dry_run(rich_entries: list, clusters: list[list], journal_path: Path) -> None:
+    """Print each entry the run would consider, whole, with where it lives.
+
+    Every rich entry prints: in each cluster it belongs to (the overlap windows
+    of _split_large_cluster and the temporal fallback put one entry in two
+    clusters, marked "also in cluster j"), and an entry in no cluster prints
+    under "Unclustered". "#i" is the entry's position in rich_entries, taken by
+    identity, since two field-identical entries compare equal. The source names
+    the journal path, the timestamp and the session id; two rows equal in both
+    share a source, and "#i" tells the printed entries apart.
+    """
+    position = {id(e): i for i, e in enumerate(rich_entries)}
+    member_of: dict[int, list[int]] = {}
+    for c, cluster in enumerate(clusters):
+        for e in cluster:
+            member_of.setdefault(id(e), []).append(c + 1)
+
+    def _line(e, here: int | None) -> str:
+        focus = _one_line(e.focus) if e.focus else "(no focus)"
+        also = [c for c in member_of.get(id(e), []) if c != here]
+        mark = f" (also in cluster {', '.join(str(c) for c in also)})" if also else ""
+        return (f"    - #{position[id(e)]} {focus}{mark}\n"
+                f"      [source: {journal_path} timestamp={_one_line(e.timestamp)} "
+                f"session={_one_line(e.session_id)}]")
+
+    print(f"  Entries to process: {len(rich_entries)}")
+    print(f"  Clusters found: {len(clusters)}")
+    for c, cluster in enumerate(clusters):
+        sessions = [e.session_id[:8] for e in cluster if e.session_id]
+        print(f"  Cluster {c+1}: {len(cluster)} entries — sessions: {', '.join(sessions)}")
+        for e in cluster:
+            print(_line(e, c + 1))
+    unclustered = [e for e in rich_entries if id(e) not in member_of]
+    print(f"  Unclustered (not consolidated): {len(unclustered)}")
+    for e in unclustered:
+        print(_line(e, None))
+
+
 def consolidate(
     project_dir: Path | None = None,
     model: str | None = None,
@@ -4286,7 +4387,9 @@ def consolidate(
         except Exception:
             logger.debug("Content profile auto-detection failed", exc_info=True)
 
-    # Read and dedup journal entries
+    # Read and dedup journal entries. The mark gets the time before the read: an entry written
+    # while the models work is newer than it.
+    read_at = datetime.now(timezone.utc).isoformat()
     raw_entries = _read_all_entries(journal_path)
     entries = _dedup_entries(raw_entries)
 
@@ -4296,13 +4399,31 @@ def consolidate(
         if e.has_rich_content()
     ]
 
+    # Groups an earlier run could not read. Their entries are older than the mark, so the
+    # filter below would pass over them.
+    all_rich = rich_entries
+    saved = _get_failed_groups(project_dir)
+    kept = _groups_from_refs(saved, all_rich)
+    # A plain run leaves alone what failed too often: the group, and its entries if still new.
+    # One whose session has written since is new text: it is not set aside, and starts at 0.
+    refs = {(sid, ts) for _, ref in saved for sid, ts in ref}
+    kept = [(n if all((e.session_id, e.timestamp) in refs for e in g) else 0, g) for n, g in kept]
+    aside = [] if force else [(n, g) for n, g in kept if n >= MAX_GROUP_TRIES]
+    result.groups_set_aside = len(aside)
+    kept_groups = [g for n, g in kept if force or n < MAX_GROUP_TRIES]
+    if aside:
+        asleep = {id(e) for _, g in aside for e in g}
+        rich_entries = [e for e in rich_entries if id(e) not in asleep]
+
     # Filter by last consolidation timestamp (unless --force)
     if not force:
         last_ts = _get_last_consolidation_ts(project_dir)
         if last_ts:
             rich_entries = [e for e in rich_entries if e.timestamp > last_ts]
 
-    if len(rich_entries) < min_entries:
+    # Too few new entries wait for more, as before, and hold the mark where it is.
+    enough_new = len(rich_entries) >= min_entries
+    if not enough_new and not kept_groups:
         logger.info(
             "Only %d enriched entries since last consolidation (need %d)",
             len(rich_entries), min_entries,
@@ -4314,21 +4435,18 @@ def consolidate(
             )
         return result
 
+    # Cluster related entries. A kept group goes first, unless a new one holds all of it (--force).
+    clusters = cluster_journal_entries(rich_entries) if enough_new else []
+    in_new = [{id(e) for e in cluster} for cluster in clusters]
+    kept_groups = [g for g in kept_groups if not any({id(e) for e in g} <= new for new in in_new)]
+    clusters = kept_groups + clusters
+    taken = {id(e) for g in kept_groups for e in g} | {id(e) for e in rich_entries if enough_new}
+    rich_entries = [e for e in all_rich if id(e) in taken]
     result.entries_processed = len(rich_entries)
-
-    # Cluster related entries
-    clusters = cluster_journal_entries(rich_entries)
     result.clusters_found = len(clusters)
 
     if dry_run:
-        print(f"  Entries to process: {len(rich_entries)}")
-        print(f"  Clusters found: {len(clusters)}")
-        for i, cluster in enumerate(clusters):
-            sessions = [e.session_id[:8] for e in cluster if e.session_id]
-            foci = [e.focus[:60] for e in cluster if e.focus]
-            print(f"  Cluster {i+1}: {len(cluster)} entries — sessions: {', '.join(sessions)}")
-            for f in foci:
-                print(f"    - {f}")
+        _print_dry_run(rich_entries, clusters, journal_path)
         return result
 
     # Load existing knowledge for context
@@ -4355,10 +4473,11 @@ def consolidate(
 
     # Get model client via router (MLX → Modal → Ollama)
     client = None
+    error = ""  # why the last _process_cluster call returned False
 
     def _process_cluster(cluster: list[JournalEntry]) -> bool:
         """Process a single cluster. Returns True if successful."""
-        nonlocal client
+        nonlocal client, error
 
         cache_key = _cluster_cache_key(cluster)
 
@@ -4369,18 +4488,25 @@ def consolidate(
         # existing_nodes/kn_path/decision_path/db/content_profile the monolith branch below
         # already uses — one consistent knowledge-state view regardless of which path ran.
         if _env_flag("SYNAPT_USE_EXTRACT"):
+            result.inference_attempts += 1
             if client is None:
                 client = _get_consolidation_client()
                 if client is None:
                     logger.error(
                         "No model backend available for extract-path consolidation"
                     )
+                    error = "no model backend could run"
+                    result.inference_failures += 1
+                    result.backend_error = result.backend_error or error
                     return False
             cluster_result = _run_extract_path(
                 cluster, cache_key, client, model, failures_path,
                 existing_nodes, kn_path, decision_path, db, content_profile,
             )
             if cluster_result is None:
+                error = "the extract step failed"
+                result.inference_failures += 1
+                result.backend_error = result.backend_error or error
                 return False
             result.nodes_created += cluster_result.nodes_created
             result.nodes_corroborated += cluster_result.nodes_corroborated
@@ -4402,12 +4528,18 @@ def consolidate(
             client = _get_consolidation_client()
             if client is None:
                 logger.error("No model backend available for consolidation")
+                result.inference_attempts += 1
+                result.inference_failures += 1
+                if not result.backend_error:
+                    result.backend_error = "no backend: router found none and MLX is unavailable"
+                error = "no model backend could run"
                 return False
         prompt = _build_consolidation_prompt(
             cluster, existing_nodes, project_dir,
             adapter_path=adapter_path,
         )
         response_budget = _estimate_response_budget(prompt)
+        result.inference_attempts += 1
         try:
             response = client.chat(
                 model=model,
@@ -4418,6 +4550,10 @@ def consolidate(
             )
         except Exception as exc:
             logger.warning("Inference failed for cluster: %s", exc)
+            result.inference_failures += 1
+            if not result.backend_error:
+                result.backend_error = f"{type(client).__name__}: {exc}"
+            error = f"{type(client).__name__}: {exc}"
             return False
 
         parsed = _parse_llm_response(response)
@@ -4443,6 +4579,7 @@ def consolidate(
                         unlock(ff)
             except OSError:
                 pass
+            error = "the model's reply could not be read"
             return False
 
         cluster_result = _apply_consolidation_result(
@@ -4463,6 +4600,7 @@ def consolidate(
 
         return True
 
+    failed: list[list[JournalEntry]] = []
     try:
         n_clusters = len(clusters)
         for ci, cluster in enumerate(clusters):
@@ -4480,26 +4618,39 @@ def consolidate(
                 )
                 continue
 
-            # Retry: split failed cluster in half and process each sub-cluster
+            # Retry: split failed cluster in two and process each part. Three entries give two
+            # overlapping pairs, so that no entry is left alone and never read.
+            unread = [cluster]
             if len(cluster) >= 3:
-                mid = len(cluster) // 2
                 sorted_entries = sorted(cluster, key=lambda e: e.timestamp or "")
-                halves = [sorted_entries[:mid], sorted_entries[mid:]]
-                for half in halves:
-                    if len(half) < 2:
-                        logger.debug("Skipped sub-cluster with %d entry", len(half))
-                    elif _process_cluster(half):
+                mid = len(cluster) // 2
+                unread = []
+                for half in (sorted_entries[:max(mid, 2)], sorted_entries[mid:]):
+                    if _process_cluster(half):
                         existing_nodes = read_nodes(kn_path, status="active")
                     else:
-                        logger.warning(
-                            "Failed to parse LLM response for sub-cluster (%d entries)",
-                            len(half),
-                        )
-            else:
+                        unread.append(half)
+                if len(unread) == 2:
+                    unread = [cluster]
+            if unread:
                 logger.warning(
-                    "Failed to parse LLM response for cluster (%d entries)",
-                    len(cluster),
+                    "Cluster %d/%d not read (%d entries): %s",
+                    ci + 1, n_clusters, sum(len(part) for part in unread), error,
                 )
+                result.group_errors.append(error)
+                failed.extend(unread)
+
+        # Count the failed runs per group. A run in which no model call worked says nothing
+        # about a group, so it counts for none.
+        ran = 0 if result.inference_unavailable else 1
+        still_failed = []
+        for part in failed:
+            ids = {id(e) for e in part}
+            before = max((n for n, g in kept if {id(e) for e in g} <= ids), default=0)
+            still_failed.append((before + ran, part))
+        result.groups_newly_set_aside = sum(n >= MAX_GROUP_TRIES for n, _ in still_failed)
+        result.groups_set_aside += result.groups_newly_set_aside
+        still_failed += aside
 
         # Sync knowledge.jsonl → SQLite when nodes were modified OR when
         # the knowledge file has nodes that may not be in SQLite yet
@@ -4508,7 +4659,12 @@ def consolidate(
             result.nodes_created or result.nodes_corroborated
             or result.nodes_contradicted or result.nodes_contested
         ):
-            _set_last_consolidation_ts(project_dir)
+            # The mark passes every entry written so far, so the groups it would pass over are
+            # saved with it. When too few new entries were there to be read, it stays.
+            if enough_new:
+                _set_last_consolidation_ts(project_dir, still_failed, read_at)
+            else:
+                _save_failed_groups(project_dir, still_failed)
 
             # Post-consolidation dedup — merges near-duplicates that the
             # inline Jaccard check missed (e.g. semantic duplicates with
@@ -4544,8 +4700,14 @@ def consolidate(
                 )
                 if collections_created:
                     result.nodes_created += collections_created
-        elif clusters and kn_path.exists() and kn_path.stat().st_size > 0:
-            _sync_knowledge_to_db(project_dir, kn_path)
+        else:
+            # The mark did not move, so new entries are still new. Their failed groups are saved
+            # all the same, for the count. A run without a working model changes nothing, except that
+            # --force also reads entries older than the mark, which only this list brings to the next run.
+            if clusters and (ran or force):
+                _save_failed_groups(project_dir, still_failed)
+            if clusters and kn_path.exists() and kn_path.stat().st_size > 0:
+                _sync_knowledge_to_db(project_dir, kn_path)
     finally:
         if db is not None:
             db.close()
@@ -4659,8 +4821,69 @@ def _get_last_consolidation_ts(project_dir: Path) -> str:
         return ""
 
 
-def _set_last_consolidation_ts(project_dir: Path) -> None:
-    """Write current timestamp as last consolidation timestamp."""
+_FAILED_GROUPS_KEY = "consolidation_failed_groups"
+MAX_GROUP_TRIES = 3  # failed runs after which a plain run leaves a group alone
+
+
+def _group_refs(groups: list[tuple[int, list[JournalEntry]]]) -> str:
+    return json.dumps([[n, [[e.session_id, e.timestamp] for e in group]] for n, group in groups])
+
+
+def _get_failed_groups(project_dir: Path) -> list[list]:
+    """Read the groups earlier runs could not read: [failed runs, [[session_id, timestamp], ...]]."""
+    from synapt.recall.sharding import live_store_path
+    db_path = live_store_path(project_index_dir(project_dir))
+    if not db_path.exists():
+        return []
+    try:
+        from synapt.recall.storage import RecallDB
+        db = RecallDB(db_path)
+        try:
+            return json.loads(db.get_metadata(_FAILED_GROUPS_KEY) or "[]")
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.warning("Could not read the groups kept for another try: %s", exc)
+        return []
+
+
+def _groups_from_refs(refs: list[list], entries: list[JournalEntry]) -> list[tuple[int, list[JournalEntry]]]:
+    """Find the entries of kept groups again. An entry its session has since replaced counts as itself."""
+    exact = {(e.session_id, e.timestamp): e for e in entries}
+    by_session = {e.session_id: e for e in entries if e.session_id}
+    groups = []
+    for tries, ref in refs:
+        found = [exact.get((sid, ts)) or by_session.get(sid) for sid, ts in ref]
+        group = list({id(e): e for e in found if e is not None}.values())
+        if len(group) >= 2:
+            groups.append((tries, group))
+    return groups
+
+
+def _save_failed_groups(project_dir: Path, groups: list[tuple[int, list[JournalEntry]]]) -> None:
+    """Replace the list of groups kept for the next run."""
+    from synapt.recall.sharding import live_store_path
+    db_path = live_store_path(project_index_dir(project_dir))
+    if not db_path.exists():
+        return
+    try:
+        from synapt.recall.storage import RecallDB
+        db = RecallDB(db_path)
+        try:
+            db.set_metadata(_FAILED_GROUPS_KEY, _group_refs(groups))
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.warning("Could not save the groups kept for another try: %s", exc)
+
+
+def _set_last_consolidation_ts(
+    project_dir: Path, failed_groups: list[tuple[int, list[JournalEntry]]] = (), read_at: str = "",
+) -> None:
+    """Write *read_at*, the time the journal was read (default: now), as last consolidation timestamp.
+
+    *failed_groups* are written first: if that fails the mark stays, and their entries are still new.
+    """
     from synapt.recall.sharding import live_store_path
     index_dir = project_index_dir(project_dir)
     db_path = live_store_path(index_dir)
@@ -4669,10 +4892,8 @@ def _set_last_consolidation_ts(project_dir: Path) -> None:
     try:
         from synapt.recall.storage import RecallDB
         db = RecallDB(db_path)
-        db.set_metadata(
-            "last_consolidation_ts",
-            datetime.now(timezone.utc).isoformat(),
-        )
+        db.set_metadata(_FAILED_GROUPS_KEY, _group_refs(failed_groups))
+        db.set_metadata("last_consolidation_ts", read_at or datetime.now(timezone.utc).isoformat())
         db.close()
     except Exception:
         pass

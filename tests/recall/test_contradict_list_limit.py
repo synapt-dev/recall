@@ -85,7 +85,7 @@ def test_storage_still_sees_every_row(tmp_path):
     _list(db)
     index_dir = tmp_path / ".synapt" / "recall" / "index"
     assert _has_index(index_dir), index_dir
-    _, _, _, pending = _load_index_state(index_dir)
+    _, _, _, pending = _load_index_state(index_dir, with_text=False)
     assert len(pending) == 12
 
 

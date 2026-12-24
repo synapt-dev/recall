@@ -4,6 +4,273 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-24
+
+Minor release. Recall takes keys and passwords out of more of what it saves:
+every text of a Claude, Codex or ChatGPT session, channel messages on their way
+into the index, new saved facts, and the copies of transcripts it keeps, with
+about forty more key forms known. An export, an import and an upload that are
+stopped no longer cost you an archive, your index or the list of what was sent,
+and a full build keeps the sessions it cannot read again. Sessions that recall
+used to miss are found: those of a project with a dot, a space or an underscore
+in its path, and Codex sessions begun within about a minute of each other. Setup
+no longer edits anything outside your project unless you ask, and an import into
+a store that holds data asks whether to add or to replace. Those two changes
+to what a command does by default are why this is a minor release rather than a
+patch.
+
+After updating, run `synapt recall build --full --rescrub` once in each project.
+It cleans the copies of transcripts that recall keeps and reads every transcript
+again. Where the text of a session was cleaned, its old bytes can stay in the
+database file, so renew a key that may have been saved. A store that is split into
+several files also keeps the index from before the build until the next build that
+has something to read, or until you run the command again. The limits of the
+cleaning are listed below.
+
+After the full build, a saved fact can name the wrong turn as its source: an
+earlier one from the same talk. This happens in talks with long turns that used a
+tool. The fact itself is not changed.
+
+Did you once run `synapt recall split`? It kept your old index,
+`.synapt/recall/index/recall.db`, and this build does not clean that file. After
+it, close your agents, move the file out of that folder, with `recall.db-wal` and
+`recall.db-shm` if they lie beside it, and use `synapt recall search` to look for
+something from before the split. If it is found, delete what you moved. If not,
+move it back: the file still holds those sessions, and a key in them too.
+
+### Added
+
+- `synapt recall why FILE:LINE` (or `FILE:START-END`) prints the commits that last wrote
+  those lines, and for each the recorded sessions that touched the file within 48 hours
+  of it. `--window-hours` changes the 48.
+- `synapt recall redact --id NODE --value-file FILE` takes one value out of every stored
+  version of a saved fact. It prints counts and never the value, and exits 3 when the
+  value is still held somewhere it checked. It covers one store: transcripts in the
+  index and other copies of the store, such as the old `recall.db` that `synapt recall
+  split` keeps, are not touched. Run it while nothing is saving.
+  It keeps a copy of the saved facts with the value masked, in `redact-backups`. Renew a
+  real key all the same: old bytes can stay in the database file.
+- `synapt recall channel latest ID` prints the newest channel messages that name a post id
+  or a card number, across rooms.
+- `synapt resume` and the `recall_resume` tool say first what changed since your previous
+  session: saved facts that were corrected, messages to you, and news on the ids you named.
+- `recall_save` names the closest earlier fact of the same category, or the one that the
+  new fact repeats, and how to flag or update it.
+- `recall_contradict` with action `correct` takes `successor_node_id`, the saved fact that
+  replaces the wrong one, so that no second copy is made.
+
+### Changed
+
+- **`synapt recall setup` (and `synapt init`) no longer edits anything outside the
+  project by default.** It builds the project index and adds `.synapt/` to
+  `.gitignore`, and its summary lists what it left undone with the command for
+  each. The three edits it used to make unasked are now opt-in:
+  `--register-mcp` runs `claude mcp add`, and `--install-hooks` writes the
+  session hooks into `~/.claude/settings.json`. `--no-hook` is accepted and does
+  nothing, since hooks are off unless asked. The `recall_setup` tool follows the
+  same defaults: it takes `install_hooks=True` for the hooks and never registers
+  the MCP server.
+- **Hook commands installed by `--install-hooks` call the absolute path of
+  `synapt`** instead of the bare name, so they still run when Claude Code starts
+  without the virtualenv on `PATH`. `synapt recall install-hook` still writes the
+  bare name. Re-running `--install-hooks` from another install replaces the entries
+  it wrote earlier rather than adding a second set, and a hook that names the old
+  bare command is rewritten.
+- **`synapt recall import` asks how when the store already holds data.** With no
+  mode it refuses and changes nothing; pass `--merge` or `--replace`. A replace
+  keeps your earlier store beside the new one and prints its path, so it takes the
+  room of both until you delete the earlier one. The `recall_import` tool does the
+  same.
+- **`synapt recall import --merge` carries the full text of every chunk** from
+  both stores into the merged index. A chunk that holds no text in your store and
+  does in the archive takes the archive's, so merging an archive again fills in
+  what an earlier merge left empty. A merge is refused while a build is running,
+  as a replace is.
+- **`synapt recall export` reads the store in the folder you set or name.** With
+  `SYNAPT_RECALL_ROOT` set it reads the store in that folder. With `--path` it
+  refuses, and writes nothing, when recall run in that folder uses another store;
+  name that store's folder instead. With neither, a folder that holds its own
+  store inside a workspace now exports that store, the one recall uses there, and
+  not the workspace's. A store with nothing to export is an error, not an empty
+  archive.
+- `synapt recall consolidate` keeps the groups it could not read, says how many failed and
+  why, and exits 1. The next plain run tries them again; after three failed runs a group
+  is set aside until `--force`. When no model could run at all it says so and exits 1.
+  Before, both looked like a run that found nothing, and failed groups could be passed over
+  for good. `--dry-run` prints every entry whole, with where it is stored.
+- The `unread` action of `recall_channel` says how many older messages it left out and how
+  to read them. A plain read marks messages as read only when it showed every unread one.
+- `recall_quick` answers within 2 seconds. When the lookup needs longer it says `PARTIAL`
+  and why; the work goes on, and asking again gets the answer. `RECALL_QUICK_BUDGET_S`
+  changes the limit.
+- A server no longer reloads its index each time another program writes to the store. It
+  takes in such changes when its copy is five minutes old, or at once with
+  `recall_quick(fresh=True)`. Its own writes and a finished full build count at once.
+
+### Fixed
+
+- A full build and a rescrub keep every session that is in the index and that they do not read again, or whose file gave no turn: the talks of a ChatGPT export, which recall never copies, sessions that came with a merged index, and sessions whose transcript is gone. `synapt recall build --full`, `build --rescrub`, `synapt recall rescrub` and the `recall_build` tool with `incremental` off dropped them without a word. They stay now, are scrubbed for secrets on the way, and the build says how many it kept. A session that is read again replaces the stored one. An index that cannot be read stops such a build before anything is replaced. Deleting a transcript is therefore no longer enough to forget it, and recall has no command yet that forgets one session. The journal keeps a short entry for each session, with its first question; that stays until you remove it from `journal.jsonl`.
+- An upload to a remote store records each file as soon as it is sent, so one that is stopped sends only the rest next time. Its scrubbed copies are made inside the store, and one left by a killed upload is removed by a later one.
+- Secret scrubbing now covers every text in a transcript line, whichever program wrote it, before a build puts it into the index: Claude, Codex and ChatGPT sessions, and channel messages. Saved facts, corrections and reminders are scrubbed before they are saved, and the reply says so when something was taken out. The extra files of a sync are scrubbed too, and one that is not text is not sent. Archived transcript copies are scrubbed as they are made, and an older copy is scrubbed the next time its original is looked at. A build does this for every file; a hook takes about 20 seconds for it, says how many copies still wait, and the next run goes on. A copy whose original is gone stays as it is until a rescrub. The journal file and the channel files on disk are still written as they come.
+- `synapt recall rescrub` rebuilds the index from scrubbed transcripts. It does not yet clean topic groups, saved facts, journals or channel files written earlier, nor the memory files it indexes. An archived transcript it has cleaned stays clean. When two versions of one transcript part from each other, after an import for example, the archive keeps both.
+- An index taken in with `synapt recall import` is not cleaned yet. When the archive holds its transcripts too, `synapt recall rescrub` afterwards cleans the turns that came in. Turns that came without a transcript stay, and are scrubbed on the way.
+- Scrubbing leaves a line with nothing to take out byte for byte as it was, keeps ids, signatures and pictures whole, and replaces a file in one step.
+- `synapt recall setup --sync` says that rebuilds upload by themselves from then on, and where to turn that off.
+- Text is cleaned of more kinds of keys before it is saved: about forty more key forms with a fixed prefix, a quoted value under a name such as `"api_key"` or `password`, and the password in `https://user:password@host`. A quoted value goes and its name and quotes stay, so a JSON line stays valid. In a transcript a value is also known by the name of its field, and the texts of one Codex message are scrubbed together. Ordinary words with `ak-` inside, such as `speak-to-...`, are no longer taken for a key. What the index already holds is not changed by an ordinary build.
+- A topic group is found by the words of its talks again. The step that adds the tags wrote them in the place of the group's text, so when one group matched by a tag or its title, the others that only talked about the word were left out of the short search. An index built before this gets the text back with the next build that has something new to read, or with `synapt recall build --full`.
+- A build stopped part way for memory now says which case you are in: the old index is untouched, the new one is saved and only the later steps are missing, or no index was saved yet. It used to say nothing was recorded, then that no chunks were found. The next build does not read finished files again, a half-written copy of the index is removed, and `synapt resume` counts the stops. After a stopped `synapt recall rescrub` the message says to run rescrub again, since an ordinary build keeps the old text in the index.
+- Sessions whose ids share their first 8 characters all stay in the index. Codex ids
+  begin with the clock, so sessions started within about a minute share them, and the
+  index kept only one turn of each number between them. A turn keeps the name it has;
+  a further session gets its whole id in front of its turns. The next plain
+  `synapt recall build` reads the sessions it finds that way once more, and says so.
+- New turns added to a transcript while a build is running are picked up by the next build; they used to stay out until the file changed again.
+- `recall_search` also finds a word that ends a sentence, while the result list has room. The full stop was kept as part of the word, so "release" did not find "after the release." in transcripts, saved facts, topic clusters or indexed memory files. These lines come after the ones found before, which stay as they were. The plain plural and singular are found there too; other word forms at the end of a sentence, such as "released.", still are not.
+- A question that names an entity and holds a word the search has to quote, such as `notes.md`, no longer loses its entity search: the word was quoted twice, which the search engine refused, and the step was skipped without a word.
+- `recall_stats` and `synapt recall stats` count from the store and no longer load the whole index, which kept a copy of it in the server's memory.
+- A chunk-embedding build embeds only the chunks that have no embedding, so an interrupted build resumes, and it copies each changed shard to the flat layout once at the end instead of every shard after every batch.
+- An index rebuild of a sharded store keeps the chunk embeddings of chunks whose text did not change; it used to drop them all. A chunk whose text changed under the same id no longer keeps its old embedding.
+- A folder whose `.grip` holds only gr1's machine cache is not taken for a workspace, wherever it is. That was so only at `$HOME`, so a process with `HOME` pointed at a folder below the real one read and wrote the store in the real home.
+- Installing the hooks no longer replaces `~/.claude/settings.json` when that
+  file is not valid JSON (a trailing comma left by a hand edit): it leaves the file
+  byte for byte as it was and says why. It used to treat the file as empty and
+  write back only the hooks, losing every other setting.
+- On Windows, the session-start hook gives an agent its context again. Where the
+  machine's code page has no arrow, as the common 1252 has not, the hook ended with
+  an error and printed nothing; 0.30.2 does so too. `synapt recall hook` and
+  `synapt recall startup` now write UTF-8 on every system.
+- One transcript line that is nested too deep for Python to read, about a thousand
+  levels on 3.10 and 3.11, no longer stops a build. The line is left out and the
+  rest of the session is read.
+- The MCP server no longer holds two copies of its index while it reloads. After
+  a write to the store, the next search reloads the index, and the old copy used
+  to stay in memory until the new one was ready, so a server that wrote and
+  searched often grew far past the size of one index. It now drops the old copy
+  first. The semantic retry in `recall_quick` does the same. While an embedding
+  build is running, its thread keeps the old copy until it ends, so two are still
+  held in that window.
+- Recall needs less memory, and less time for its first search, on a large store. A
+  search that uses keywords only no longer loads the stored vectors. Opening a store
+  reads the turns said since the last build without their text, as it already did for
+  the rest, and the text comes when a result is shown. When the vectors are needed,
+  they are read straight into one array instead of being held several times over. A turn
+  said since the last build is no longer shown as the line before another agent's result.
+  A server that is open when another process finishes a full build loads that build at
+  its next call instead of within five minutes.
+- A server that starts on a store with new turns no longer computes vectors for them
+  and throws them away. The turns said since the last build are kept in a side table,
+  which has no place for a vector, so this work was repeated at every start, and on
+  some stores the vector build could not finish. They get their vectors after the next
+  build, and `recall_stats` says how many are waiting.
+- An export is whole, or it is not written. It takes its name only when it is done, so
+  one that stops leaves the earlier archive as it was; each database is copied by SQLite
+  and checked, and a damaged one is named; and it waits up to a minute for a running
+  build, since a build removes files it would pack. `synapt recall import` refuses an
+  archive that is cut off or lacks index files it names, and changes nothing. Before,
+  an export could leave a cut or damaged archive, and an import could take it.
+  An archive you made private is private while it is written too; one that is write-protected
+  is left alone; and an index whose files are gone is named, not exported as an empty one.
+- `synapt recall import --merge` that is stopped part way, or runs out of disk space,
+  no longer costs you your own index. The merged index is copied beside yours and
+  swapped in at the end; after a stop, the next `synapt recall` command or the same
+  import puts yours back. Saved facts that are in `knowledge.jsonl` and not in the
+  index are kept, and when your index was missing the import tells you to run `synapt
+  recall build`. An index folder that is a link is refused before anything changes.
+- `synapt recall export` and `import` carry a fixed list of known files. Settings
+  and sync state stay with the store they are in: an import never changes either,
+  and says so when the archive held settings.
+- `synapt recall import --path FOLDER` never writes to a store above that folder.
+  When recall run there uses another store, the import is refused, nothing is
+  changed, and both paths are printed.
+- `synapt init` and `recall_setup` put `.synapt/` into `.gitignore` before any transcript
+  is copied there. It was the last step, so a stop in the first build left the
+  transcripts open to `git add`. Your own lines in that file are never rewritten in
+  place, and its line ends and bytes that are not UTF-8 stay as they are.
+- `.synapt/` holds a `.gitignore` of its own now, which leaves out the store in it. So
+  transcripts stay out of git also where the project's own file does not reach: from a
+  linked worktree, whose store lies in the main checkout, and when the project's
+  `.gitignore` is a link, which git does not read. Setup asks git at the end and says so
+  when the folder is still not ignored.
+- A hook, a build or an archive in a project where `synapt init` never ran leaves its
+  `.synapt/recall` out of git. Before, git could take in the transcripts it copied. If
+  you once committed them, git goes on taking them in: run `synapt init`, then
+  `git rm -r --cached .synapt/recall`, and commit. They stay in your history all the
+  same, so renew a key that stands there.
+- A search with a date that names no zone, such as `after="2026-08-01"`, finds registered source results. Such a date hid every one of them; it is now read as UTC. An empty date is no limit.
+- A project whose path holds a space, a dot, an underscore or any other sign than a
+  letter, a digit or `-` has its Claude Code sessions and memory files found. Before,
+  `synapt init` said "No transcripts found yet" for it and ended in "setup complete!".
+  The same holds for a path longer than 200 characters, whose folder name Claude Code cuts.
+  Run `synapt recall build` once in such a project. Two projects whose paths differ only
+  in such signs share one Claude Code folder; recall leaves it out for the one that none
+  of its sessions was started in.
+- `recall_quick` finds a phrase that stands only in a transcript. It searched topic groups
+  and saved facts, and on a new index, which has no groups yet, it said there was no match.
+- A question that names a month, such as "in December", means the latest one that has
+  passed. When nothing is dated in that time, the best matches of all dates are shown, with
+  a line that says so, in place of an empty answer.
+- `after` and `before` bound saved facts too, by the sessions they came from.
+- The first vectors of a store that has none are built by themselves, in the background.
+- `synapt recall transcript` shows sessions that hold an answer; it stopped with an error on
+  them. A session whose original is gone is shown from the archive.
+- A new project gets an empty index from `synapt init`, so the first search says that it
+  found nothing instead of stopping with an error.
+- Compacting the journal keeps every entry that you or your agent wrote in one session. It
+  used to keep only the last.
+- A channel message that follows a half-written line can be read.
+- The server that clients start, `synapt server`, gives the memory of its index back after
+  ten minutes with no tool call and loads it again at the next search. 0.30.0 brought this,
+  but the timer did not start in that server.
+- **A channel read no longer marks messages as read without a word.** With more
+  than 20 unread, `recall_channel(action="unread")` showed the newest 20 and marked
+  all of them read. It now says first how many older ones it left out, and which
+  read shows them. A plain read moves the mark only when it showed every unread
+  message, so one with a small `limit`, a `msg_type` or a `since` leaves it.
+- **The first search no longer reads every text in the store.** Listing the chunks
+  read each row to its end, texts included, and threw the texts away. It reads two
+  indexes that the store has already. On a made-up store of 1 GB the load read
+  10 MB where it read 663 MB before. A store that lacks an index is read as before.
+- **`synapt recall consolidate` keeps the groups it could not read.** When some
+  groups of journal entries failed and others gave knowledge, the failed ones were
+  passed over for good and the command said "Done!". It names how many failed and
+  why, exits 1, and the next plain run tries them again. After three failed runs a
+  group is set aside, which the command says, and only `--force` tries it. Entries
+  written while a run works are read by the next one; they were passed over too.
+  What an earlier version passed over is taken up by one run with `--force`.
+
+### Removed
+
+- `synapt init` no longer copies the `dev-loop` Codex skill into `~/.codex`, and
+  the package no longer ships it.
+
+### Known issues
+
+Both were in earlier versions too. This version does not mend them; the README now says them.
+
+- Anthropic memory tool: a later session lists saved text under a new name, and
+  `delete`, `rename` or `str_replace` there leaves the earlier text in recall,
+  though `delete` answers that it succeeded.
+- CrewAI: the search of `SynaptMemory` does not rank by meaning; with CrewAI
+  1.15.17 every record gets the same similarity.
+
+## [0.30.2] - 2026-12-22
+
+Patch release with one change: Hugging Face sync uploads only to a private
+dataset repo. A sync repo that does not exist yet is created as private. Before
+every upload the repo's setting is read, and when it does not read private
+nothing is sent and the command says why; `synapt recall sync` then exits 1. If
+a background sync is refused, session start says so until a later check passes.
+An existing repo's setting is never changed; its owner does that on the repo's
+settings page. Nothing else changed from 0.30.1.
+
+## [0.30.1] - 2026-12-07
+
+Patch release with one fix. `tree-sitter-language-pack` 2.0.0 removed
+`get_parser`, which the code index imports, so a fresh install of the
+`code-index`, `all` or `full` extra resolved 2.0.0 and built an empty code
+index. Those extras, and the `test` extra, now ask for
+`tree-sitter-language-pack>=0.7,<2`. Nothing else changed from 0.30.0.
+
 ## [0.30.0] - 2026-10-23
 
 Minor release. A new command, `synapt recall channel watch`, follows one or

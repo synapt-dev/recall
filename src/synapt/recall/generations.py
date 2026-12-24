@@ -106,7 +106,7 @@ def _drop_sidecars(db_path: Path) -> None:
         (db_path.parent / (db_path.name + suffix)).unlink(missing_ok=True)
 
 
-def _sync_flat_layout_for_legacy_readers(index_dir: Path, gen_path: Path) -> None:
+def _sync_flat_layout_for_legacy_readers(index_dir: Path, gen_path: Path, only: "set[str] | None" = None) -> None:
     """Mirror the newly-published generation's shards into the flat
     ``index_dir/data_NNN.db`` location too, so a reader running an OLDER
     recall version -- one built before this system existed, which globs
@@ -155,6 +155,8 @@ def _sync_flat_layout_for_legacy_readers(index_dir: Path, gen_path: Path) -> Non
         new_names = {p.name for p in new_shards}
 
         for shard_path in new_shards:
+            if only is not None and shard_path.name not in only:
+                continue
             target = index_dir / shard_path.name
             tmp_copy = index_dir / f".{shard_path.name}.copy-tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
             try:
@@ -217,6 +219,7 @@ def _remove_flat_layout(index_dir: Path) -> None:
 
 def resync_flat_layout(
     index_dir: Path, *, lock_timeout: float = 30.0, not_checkpointed: Sequence[str] = (),
+    only: "set[str] | None" = None,
 ) -> None:
     """Re-mirror CURRENT's shards into the flat layout after they were written in place (e.g. embeddings saved
     into the live generation), under the same ``generation.lock`` a publish holds. No-op with no CURRENT: the flat
@@ -244,7 +247,7 @@ def resync_flat_layout(
             return
         current = current_generation_dir(index_dir)
         if current is not None:
-            _sync_flat_layout_for_legacy_readers(index_dir, current)
+            _sync_flat_layout_for_legacy_readers(index_dir, current, only)
     finally:
         _release_build_lock(lock_fd)
 
@@ -342,16 +345,35 @@ def rebuild_and_publish(
     starved by a stream of competing publishes, rather than retrying
     forever.
 
+    A stop (memory pressure, Ctrl-C) or an error removes the part copy it
+    interrupts: no reader can see it, and each one is the size of the store.
+
     On a successful publish, also garbage-collects every generation
     except the new CURRENT and the one it superseded (see
     ``gc_old_generations``) -- a full rebuild every session start must
     not accumulate one full-size generation per rebuild forever.
     """
+    part: dict = {}
+    try:
+        return _rebuild_and_publish(index_dir, chunks, max_retries, part)
+    except BaseException:
+        # Asked of CURRENT and not of a flag: the stop can land just after the switch, and then this
+        # copy is the live one.
+        if part and read_current_generation(index_dir) != part["name"]:
+            if part.get("db") is not None:
+                part["db"].close()  # Windows cannot delete an open file
+            shutil.rmtree(generation_dir(index_dir, part["name"]), ignore_errors=True)
+        raise
+
+
+def _rebuild_and_publish(index_dir: Path, chunks: list, max_retries: int, part: dict) -> str:
+    """The body of ``rebuild_and_publish``; *part* names the copy being written, for its cleanup."""
     from synapt.recall.sharding import (
         SHARD_CHUNK_THRESHOLD,
+        list_shards,
         shard_name_for_index,
     )
-    from synapt.recall.storage import RecallDB
+    from synapt.recall.storage import RecallDB, vectors_by_chunk_id
 
     generations_root(index_dir).mkdir(parents=True, exist_ok=True)
 
@@ -361,15 +383,30 @@ def rebuild_and_publish(
         parent = read_current_generation(index_dir)
         new_name = new_generation_name()
         gen_path = generation_dir(index_dir, new_name)
+        part.update(name=new_name, db=None)
         gen_path.mkdir(parents=True, exist_ok=False)
+
+        # The new shards start empty, so the vectors of unchanged chunks come from the shards being replaced.
+        carried: dict = {}
+        lost = 0
+        for old_path in list_shards(generation_dir(index_dir, parent) if parent else index_dir):
+            try:
+                old = sqlite3.connect(old_path.resolve().as_uri() + "?mode=ro", uri=True)
+                try:
+                    carried.update(vectors_by_chunk_id(old))
+                finally:
+                    old.close()
+            except sqlite3.Error:
+                lost += 1
+                logger.warning("Could not read the vectors in %s; they will be rebuilt", old_path, exc_info=True)
 
         sorted_chunks = sorted(chunks, key=lambda c: c.timestamp or "")
         shard_idx = 1
         for offset in range(0, len(sorted_chunks), SHARD_CHUNK_THRESHOLD):
             batch = sorted_chunks[offset:offset + SHARD_CHUNK_THRESHOLD]
             shard_path = gen_path / shard_name_for_index(shard_idx)
-            shard_db = RecallDB(shard_path)
-            shard_db.save_chunks(batch)
+            shard_db = part["db"] = RecallDB(shard_path)
+            lost += shard_db.save_chunks(batch, carried=carried)
             # Force everything out of the WAL into the main file before
             # closing: RecallDB.close() does not checkpoint on its own,
             # and a shard file with pending WAL data is not a complete,
@@ -385,6 +422,16 @@ def rebuild_and_publish(
                 logger.warning("wal_checkpoint failed for %s", shard_path, exc_info=True)
             shard_db.close()
             shard_idx += 1
+
+        if lost:
+            # The content hash does not cover every embedded column: forget it, so the next open embeds what is
+            # missing. Before the publish, so a process killed here costs one resume pass and nothing else.
+            meta = sqlite3.connect(index_dir / "index.db", timeout=30.0)
+            try:
+                with meta:
+                    meta.execute("DELETE FROM metadata WHERE key = 'embedding_hash'")
+            finally:
+                meta.close()
 
         if publish_generation(index_dir, new_name, expected_parent=parent):
             keep = {new_name} | ({parent} if parent else set())

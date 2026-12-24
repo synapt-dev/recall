@@ -746,6 +746,7 @@ def test_cmd_resume_cold_ab_store_split_builds_into_A_and_renders_the_new_turn(o
     a_index = a / ".synapt" / "recall" / "index"
     a_index.mkdir(parents=True)
     b.mkdir()
+    (a / ".synapt" / ".gitignore").write_text("*\n")  # as after setup: the lock then asks git nothing
 
     # A: one OLD turn, and an archive+manifest that AGREE (cheap FRESH).
     _write_turn(a_index / "recall.db", "aaaaaaaa:t0", 0, "the OLD question", "old answer")

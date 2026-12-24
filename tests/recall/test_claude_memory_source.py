@@ -126,6 +126,27 @@ class TestAdmitAndIndexClaudeMemory:
         assert result.relative_path == "vorn_mat_lane.md"
         assert "reratifies" in result.content
 
+    def test_the_index_goes_in_the_store_of_the_root_named_not_one_further_up(self, tmp_path, monkeypatch):
+        from synapt.recall.claude_memory_source import admit_and_index_claude_memory
+
+        outer = _make_gripspace(tmp_path)
+        named = outer / "drafts"
+        named.mkdir()
+        home = tmp_path / "home"
+        _write_memory_files(home, named)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("SYNAPT_RECALL_ROOT", raising=False)
+        monkeypatch.delenv("GRIPSPACE_ROOT", raising=False)
+        monkeypatch.setattr(Path, "home", lambda: home)
+        assert project_data_dir(named) == project_data_dir(outer)  # control: a second look at the root goes up
+        monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(named))
+
+        receipt = admit_and_index_claude_memory()
+
+        assert receipt is not None and receipt.documents_seen == 2
+        assert (named / ".synapt" / "recall" / "source_index" / "claude_memory.db").is_file()
+        assert not (outer / ".synapt").exists()
+
     def test_indexes_a_memory_dir_that_exists_only_under_the_configured_root(
         self, tmp_path, monkeypatch
     ):

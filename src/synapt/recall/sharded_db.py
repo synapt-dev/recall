@@ -15,6 +15,7 @@ See issue #89 for the full design.
 
 from __future__ import annotations
 
+import functools
 import heapq
 import logging
 import sqlite3
@@ -25,7 +26,21 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 from synapt.recall.sharding import is_sharded, list_shards, shard_name_for_index
-from synapt.recall.storage import RecallDB
+from synapt.recall.storage import RecallDB, _schema_reads_alone, load_embedding_matrix
+
+
+def _flat_vector_count(path: Path) -> "int | None":
+    """Vectors in a flat mirror shard, or None when it cannot be read."""
+    if not path.exists():
+        return None
+    try:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            return conn.execute("SELECT count(embedding) FROM chunks").fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
 
 
 def _wal_checkpoint_complete(conn: sqlite3.Connection, attempts: int = 3, wait_ms: int = 200) -> bool:
@@ -65,12 +80,13 @@ def _timestamp_activity(value: str) -> tuple[int, str]:
 INDEX_ONLY_FALLTHROUGH = frozenset({
     "access_log_count", "access_summary", "archive_cold_clusters", "chunk_link_count", "classify_all_clusters",
     "clear_query_tail", "clear_query_tail_session", "cluster_count", "cluster_fts_search", "clusters_for_chunk",
-    "compact_access_log", "decay_distribution", "find_summary_by_content_hash", "get_access_stats",
+    "compact_access_log", "decay_distribution", "delete_metadata", "find_summary_by_content_hash", "get_access_stats",
     "get_cached_shard_overview", "get_chunk_cluster_id", "get_chunk_cluster_map", "get_cluster",
     "get_cluster_chunks", "get_cluster_summary", "get_cross_links_batch", "get_knowledge_embeddings",
     "get_knowledge_embeddings_by_id", "get_knowledge_embeddings_by_ids", "get_knowledge_rowid",
     "get_knowledge_rowids_without_embeddings", "get_metadata", "has_chunk_links", "items_at_tier", "knowledge_count",
-    "knowledge_lineage", "load_clusters", "load_query_tail_chunk_by_rowid", "load_query_tail_chunks",
+    "knowledge_lineage", "load_clusters", "load_query_tail_chunk_by_rowid",
+    "load_query_tail_chunk_headers", "load_query_tail_chunks",
     "load_query_tail_chunks_by_rowids", "load_query_tail_chunks_for_source", "load_query_tail_cursor",
     "load_query_tail_cursor_for_session", "load_query_tail_cursors", "load_query_tail_overview_rows",
     "load_timeline_clusters", "mtime", "path", "query_tail_chunk_count", "query_tail_chunk_refs",
@@ -78,6 +94,8 @@ INDEX_ONLY_FALLTHROUGH = frozenset({
     "query_tail_id_rowid_map", "query_tail_suppressed_sessions", "recompute_decay_scores", "replace_query_tail",
     "save_chunk_links", "save_knowledge_embeddings", "set_cached_shard_overview", "set_metadata",
     "update_promotion_tier",
+    # the one-builder claim for the chunk-embedding build: touches the metadata table only
+    "claim_embedding_build", "embedding_build_claim", "heartbeat_embedding_build", "release_embedding_build",
 })
 
 
@@ -98,9 +116,16 @@ class ShardedRecallDB:
     access tracking).
     """
 
-    def __init__(self, index_db: RecallDB, data_dbs: list[RecallDB] | None = None):
+    def __init__(
+        self,
+        index_db: RecallDB,
+        data_dbs: list[RecallDB] | None = None,
+        read_only_shards: frozenset[int] | None = None,
+    ):
         self._index = index_db
         self._data_dbs = data_dbs or []
+        # Shard indexes (1-based) that are attached to be read and never written: a stranded recall.db base.
+        self._read_only_shards = frozenset(read_only_shards or ())
 
     @staticmethod
     def _encode_chunk_rowid(shard_idx: int, rowid: int) -> int:
@@ -122,17 +147,32 @@ class ShardedRecallDB:
     def _overlay_rowid(rowid: int) -> int:
         return -rowid
 
-    def _overlay_ids(self) -> set[str]:
-        return set(self._index.query_tail_id_rowid_map())
-
     def _suppressed_base_sessions(self) -> set[str]:
         return self._index.query_tail_suppressed_sessions()
 
     def _base_chunk_visible(self, chunk) -> bool:  # noqa: ANN001
         return chunk.session_id not in self._suppressed_base_sessions()
 
-    def _merge_overlay_chunks(self, chunks):  # noqa: ANN001, ANN201
-        overlay = self._index.load_query_tail_chunks()
+    def _visible_base_hits(self, db: RecallDB, hits, suppressed: set[str]):  # noqa: ANN001, ANN205
+        """The base FTS hits a reader can see: not replaced by a query-tail row, not in a suppressed session.
+
+        Reads the id and session of the hits only, and asks the tail about those ids only, so a lookup's cost
+        follows its hit count rather than the size of the store. The reads stay fresh on every call: the tail
+        can change between two lookups (another connection refreshes it).
+        """
+        hits = list(hits)
+        if not hits:
+            return []
+        refs = db.chunk_refs_for_rowids([rowid for rowid, _ in hits])
+        replaced = self._index.query_tail_ids_among([ref[0] for ref in refs.values()])
+        visible = []
+        for rowid, score in hits:
+            chunk_id, session_id = refs.get(rowid, (None, None))
+            if chunk_id not in replaced and session_id not in suppressed:
+                visible.append((rowid, score))
+        return visible
+
+    def _merge_overlay_chunks(self, chunks, overlay):  # noqa: ANN001, ANN201
         overlay_ids = {chunk.id for chunk in overlay}
         suppressed = self._suppressed_base_sessions()
         return [
@@ -150,7 +190,7 @@ class ShardedRecallDB:
         return grouped
 
     @classmethod
-    def open(cls, index_dir: Path) -> ShardedRecallDB:
+    def open(cls, index_dir: Path, deadline: float | None = None) -> ShardedRecallDB:
         """Open a sharded or monolithic recall database.
 
         Auto-detects layout:
@@ -166,14 +206,21 @@ class ShardedRecallDB:
         rebuild in progress. An index never rebuilt since this system
         landed has no CURRENT yet; falls back to the flat legacy layout
         (shards directly under ``index_dir``) unchanged.
+
+        ``deadline`` (a time.monotonic() value) is handed to every RecallDB
+        as it is, so N+1 opens share one bound rather than one each.
         """
         if is_sharded(index_dir):
-            index_db = RecallDB(index_dir / "index.db")
-            data_dbs = [RecallDB(p) for p in list_shards(cls._data_shard_dir(index_dir))]
-            return cls(index_db, data_dbs)
+            index_db = RecallDB(index_dir / "index.db", deadline=deadline)
+            shard_paths = list_shards(cls._data_shard_dir(index_dir))
+            data_dbs = [RecallDB(p, deadline=deadline) for p in shard_paths]
+            if not shard_paths:
+                data_dbs = cls._stranded_base(index_dir, immutable=False)
+            read_only = frozenset(range(1, len(data_dbs) + 1)) if not shard_paths else frozenset()
+            return cls(index_db, data_dbs, read_only)
 
         # Monolithic: single recall.db serves as both index and data
-        db = RecallDB(index_dir / "recall.db")
+        db = RecallDB(index_dir / "recall.db", deadline=deadline)
         return cls(db, [])
 
     @classmethod
@@ -187,16 +234,44 @@ class ShardedRecallDB:
         if is_sharded(index_dir):
             index_db = RecallDB.open_readonly(index_dir / "index.db", immutable=immutable)
             try:
-                data_dbs = [
-                    RecallDB.open_readonly(p, immutable=immutable)
-                    for p in list_shards(cls._data_shard_dir(index_dir))
-                ]
+                shard_paths = list_shards(cls._data_shard_dir(index_dir))
+                data_dbs = [RecallDB.open_readonly(p, immutable=immutable) for p in shard_paths]
+                if not shard_paths:
+                    data_dbs = cls._stranded_base(index_dir, immutable=immutable)
             except Exception:
                 index_db.close()
                 raise
-            return cls(index_db, data_dbs)
+            read_only = frozenset(range(1, len(data_dbs) + 1)) if not shard_paths else frozenset()
+            return cls(index_db, data_dbs, read_only)
 
         return cls(RecallDB.open_readonly(index_dir / "recall.db", immutable=immutable), [])
+
+    @staticmethod
+    def _stranded_base(index_dir: Path, immutable: bool = False) -> list[RecallDB]:
+        """A read-only ``recall.db`` as the base, ONLY in the stranded state.
+
+        Stranded: ``index.db`` exists, no data shard exists (current generation or
+        flat dir), and ``recall.db`` still holds chunk rows. A store that has any
+        data shard never reads ``recall.db`` (a split leaves it behind, and reading
+        it again would count every chunk twice). Never writes, moves or deletes it;
+        any failure to open it falls back to no base, as before.
+        """
+        path = index_dir / "recall.db"
+        if not path.exists():
+            return []
+        db = None
+        try:
+            db = RecallDB.open_readonly(path, immutable=immutable)
+            if db.chunk_count() > 0:
+                return [db]
+        except Exception:
+            logger.debug("stranded recall.db unreadable: %s", path, exc_info=True)
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+        return []
 
     @staticmethod
     def _data_shard_dir(index_dir: Path) -> Path:
@@ -226,8 +301,8 @@ class ShardedRecallDB:
         self._index.upsert_knowledge_node(node)
 
     def knowledge_fts_search(self, query: str, limit: int = 20,
-                             include_historical: bool = False) -> list[tuple]:
-        return self._index.knowledge_fts_search(query, limit, include_historical)
+                             include_historical: bool = False, sentence_ends: bool = True) -> list[tuple]:
+        return self._index.knowledge_fts_search(query, limit, include_historical, sentence_ends)
 
     def knowledge_by_rowid(self, rowids: list[int]) -> dict[int, dict]:
         return self._index.knowledge_by_rowid(rowids)
@@ -301,8 +376,25 @@ class ShardedRecallDB:
             all_chunks = []
             for db in self._data_dbs:
                 all_chunks.extend(db.load_chunks())
-            return self._merge_overlay_chunks(all_chunks)
-        return self._merge_overlay_chunks(self._index.load_chunks())
+            return self._merge_overlay_chunks(all_chunks, self._index.load_query_tail_chunks())
+        return self._merge_overlay_chunks(self._index.load_chunks(), self._index.load_query_tail_chunks())
+
+    def load_turns_not_read(self, read_now: set[str]) -> list["TranscriptChunk"]:  # noqa: F821
+        """``RecallDB.load_turns_not_read`` over every chunk shard."""
+        return [chunk for _, db in self._iter_data_shards() for chunk in db.load_turns_not_read(read_now)]
+
+    def session_ids(self) -> set[str]:
+        """Every session with a turn in the tail or in a chunk shard."""
+        found = self._index.session_ids("query_tail_chunks")
+        for _, db in self._iter_data_shards():
+            found |= db.session_ids()
+        return found
+
+    def names_beside(self, session_ids: set[str]) -> dict[str, str]:
+        """``RecallDB.names_beside`` over the tail and every chunk shard."""
+        from synapt.recall.storage import _names_beside
+
+        return _names_beside(session_ids, self._index, [db for _, db in self._iter_data_shards()])
 
     def session_indexed_extent(self, session_id: str) -> dict | None:
         """Return the furthest base-only byte extent across chunk shards."""
@@ -316,13 +408,17 @@ class ShardedRecallDB:
         return max(extents, key=lambda item: item["observed_complete_offset"])
 
     def load_chunk_headers(self) -> list["TranscriptChunk"]:  # noqa: F821
-        """Load lightweight chunk metadata from all shards."""
+        """Load lightweight chunk metadata from all shards, the side table's rows included.
+
+        A side-table row's text is read when a hit needs it, by its negative rowid, as a shard row's is.
+        """
+        overlay = self._index.load_query_tail_chunk_headers()
         if self._data_dbs:
             all_chunks = []
             for db in self._data_dbs:
                 all_chunks.extend(db.load_chunk_headers())
-            return self._merge_overlay_chunks(all_chunks)
-        return self._merge_overlay_chunks(self._index.load_chunk_headers())
+            return self._merge_overlay_chunks(all_chunks, overlay)
+        return self._merge_overlay_chunks(self._index.load_chunk_headers(), overlay)
 
     def distinct_tools_files(self) -> tuple[set[str], set[str]]:
         """Distinct tools/files over the visible chunk population, no hydration.
@@ -335,8 +431,7 @@ class ShardedRecallDB:
         both an excluded and a kept chunk must survive, and subtraction
         would drop it.
         """
-        overlay = self._index.load_query_tail_chunks()
-        overlay_ids = {chunk.id for chunk in overlay}
+        overlay_ids = {chunk_id for chunk_id, _ in self._index.query_tail_chunk_refs()}
         suppressed = self._suppressed_base_sessions()
         sources = self._data_dbs if self._data_dbs else [self._index]
         tools: set[str] = set()
@@ -348,10 +443,45 @@ class ShardedRecallDB:
             )
             tools |= t
             files |= f
-        for chunk in overlay:
-            tools.update(chunk.tools_used)
-            files.update(chunk.files_touched)
-        return tools, files
+        t, f = self._index.distinct_tools_files(table="query_tail_chunks")
+        return tools | t, files | f
+
+    def summary(self) -> dict:
+        """The index's totals, asked of the store: the same dict as ``TranscriptIndex.stats()`` on an index
+        loaded without embeddings, with no chunk list built. A whole index costs over 1 GB on a large store, to print a page of counts."""
+        overlay_ids = {chunk_id for chunk_id, _ in self._index.query_tail_chunk_refs()}
+        suppressed = self._suppressed_base_sessions()
+        count, sessions, earliest, latest = 0, set(), "", ""
+
+        def add(session_id: str, timestamp: str) -> None:
+            nonlocal count, earliest, latest
+            count += 1
+            sessions.add(session_id)
+            if timestamp:
+                earliest = min(earliest or timestamp, timestamp)
+                latest = max(latest, timestamp)
+
+        for db in self._data_dbs or [self._index]:
+            for chunk_id, session_id, timestamp in db.iter_chunk_keys():
+                if chunk_id not in overlay_ids and session_id not in suppressed:
+                    add(session_id, timestamp)
+        for _, session_id, timestamp in self._index.iter_chunk_keys("query_tail_chunks"):
+            add(session_id, timestamp)
+        if not count:
+            return {"chunk_count": 0, "session_count": 0}
+        tools, files = self.distinct_tools_files()
+        return {
+            "chunk_count": count,
+            "session_count": len(sessions),
+            "date_range": {"earliest": earliest, "latest": latest},
+            "avg_chunks_per_session": count / len(sessions),
+            "total_tools_used": len(tools),
+            "total_files_touched": len(files),
+            "embeddings_active": self.has_embeddings(),
+            "embedding_provider": None,
+            "storage_backend": "sqlite",
+            "knowledge_count": self.knowledge_count(),
+        }
 
     def load_chunk_by_rowid(self, rowid: int):  # noqa: ANN201
         """Load one chunk by shard-qualified rowid."""
@@ -401,6 +531,20 @@ class ShardedRecallDB:
             for rowid, chunk in loaded.items()
             if rowid < 0 or chunk.session_id not in suppressed
         }
+
+    def load_chunks_by_ids(self, ids: list[str]) -> list["TranscriptChunk"]:  # noqa: F821
+        """The chunks with these ids from the overlay, then the shards; a base chunk of a session the overlay
+        suppresses is not visible."""
+        chunks = self._index.load_query_tail_chunks_by_ids(ids)
+        found = {c.id for c in chunks}
+        for _, db in self._iter_data_shards():
+            missing = [i for i in ids if i not in found]
+            if not missing:
+                break
+            visible = [c for c in db.load_chunks_by_ids(missing) if self._base_chunk_visible(c)]
+            chunks.extend(visible)
+            found.update(c.id for c in visible)
+        return chunks
 
     def _shard_overview(
         self, db: RecallDB, generation_name: str | None, schema_version: int
@@ -624,8 +768,7 @@ class ShardedRecallDB:
         if self._data_dbs:
             if limit <= 0:
                 return []
-            total = self.chunk_count()
-            if total == 0:
+            if not self.has_chunks():
                 return []
             samples: list[str] = []
             remaining = limit
@@ -634,6 +777,10 @@ class ShardedRecallDB:
                 for shard_idx, db in self._iter_data_shards()
             ]
             non_empty = [(shard_idx, db, count) for shard_idx, db, count in shard_info if count > 0]
+            # The draw comes from the data shards only, so the shards' own counts are the weights. The visible
+            # total also counts query-tail rows that are in no shard (and reads every one to count them), which
+            # would shrink each share and return fewer than ``limit`` texts.
+            total = sum(count for _, _, count in non_empty)
             for pos, (_, db, shard_total) in enumerate(non_empty):
                 target = max(1, round(limit * shard_total / total))
                 non_empty_left = len(non_empty) - pos
@@ -646,20 +793,35 @@ class ShardedRecallDB:
         return self._index.sample_chunk_texts(limit=limit)
 
     def chunk_count(self) -> int:
-        """Number of chunks across all data shards, or monolithic DB."""
+        """Number of chunks across all data shards, or monolithic DB.
+
+        A base chunk is hidden when its session is suppressed or its id is ANY overlay id, the reader's own rule
+        (``_merge_overlay_chunks``); ``chunk_count_hidden_by`` counts that union once, so no overlay id needs
+        filtering out first.
+        """
         suppressed = self._suppressed_base_sessions()
-        overlay_refs = self._index.query_tail_chunk_refs()
-        visible_overlay_ids = {
-            chunk_id
-            for chunk_id, session_id in overlay_refs
-            if session_id not in suppressed
-        }
+        overlay_ids = {chunk_id for chunk_id, _ in self._index.query_tail_chunk_refs()}
         base_count = 0
         for _, db in self._iter_data_shards():
             base_count += db.chunk_count()
-            base_count -= db.chunk_count_for_values("session_id", suppressed)
-            base_count -= db.chunk_count_for_values("id", visible_overlay_ids)
+            base_count -= db.chunk_count_hidden_by(suppressed, overlay_ids)
         return base_count + self._index.query_tail_chunk_count()
+
+    def has_chunks(self) -> bool:
+        """True when at least one chunk is visible, without listing the query-tail rows.
+
+        ``chunk_count()`` reads every tail row's id and session (a scan of rows that carry full chunk text) only
+        to subtract the overlay ids from the base count. A caller that asks "is there any chunk" needs none of
+        that: ``chunk_count()`` counts each tail row as visible, so one tail row settles it, and with none the
+        overlay subtracts nothing from the base.
+        """
+        if self._index.query_tail_chunk_count() > 0:
+            return True
+        suppressed = self._suppressed_base_sessions()
+        for _, db in self._iter_data_shards():
+            if db.chunk_count() - db.chunk_count_for_values("session_id", suppressed) > 0:
+                return True
+        return False
 
     def content_hash(self) -> str:
         """Hash chunk content across all shards in global timestamp order.
@@ -809,6 +971,7 @@ class ShardedRecallDB:
         self._data_dbs = [
             RecallDB(p) for p in list_shards(self._data_shard_dir(index_dir))
         ]
+        self._read_only_shards = frozenset()   # real shards now; a stranded base is no longer attached
 
         logger.info("save_chunks: published a new generation with %d chunks across %d shard(s)",
                      len(chunks), len(self._data_dbs))
@@ -854,7 +1017,6 @@ class ShardedRecallDB:
     def fts_search(self, query: str, limit: int = 100, **kwargs) -> list[tuple]:
         """FTS search across all shards, merging results by score.
         """
-        overlay_ids = self._overlay_ids()
         suppressed = self._suppressed_base_sessions()
         overlay_results = [
             (self._overlay_rowid(rowid), score)
@@ -864,32 +1026,20 @@ class ShardedRecallDB:
             all_results = list(overlay_results)
             for shard_idx, db in self._iter_data_shards():
                 shard_hits = db.fts_search(query, limit=limit, **kwargs)
-                chunk_ids = db.chunk_id_map()
-                sessions = db.chunk_session_map()
                 all_results.extend(
                     (self._encode_chunk_rowid(shard_idx, rowid), score)
-                    for rowid, score in shard_hits
-                    if chunk_ids.get(rowid) not in overlay_ids
-                    and sessions.get(rowid) not in suppressed
+                    for rowid, score in self._visible_base_hits(db, shard_hits, suppressed)
                 )
             # Sort by score descending (score is element [1])
             all_results.sort(key=lambda r: r[1], reverse=True)
             return all_results[:limit]
-        chunk_ids = self._index.chunk_id_map()
-        sessions = self._index.chunk_session_map()
-        base = [
-            (rowid, score)
-            for rowid, score in self._index.fts_search(query, limit=limit, **kwargs)
-            if chunk_ids.get(rowid) not in overlay_ids
-            and sessions.get(rowid) not in suppressed
-        ]
+        base = self._visible_base_hits(self._index, self._index.fts_search(query, limit=limit, **kwargs), suppressed)
         merged = base + overlay_results
         merged.sort(key=lambda row: row[1], reverse=True)
         return merged[:limit]
 
     def fts_search_raw(self, fts_query: str, limit: int = 100) -> list[tuple[int, float]]:
         """Execute a pre-built FTS query across all shards."""
-        overlay_ids = self._overlay_ids()
         suppressed = self._suppressed_base_sessions()
         overlay = [
             (self._overlay_rowid(rowid), score)
@@ -901,24 +1051,13 @@ class ShardedRecallDB:
             all_results = list(overlay)
             for shard_idx, db in self._iter_data_shards():
                 shard_hits = db.fts_search_raw(fts_query, limit=limit)
-                chunk_ids = db.chunk_id_map()
-                sessions = db.chunk_session_map()
                 all_results.extend(
                     (self._encode_chunk_rowid(shard_idx, rowid), score)
-                    for rowid, score in shard_hits
-                    if chunk_ids.get(rowid) not in overlay_ids
-                    and sessions.get(rowid) not in suppressed
+                    for rowid, score in self._visible_base_hits(db, shard_hits, suppressed)
                 )
             all_results.sort(key=lambda r: r[1], reverse=True)
             return all_results[:limit]
-        chunk_ids = self._index.chunk_id_map()
-        sessions = self._index.chunk_session_map()
-        base = [
-            (rowid, score)
-            for rowid, score in self._index.fts_search_raw(fts_query, limit=limit)
-            if chunk_ids.get(rowid) not in overlay_ids
-            and sessions.get(rowid) not in suppressed
-        ]
+        base = self._visible_base_hits(self._index, self._index.fts_search_raw(fts_query, limit=limit), suppressed)
         merged = base + overlay
         merged.sort(key=lambda row: row[1], reverse=True)
         return merged[:limit]
@@ -930,7 +1069,6 @@ class ShardedRecallDB:
         limit: int = 100,
     ) -> list[tuple[int, float]]:
         """Session-scoped FTS search across all data shards."""
-        overlay_ids = self._overlay_ids()
         suppressed = self._suppressed_base_sessions()
         overlay = [
             (self._overlay_rowid(rowid), score)
@@ -942,26 +1080,15 @@ class ShardedRecallDB:
             all_results = list(overlay)
             for shard_idx, db in self._iter_data_shards():
                 shard_hits = db.fts_search_by_session(query, session_ids, limit=limit)
-                chunk_ids = db.chunk_id_map()
-                sessions = db.chunk_session_map()
                 all_results.extend(
                     (self._encode_chunk_rowid(shard_idx, rowid), score)
-                    for rowid, score in shard_hits
-                    if chunk_ids.get(rowid) not in overlay_ids
-                    and sessions.get(rowid) not in suppressed
+                    for rowid, score in self._visible_base_hits(db, shard_hits, suppressed)
                 )
             all_results.sort(key=lambda r: r[1], reverse=True)
             return all_results[:limit]
-        chunk_ids = self._index.chunk_id_map()
-        sessions = self._index.chunk_session_map()
-        base = [
-            (rowid, score)
-            for rowid, score in self._index.fts_search_by_session(
-                query, session_ids, limit=limit
-            )
-            if chunk_ids.get(rowid) not in overlay_ids
-            and sessions.get(rowid) not in suppressed
-        ]
+        base = self._visible_base_hits(self._index, self._index.fts_search_by_session(
+            query, session_ids, limit=limit
+        ), suppressed)
         merged = base + overlay
         merged.sort(key=lambda row: row[1], reverse=True)
         return merged[:limit]
@@ -986,13 +1113,37 @@ class ShardedRecallDB:
             if sessions.get(rowid) not in suppressed
         }
 
-    def save_embeddings(self, embeddings: dict[int, list[float]]) -> None:
-        """Store chunk embeddings keyed by global sharded rowids."""
+    def embedded_rowids(self) -> set[int]:
+        """Global rowids that hold a full-width chunk embedding."""
+        if self._data_dbs:
+            return {
+                self._encode_chunk_rowid(shard_idx, rowid)
+                for shard_idx, db in enumerate(self._data_dbs, start=1)
+                for rowid in db.embedded_rowids()
+            }
+        return self._index.embedded_rowids()
+
+    def save_embeddings(self, embeddings: dict[int, list[float]], mirror: bool = True) -> set[int]:
+        """Store chunk embeddings keyed by global sharded rowids; returns the shard numbers written.
+
+        ``mirror=False`` leaves the flat mirror for a later :meth:`sync_flat_mirror`, so a build of many
+        batches copies each shard once instead of every shard after every batch.
+        """
         if self._data_dbs:
             grouped: dict[int, dict[int, list[float]]] = {}
             for rowid, emb in embeddings.items():
                 shard_idx, local_rowid = self._decode_chunk_rowid(rowid)
+                if shard_idx <= 0 or shard_idx in self._read_only_shards:
+                    # A stranded recall.db base is read, never written; its rows stay unembedded until a build. Query-tail
+                    # rows have negative rowids (shard index -1), no shard to write to, and are skipped the same way.
+                    continue
                 grouped.setdefault(shard_idx, {})[local_rowid] = emb
+            if not grouped and embeddings:
+                return set()
+            if not mirror:
+                for shard_idx, shard_embs in grouped.items():
+                    self._data_dbs[shard_idx - 1].save_embeddings(shard_embs)
+                return set(grouped)
             not_checkpointed: list[str] = []
             for shard_idx, shard_embs in grouped.items():
                 db = self._data_dbs[shard_idx - 1]
@@ -1004,14 +1155,48 @@ class ShardedRecallDB:
             from synapt.recall.generations import resync_flat_layout
 
             resync_flat_layout(self._index.path.parent, not_checkpointed=not_checkpointed)
-            return
+            return set(grouped)
         self._index.save_embeddings(embeddings)
+        return set()
+
+    def sync_flat_mirror(self, dirty: set[int]) -> None:
+        """Mirror the shards in *dirty*, and any whose flat copy holds a different number of vectors (a build
+        that was killed before this step), into the flat layout."""
+        from synapt.recall.generations import read_current_generation, resync_flat_layout
+
+        index_dir = self._index.path.parent
+        if not self._data_dbs or read_current_generation(index_dir) is None:
+            return
+        need: dict[str, RecallDB] = {}
+        for shard_idx, db in enumerate(self._data_dbs, start=1):
+            name = shard_name_for_index(shard_idx)
+            if shard_idx in dirty or _flat_vector_count(index_dir / name) != db.embedded_chunk_count():
+                need[name] = db
+        if not need:
+            return
+        not_checkpointed = [name for name, db in need.items() if not _wal_checkpoint_complete(db._conn)]
+        resync_flat_layout(index_dir, not_checkpointed=not_checkpointed, only=set(need))
 
     def has_embeddings(self) -> bool:
         """True if any chunk-bearing database has stored embeddings."""
         if self._data_dbs:
             return any(db.has_embeddings() for db in self._data_dbs)
         return self._index.has_embeddings()
+
+    def can_store_vector(self, rowid: int) -> bool:
+        """Whether the chunk with this rowid has a place for a vector: not in the side table (a negative rowid), nor in
+        an old recall.db that is only read."""
+        return rowid >= 0 and self._decode_chunk_rowid(rowid)[0] not in self._read_only_shards
+
+    def base_chunk_count(self) -> int:
+        """How many stored chunks can carry an embedding: every base row, hidden ones too, and no side-table row."""
+        return sum(db.chunk_count() for db in self._data_dbs) if self._data_dbs else self._index.chunk_count()
+
+    def embedded_chunk_count(self) -> int:
+        """How many chunks carry a stored embedding, summed over the chunk-bearing databases."""
+        if self._data_dbs:
+            return sum(db.embedded_chunk_count() for db in self._data_dbs)
+        return self._index.embedded_chunk_count()
 
     def get_all_embeddings(self) -> dict[int, list[float]]:
         """Load all chunk embeddings keyed by global sharded rowids."""
@@ -1033,38 +1218,11 @@ class ShardedRecallDB:
         }
 
     def get_all_embeddings_numpy(self) -> "tuple[np.ndarray, list[int]]":
-        """Load chunk embeddings into a numpy matrix with global rowids."""
-        import numpy as np
-        suppressed = self._suppressed_base_sessions()
-        if self._data_dbs:
-            matrices, all_rowids = [], []
-            for shard_idx, db in self._iter_data_shards():
-                mat, rids = db.get_all_embeddings_numpy()
-                sessions = db.chunk_session_map()
-                keep = [
-                    pos
-                    for pos, rowid in enumerate(rids)
-                    if sessions.get(rowid) not in suppressed
-                ]
-                if keep:
-                    matrices.append(mat[keep])
-                    all_rowids.extend(
-                        self._encode_chunk_rowid(shard_idx, rids[pos])
-                        for pos in keep
-                    )
-            if not matrices:
-                return np.empty((0, 384), dtype=np.float32), []
-            return np.vstack(matrices), all_rowids
-        matrix, rowids = self._index.get_all_embeddings_numpy()
-        sessions = self._index.chunk_session_map()
-        keep = [
-            pos
-            for pos, rowid in enumerate(rowids)
-            if sessions.get(rowid) not in suppressed
-        ]
-        if not keep:
-            return np.empty((0, 384), dtype=np.float32), []
-        return matrix[keep], [rowids[pos] for pos in keep]
+        """Load chunk embeddings into one numpy matrix with global rowids."""
+        sources = [
+            (db, functools.partial(self._encode_chunk_rowid, shard_idx)) for shard_idx, db in self._iter_data_shards()
+        ] if self._data_dbs else [(self._index, None)]
+        return load_embedding_matrix(sources, self._suppressed_base_sessions())
 
     # -- Access tracking (always index DB) ---------------------------------
 
@@ -1175,3 +1333,28 @@ class ShardedRecallDB:
         yet created is still sharded, not monolithic.
         """
         return not is_sharded(self._index._path.parent)
+
+
+def open_for_stats(index_dir: Path) -> tuple[ShardedRecallDB | None, dict]:
+    """The store opened read-only and its ``summary()``, for a caller that prints counts and closes it.
+
+    ``(None, {})`` when the store cannot be read this way (no database yet, a schema older than the query tail, a
+    lock, damage, access rows an older build left in the index): the caller then loads the index as before, which
+    migrates the store or raises the named error.
+    """
+    recall_db = index_dir / "recall.db"
+    if not is_sharded(index_dir) and not (recall_db.exists() and _schema_reads_alone(recall_db)):
+        return None, {}
+    db = None
+    try:
+        db = ShardedRecallDB.open_readonly(index_dir)
+        if db._index._index_has_access_rows():
+            # Only an ordinary open moves these into access.db, where the counts are read.
+            db.close()
+            return None, {}
+        return db, db.summary()
+    except sqlite3.Error:
+        logger.debug("no read-only summary for %s", index_dir, exc_info=True)
+        if db is not None:
+            db.close()
+        return None, {}

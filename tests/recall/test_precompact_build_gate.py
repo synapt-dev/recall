@@ -49,6 +49,9 @@ def _isolate_the_config_layer(tmp_path, monkeypatch):
     clear_config_cache()
 
 
+_REAL_SYNC = cli._sync_after_rebuild  # taken before the fixture stubs it
+
+
 class _Recorder:
     """Records the calls this change gates, so the assertions are about what ran."""
 
@@ -168,6 +171,22 @@ def test_pass_runs_the_rebuild_and_releases_the_host_lock(precompact_env, monkey
     after = cli._acquire_build_lock(cli._host_synapt_dir(), timeout=0, name=cli._HOST_BUILD_LOCK)
     assert after is not None, "the host lock was not released after the rebuild"
     cli._release_build_lock(after)
+
+
+def test_a_refused_sync_still_writes_the_journal(precompact_env, monkeypatch, capsys):
+    """The sync runs just before the journal write, so its refusal must not leave the branch."""
+    from synapt.recall import archive
+    monkeypatch.setenv("SYNAPT_RECALL_MEM_FAKE", "100:7168:20.0:9")
+    monkeypatch.setattr(cli, "_sync_after_rebuild", _REAL_SYNC)
+    archive.save_sync_config(Path.cwd(), {"sync": {"provider": "hf", "auto_sync": True, "repo_id": "user/repo"}})
+
+    def refuse(*a, **k):
+        raise archive.SyncRefused("nothing was uploaded: x")
+
+    monkeypatch.setattr(archive, "upload_to_hf", refuse)
+    cli.cmd_hook(_args())
+    assert "sync refused. nothing was uploaded: x" in capsys.readouterr().err
+    assert precompact_env.journaled, "the journal write was skipped by a refused sync"
 
 
 def test_cannot_measure_rebuilds_and_says_so(precompact_env, monkeypatch, capsys):

@@ -70,12 +70,14 @@ def save_reminders(reminders: list[Reminder], path: Path | None = None) -> None:
 
 
 def add_reminder(text: str, sticky: bool = False, path: Path | None = None) -> Reminder:
-    """Add a new reminder and persist to disk."""
+    """Add a new reminder and persist to disk, without what looks like a secret in *text*."""
+    from synapt.recall.scrub import scrub_text
+
     path = path or _reminders_path()
     reminders = load_reminders(path)
     reminder = Reminder(
         id=uuid.uuid4().hex[:8],
-        text=text,
+        text=scrub_text(text),
         created_at=datetime.now(timezone.utc).isoformat(),
         sticky=sticky,
     )

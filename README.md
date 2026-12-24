@@ -50,27 +50,33 @@ Agent skill files for repository-native use live in:
 For the default Claude Code path:
 
 ```bash
-uv tool install "synapt[all]"
+uv tool install synapt
 claude mcp add synapt -- synapt server
 synapt init
 ```
 
-No uv? `pipx install "synapt[all]"` works the same way. A plain `pip install` outside a virtualenv is refused by current Debian-family Pythons (`externally-managed-environment`, PEP 668).
+No uv? `pipx install synapt` works the same way. A plain `pip install` outside a virtualenv is refused by current Debian-family Pythons (`externally-managed-environment`, PEP 668).
 
 That gives you:
 - a project-local `.synapt/` memory store
 - indexed Claude Code and Codex transcripts
-- Claude hooks for automatic archive/build flow
-- the published Codex `dev-loop` skill installed into `${CODEX_HOME:-~/.codex}/skills/dev-loop/`
+- keyword search over both
+
+The base install is small (about 40 MB in our test) and its search is keyword-only.
+
+**Optional second step, semantic search:** `uv tool install "synapt[all]"` adds the embedding provider, the integrations and the code index. It is several GB: the closest install we measured, the `full-runtime` extra (which `all` includes), was about 6 GB and eight minutes on a CPU-only Linux box, much of it GPU packages (torch, nvidia), and `all` adds more. In that test it fell back to keyword search without saying why. We are fixing that; until then, start with the base install.
+
+`synapt init` changes nothing outside the project. To also write the Claude hooks for automatic archive and build, run `synapt init --install-hooks`; the `claude mcp add` line above is the MCP registration, and `synapt init --register-mcp` runs it for you.
 
 ### If you are an AI agent setting this up
 
 ```bash
-uv tool install "synapt[all]"   # full install: embedding provider, integrations, code index (several GB)
-synapt init                 # run once, in the project root
+uv tool install synapt
+synapt init
 ```
 
-(`uv tool install synapt` alone is small, but its search is keyword-only.)
+The first line is a small install with keyword search. Run `synapt init` once, in the project root.
+(`uv tool install "synapt[all]"` adds the embedding provider, integrations and code index; it is several GB.)
 Start the MCP server with `synapt server` (stdio). Then:
 
 | When | Call |
@@ -79,6 +85,7 @@ Start the MCP server with `synapt server` (stdio). Then:
 | Before answering anything about the past | `recall_quick(query=…)`; use `recall_search` when you need more |
 | A saved fact changed | `recall_save(node_id=<id>, content=<the new fact>, category=<same category>)`; do not save a second node |
 | Two saved facts disagree | `recall_contradict(action="correct", old_node_id=<id>, new_content=…, reason=…)` |
+| Name an existing node as the newer fact | `recall_contradict(action="correct", old_node_id=<id>, successor_node_id=<existing id>, reason=…)` (no node minted; old node must be active; a lineage walk does not follow `superseded_by`, so to read the chain of corrections walk `superseded_by` from node to node) |
 | The user asks you to forget something | `recall_save(node_id=<id>, retract=true)`; it no longer appears in search |
 | You need a retracted fact back deliberately | `recall_save(node_id=<id>, content=<the fact>, category=<its category>, restore_retracted=true)`; updating a retracted node is otherwise refused — retraction is not silently undone |
 | End of a working session | `recall_journal(action="write", focus=…, done=…, decisions=…, next_steps=…)` |
@@ -102,7 +109,7 @@ A fresh project has an empty index until the first save; that is normal.
 Recommended:
 
 ```bash
-uv tool install "synapt[all]"
+uv tool install synapt
 claude mcp add synapt -- synapt server
 synapt init
 ```
@@ -112,7 +119,7 @@ synapt init
 Install:
 
 ```bash
-uv tool install "synapt[all]"
+uv tool install synapt
 ```
 
 Add to `~/.codex/config.toml`:
@@ -226,25 +233,29 @@ synapt plugs into popular agent frameworks as a drop-in memory backend. Each ada
 Install all integration dependencies at once:
 
 ```bash
-pip install synapt[all-integrations]
+pip install "synapt[all-integrations]"
 ```
 
 Or install only the ones you need:
 
 ```bash
-pip install synapt[anthropic]    # Anthropic Memory Tool
-pip install synapt[openai]       # OpenAI Agents SDK
-pip install synapt[google-adk]   # Google ADK
-pip install synapt[langchain]    # LangChain
-pip install synapt[crewai]       # CrewAI
+pip install "synapt[anthropic]"
+pip install "synapt[openai]"
+pip install "synapt[google-adk]"
+pip install "synapt[langchain]"
+pip install "synapt[crewai]"
 ```
+
+In order, these are for the Anthropic Memory Tool, the OpenAI Agents SDK, Google ADK, LangChain and CrewAI.
+
+These extras, `all-integrations` included, add the frameworks' client packages and nothing else. recall's hybrid search (embeddings beside keyword matching) also needs an embedding provider in the same environment. Without one, recall's search uses keyword matching and logs a line saying so.
 
 ### Anthropic Memory Tool
 
-`SynaptMemoryTool` is a drop-in replacement for `BetaAbstractMemoryTool`. It presents recall's knowledge graph as a virtual filesystem that Claude can view, create, edit, and search. All writes are persisted as durable recall knowledge nodes.
+`SynaptMemoryTool` is a drop-in replacement for `BetaAbstractMemoryTool`. It presents recall's knowledge graph as a virtual filesystem that Claude can view, create and edit. All writes are persisted as durable recall knowledge nodes.
 
 ```bash
-pip install synapt[anthropic]
+pip install "synapt[anthropic]"
 ```
 
 **Before** (default memory, no cross-session persistence):
@@ -260,7 +271,7 @@ response = client.beta.messages.run_tools(
 ).until_done()
 ```
 
-**After** (recall-backed memory with hybrid search):
+**After** (recall-backed memory):
 
 ```python
 from anthropic import Anthropic
@@ -278,12 +289,14 @@ response = client.beta.messages.run_tools(
 
 An async variant (`SynaptAsyncMemoryTool`) is available for `AsyncAnthropic` clients.
 
+What `create`, `str_replace` and `insert` write is saved to recall as knowledge that later sessions can see. Known limit: a later session lists it under a new name, and `delete`, `rename` or `str_replace` there leaves the earlier text in recall. To search recall yourself, call `memory.get_context("your question")`; what kind of search that is depends on your install, see the note above.
+
 ### OpenAI Agents SDK
 
 `SynaptSession` is a session persistence adapter for the Agents SDK `Session` protocol. Items are stored in SQLite with non-blocking async DB access. Recall search and memory context are available as convenience methods.
 
 ```bash
-pip install synapt[openai]
+pip install "synapt[openai]"
 ```
 
 **Before** (default SQLiteSession, no cross-session search):
@@ -314,10 +327,10 @@ session.save_to_recall("Always use UTC timestamps", category="convention")
 
 ### Google ADK
 
-`SynaptMemoryService` is a drop-in replacement for ADK's `InMemoryMemoryService`. Session events are indexed in recall's knowledge graph; `search_memory` uses hybrid retrieval instead of keyword matching.
+`SynaptMemoryService` is a drop-in replacement for ADK's `InMemoryMemoryService`. Session events are saved as recall knowledge nodes, so they outlast the process; `search_memory` returns those of the same app and user that share words with the query.
 
 ```bash
-pip install synapt[google-adk]
+pip install "synapt[google-adk]"
 ```
 
 **Before** (default in-memory, keyword-only search):
@@ -330,7 +343,7 @@ memory = InMemoryMemoryService()
 agent = LlmAgent(model="gemini-2.5-flash", name="my_agent", memory_service=memory)
 ```
 
-**After** (recall-backed, hybrid search):
+**After** (recall-backed, kept on disk):
 
 ```python
 from google.adk.agents import LlmAgent
@@ -345,7 +358,7 @@ agent = LlmAgent(model="gemini-2.5-flash", name="my_agent", memory_service=memor
 `SynaptChatMessageHistory` implements LangChain's `BaseChatMessageHistory`. Messages are stored in SQLite with WAL mode; recall search and knowledge persistence are one method call away.
 
 ```bash
-pip install synapt[langchain]
+pip install "synapt[langchain]"
 ```
 
 ```python
@@ -356,7 +369,7 @@ history = SynaptChatMessageHistory(session_id="user-123")
 history.add_messages([HumanMessage(content="hello")])
 print(history.messages)
 
-# Semantic search across all indexed sessions
+# Search across all indexed sessions
 results = history.search("deployment config")
 
 # Persist a decision as a durable knowledge node
@@ -367,10 +380,10 @@ Works with `RunnableWithMessageHistory`, `ConversationChain`, and any LangChain 
 
 ### CrewAI
 
-`SynaptMemory` provides long-term memory storage for CrewAI crews, backed by recall's hybrid search.
+`SynaptMemory` provides long-term memory storage for CrewAI crews. Records are kept on disk and saved to recall as well. Known limit: its search does not rank by meaning yet; with CrewAI 1.15.17 every record gets the same similarity.
 
 ```bash
-pip install synapt[crewai]
+pip install "synapt[crewai]"
 ```
 
 ```python
@@ -385,44 +398,17 @@ crew = Crew(
 crew.kickoff()
 ```
 
-### Google ADK
+### Claude Code
 
-`SynaptMemoryService` implements ADK's `BaseMemoryService` with tenant-scoped search and persistence.
-
-```bash
-pip install synapt[google-adk]
-```
-
-```python
-from synapt.integrations.google_adk import SynaptMemoryService
-
-memory = SynaptMemoryService()
-# search_memory scopes results by app_name and user_id
-# add_memory persists with tenant tags for isolation
-```
-
-### Claude Code (native memory backend)
-
-Replace Claude Code's built-in memory with recall-backed persistent memory in one line:
-
-```python
-from synapt.integrations.anthropic import SynaptMemoryTool
-
-# Drop-in replacement for BetaLocalFilesystemMemoryTool
-tool = SynaptMemoryTool()
-```
-
-Every `create`, `view`, `str_replace`, and `search` call now goes through recall: files are persisted, content is enriched, and search returns semantically relevant results across sessions. No configuration needed; `pip install "synapt[all]"` includes everything.
-
-For MCP-based recall (search, journals, channels, 20+ tools):
+recall joins Claude Code as an MCP server (search, journals, channels, 20+ tools):
 
 ```bash
-uv tool install "synapt[all]"
+uv tool install synapt
 claude mcp add synapt -- synapt server
 synapt init
 ```
 
-`synapt init` installs session hooks for automatic transcript archiving.
+`synapt init --install-hooks` writes the session hooks for automatic transcript archiving into `~/.claude/settings.json` (plain `synapt init` does not touch your Claude settings).
 
 The repository's `claude-plugin/` package also owns a bounded `SessionStart`
 hook. Install it from this repository's marketplace:
@@ -445,7 +431,7 @@ for the marketplace and plugin consent, then keeps the plugin updated.
 Install synapt and register the MCP server:
 
 ```bash
-uv tool install "synapt[all]"
+uv tool install synapt
 ```
 
 Add to `~/.codex/config.toml`:
@@ -471,8 +457,6 @@ Then initialize the project:
 ```bash
 synapt init
 ```
-
-`synapt init` installs the `dev-loop` skill automatically, giving Codex recall search, channel coordination, and journal access.
 
 The repository's `codex-plugin/` package owns the equivalent bounded
 `SessionStart` hook and the bounded `SessionEnd` recovery checkpoint. A
@@ -526,7 +510,7 @@ or report the caller's identity from it.
 
 ### Running several agents on a 16 GB machine
 
-An automatic index build (a compaction's rebuild, or an explicit `synapt recall catchup`) skips itself when free plus inactive memory is under 6 GB, and a session start's catchup does not build at all, so a machine with several agents open can go days without a fresh index. When that happens `synapt resume` and the session-start banner say so in one line, for example "index last built 2026-09-26; automatic build deferred 3 times (memory floor); run synapt build"; close a few agents and run `synapt build` yourself, or set `SYNAPT_BUILD_MIN_FREE_GB` to a lower floor if you accept the memory cost.
+An automatic index build (a compaction's rebuild, or an explicit `synapt recall catchup`) skips itself when free plus inactive memory is under 6 GB, and a session start's catchup does not build at all, so a machine with several agents open can go days without a fresh index. When that happens `synapt resume` and the session-start banner say so in one line, for example "index last built 2026-09-26; automatic build deferred 3 times (memory floor); run synapt recall build --no-embeddings"; close a few agents and run `synapt recall build` yourself, or set `SYNAPT_BUILD_MIN_FREE_GB` to a lower floor if you accept the memory cost.
 
 ## What `synapt init` does
 
@@ -537,13 +521,21 @@ synapt init
 ```
 
 It will:
-1. archive project-relevant Claude Code and Codex transcripts
-2. build the `.synapt/recall/index/recall.db` search index
-3. register the Synapt MCP server in Claude Code when the `claude` CLI is available
-4. install Claude hooks for bounded `SessionStart`, bounded `SessionEnd`
-   checkpoint capture, and `PreCompact`
-5. deploy the packaged Codex `dev-loop` skill
-6. add `.synapt/` to `.gitignore`
+1. add `.synapt/` to `.gitignore`
+2. archive project-relevant Claude Code and Codex transcripts
+3. build the `.synapt/recall/index/recall.db` search index
+
+It writes nothing outside the project, and it prints what it left undone with the
+command for each. Two flags add the edits outside it, and each says what it will
+write before it does:
+
+- `--register-mcp` registers the Synapt MCP server in Claude Code (runs
+  `claude mcp add`, which edits Claude Code's MCP config; `--global` makes it
+  user-wide)
+- `--install-hooks` writes bounded `SessionStart`, bounded `SessionEnd`
+  checkpoint capture, and `PreCompact` hooks into `~/.claude/settings.json`,
+  each calling the absolute path of the `synapt` it was run from. A settings
+  file that is not valid JSON is left untouched.
 
 `synapt recall setup` remains available as the explicit recall-scoped equivalent.
 
@@ -557,8 +549,13 @@ Search prior sessions, file history, timelines, and journals on one machine.
 
 ```bash
 synapt recall search "how did we fix auth"
-synapt recall files "src/auth.py"
-synapt recall timeline
+```
+
+File history and timelines are MCP tools your agent calls:
+
+```python
+recall_files(pattern="src/auth.py")
+recall_timeline()
 ```
 
 ### 2. Multi-agent memory
@@ -595,27 +592,25 @@ Use synapt as the memory and coordination substrate beneath higher-level agent o
 
 LOCOMO evaluates long conversational memory over 10 conversations and 1540 QA pairs.
 
-*Selected published LOCOMO results as of 2026-05-21. Methodologies vary across systems including judge model, benchmark harness, and conversation count. This table does not present a comparable leaderboard. synapt's 72.4 is the March 2026 audited reproducible run under the gpt-4o-mini judge methodology matching the Mem0 paper. Rows marked `[methodology-caveat]` use different judge models or harnesses and are not directly comparable to synapt's audited run. Rows marked `[historical: ENGRAM paper]` reflect each system's score as published in the ENGRAM paper Table 1 with the shared gpt-4o-mini backbone, which may have been superseded by newer releases from those systems under different methodologies.*
+*Selected published LOCOMO results as of 2026-05-21. Methodologies vary across systems including judge model, benchmark harness, and conversation count. This table does not present a comparable leaderboard. synapt's 72.4 is from our audit of March 2026, with gpt-4o-mini as the judge. Rows marked `[methodology-caveat]` use different judge models or harnesses and are not directly comparable to synapt's audited run. Rows marked `[historical: ENGRAM paper]` reflect each system's score as published in the ENGRAM paper Table 1 with the shared gpt-4o-mini backbone, which may have been superseded by newer releases from those systems under different methodologies.*
 
 | System | LOCOMO J-score | Multi-Hop | Temporal | Methodology / Source |
 |--------|---------------:|----------:|---------:|----------------------|
 | EverCore `[methodology-caveat]` | 93.05 | — | — | EverOS repo + EverMemOS paper ([arXiv:2601.02163](https://arxiv.org/abs/2601.02163)); judge/harness pending verification |
 | Hindsight `[methodology-caveat]` | 92.0 (AMB) / 89.61 (paper) | — | — | Hindsight AMB benchmark page + paper ([arXiv:2512.12818](https://arxiv.org/abs/2512.12818)) |
 | MemMachine `[methodology-caveat]` | 91.69 | — | — | [arXiv:2604.04853](https://arxiv.org/abs/2604.04853) + Apache-2.0 repo; gpt-4.1-mini agent mode |
-| Mem0 managed `[methodology-caveat]` | 91.8 / 90.2 | — | — | Mem0 docs May 2026; managed-platform optimizations not in OSS SDK |
+| Mem0 managed `[methodology-caveat]` | 92.5 (top 200) / 91.8 (top 50) | — | — | [mem0ai/memory-benchmarks](https://github.com/mem0ai/memory-benchmarks) README, read 2026-12-24; managed-platform optimizations not in OSS SDK |
 | Engram `[historical: ENGRAM paper]` | 77.55 ± 0.13 | 79.79 | 70.79 | ENGRAM paper Table 1 ([arXiv:2511.12960](https://arxiv.org/abs/2511.12960)); shared gpt-4o-mini backbone |
-| Zep\* (Memobase-team corrected) `[methodology-caveat]` | 75.14 | 66.04 | 79.79 | Memobase LOCOMO docs; supersedes the ENGRAM Zep row |
-| Memobase v0.0.37 `[methodology-caveat]` | 75.78 | 46.88 | **85.05** | Memobase LOCOMO docs; judge may be gpt-4o not gpt-4o-mini |
+| Zep\* (Memobase-team corrected) `[methodology-caveat]` | 75.14 | — | — | Memobase LOCOMO docs; supersedes the ENGRAM Zep row |
+| Memobase v0.0.37 `[methodology-caveat]` | 75.78 | — | **85.05** | Memobase LOCOMO docs; judge may be gpt-4o not gpt-4o-mini |
 | memOS `[historical: ENGRAM paper]` | 72.99 ± 0.14 | 63.70 | 72.68 | ENGRAM paper Table 1 |
 | Full-Context `[historical: ENGRAM paper]` | 72.60 ± 0.07 | — | — | ENGRAM paper Table 1; upper-bound control |
 | **synapt (audited)** | **72.4** | **70.92** | 59.19 | March 2026 audited rerun; gpt-4o-mini judge; Ministral 8B cloud enrich |
-| **synapt local-first** | **72.4** | 67.02 | 61.06 | March 2026 audited rerun; gpt-4o-mini judge; **local 3B on M2 Air** |
 | Mem0 `[historical: ENGRAM paper]` | 64.73 ± 0.17 | 57.85 | 53.34 | ENGRAM paper Table 1; Mem0's newer releases use different methodologies (see Mem0 managed row) |
 | Zep `[historical: ENGRAM paper]` | 42.29 ± 0.18 | 42.10 | 19.47 | ENGRAM paper Table 1; see Zep\* row for the Memobase-team corrected number |
 
 What matters for the pitch:
-- synapt's 72.4 is reproducible end-to-end against published methodology including the gpt-4o-mini judge, 1540 questions, and 10 conversations from the Mem0 paper
-- the local-first 3B path achieves the same audited overall score on commodity hardware
+- synapt's 72.4 was scored by gpt-4o-mini on the 1540 questions of LOCOMO's 10 conversations; the files of the audit's runs are not published
 - LOCOMO rankings shift with judge model, harness version, and OSS-versus-managed-platform scope. This table does not assert a leaderboard position
 
 Sources:
@@ -631,12 +626,7 @@ Sources:
 
 CodeMemo evaluates coding-memory tasks across factual recall, debugging context, architecture, temporal ordering, conventions, and cross-session continuity.
 
-*Comparison as of 2026-05-21. Single-evaluation snapshot under matched methodology.*
-
-| System | Overall |
-|--------|---------|
-| **synapt v0.6.2** | **90.51** |
-| Mem0 | 76.00 |
+No results are shown here. An earlier table compared synapt with another system; it was withdrawn on 2026-12-24, because the two were not scored on the same questions and its figures cannot be reproduced from files in this repository.
 
 Source:
 - [CodeMemo benchmark](evaluation/codememo/README.md)
@@ -661,10 +651,10 @@ Search a prior fix:
 synapt recall search "why did we disable snippets in retrieval-only mode"
 ```
 
-Find a file’s prior context:
+Find a file’s prior context (an MCP tool your agent calls):
 
-```bash
-synapt recall files "src/synapt/recall/channel.py"
+```python
+recall_files(pattern="src/synapt/recall/channel.py")
 ```
 
 Run Codex on a timed review loop:

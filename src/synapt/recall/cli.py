@@ -3,60 +3,63 @@
 
 Usage:
     # One-time setup: build index, register MCP, install hook
-    synapt setup
+    synapt recall setup
 
     # Setup with HuggingFace sync
-    synapt setup --sync hf:user/dataset-name
+    synapt recall setup --sync hf:user/dataset-name
 
     # Build index for current project
-    synapt build
+    synapt recall build
 
     # Build with explicit source
-    synapt build --source ~/.claude/projects/-Users-me-Development-myproject
+    synapt recall build --source ~/.claude/projects/-Users-me-Development-myproject
 
     # Build from ChatGPT export
-    synapt build --chatgpt-archive ~/Downloads/chatgpt-export.zip
+    synapt recall build --chatgpt-archive ~/Downloads/chatgpt-export.zip
 
     # Build from HuggingFace
-    HF_TOKEN=... synapt build --hf user/dataset-name
+    HF_TOKEN=... synapt recall build --hf user/dataset-name
 
     # Search current project's index
-    synapt search "quality curve" --max-chunks 5
+    synapt recall search "quality curve" --max-chunks 5
 
     # Progressive search (most recent sessions first)
-    synapt search "harness bug" --max-sessions 3
+    synapt recall search "harness bug" --max-sessions 3
 
     # Search with date filtering
-    synapt search "what errors" --after 2026-02-28 --before 2026-03-01
+    synapt recall search "what errors" --after 2026-02-28 --before 2026-03-01
 
     # Index stats
-    synapt stats
+    synapt recall stats
 
     # Sync transcripts to/from HuggingFace
-    synapt sync push
-    synapt sync pull
-    synapt sync both
+    synapt recall sync push
+    synapt recall sync pull
+    synapt recall sync both
 
     # Install global hooks (SessionStart, SessionEnd, PreCompact)
-    synapt install-hook
+    synapt recall install-hook
 
     # Hook-triggered rebuild (called by PreCompact hook)
-    synapt rebuild
-    synapt rebuild --sync
+    synapt recall rebuild
+    synapt recall rebuild --sync
 """
 
 from __future__ import annotations
 
 import argparse
-import importlib.resources
+import contextlib
 import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -70,7 +73,7 @@ from synapt.recall.core import (
     project_data_dir,
     project_index_dir,
     project_archive_dir,
-    project_slug,
+    separator_slug,
     project_transcript_dir,
     project_transcript_dirs,
     all_worktree_archive_dirs,
@@ -83,6 +86,8 @@ from synapt.recall.chatgpt import parse_chatgpt_archive
 from synapt.recall.progress import ProgressLog, phase
 from synapt.recall.storage import _schema_reads_alone  # noqa: F401  (moved; cli callers and tests import it here)
 from synapt.recall.embeddings import get_embedding_provider
+from synapt.out_of_git import keep_out_of_git
+from synapt.recall.transcript_copy import CopyBudget
 from synapt.recall.journal import (
     latest_transcript_path,
     extract_session_id,
@@ -228,67 +233,87 @@ def _refuse_if_index_disagrees_with_source(
 
 def _check_legacy_index() -> Path | None:
     """Check for old ~/.synapse-recall/<slug>/ index location."""
-    slug = project_slug()
+    slug = separator_slug()
     legacy = Path.home() / ".synapse-recall" / slug
-    if legacy.exists() and (
+    if os.path.exists(legacy) and (  # not legacy.exists(): the name can be too long for a file
         (legacy / "recall.db").exists() or (legacy / "chunks.jsonl").exists()
     ):
         return legacy
     return None
 
 
-def _ensure_gitignore(project_dir: Path) -> None:
-    """Add .synapt/ to .gitignore if not already present."""
-    gitignore_path = project_dir / ".gitignore"
-    new_entry = ".synapt/"
-    old_entries = [".synapse-recall/", ".synapse/"]
+def _ensure_gitignore(project_dir: Path, store: Path) -> str:
+    """Keep *store*, ``<root>/.synapt/recall``, out of git. Returns "" when git leaves it out, else what is wrong and what to do.
 
-    if gitignore_path.exists():
-        content = gitignore_path.read_text(encoding="utf-8")
-        lines = content.splitlines()
-        # Migrate any old entries
-        changed = False
-        for old_entry in old_entries:
-            if old_entry in lines and new_entry not in lines:
-                lines = [new_entry if l == old_entry else l for l in lines]
-                changed = True
-        if changed:
-            gitignore_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            return
-        if new_entry in lines:
-            return
-        if not content.endswith("\n"):
-            content += "\n"
-        content += f"{new_entry}\n"
-        gitignore_path.write_text(content, encoding="utf-8")
-    else:
-        gitignore_path.write_text(f"{new_entry}\n", encoding="utf-8")
-
-
-def _codex_home() -> Path:
-    override = os.environ.get("CODEX_HOME")
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".codex"
-
-
-def _install_codex_skill(skill_name: str = "dev-loop") -> Path | None:
-    """Install a packaged Codex skill into the user's Codex home."""
+    Two places say so. The one inside .synapt/ goes with the store: in a linked worktree that lies in the main checkout,
+    and git does not read a project's .gitignore that is a link. The entry in the project's own file is the one people see.
+    """
+    problems = [_ignore_from_inside(store.parent), _add_to_gitignore(project_dir)]
+    here = next(folder for folder in (store, *store.parents) if folder.is_dir())
     try:
-        skill_text = (
-            importlib.resources.files("synapt.resources")
-            .joinpath("skills", skill_name, "SKILL.md")
-            .read_text(encoding="utf-8")
-        )
-    except (FileNotFoundError, ModuleNotFoundError):
-        logger.warning("Packaged skill %s not found; skipping Codex skill install", skill_name)
-        return None
+        asked = subprocess.run(["git", "-C", str(here), "check-ignore", "-q", str(store / "x")], capture_output=True, timeout=10)
+        ignored = asked.returncode in (0, 128)  # 128: not in a repository
+    except (OSError, subprocess.SubprocessError):
+        ignored = not all(problems)
+    if ignored:
+        return ""
+    why = "; ".join(filter(None, problems)) or "a rule of yours takes it in"
+    return f"{store.parent}, which holds your transcripts ({why}). Add .synapt/ to .git/info/exclude of that checkout"
 
-    dest = _codex_home() / "skills" / skill_name / "SKILL.md"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if not dest.exists() or dest.read_text(encoding="utf-8") != skill_text:
-        dest.write_text(skill_text, encoding="utf-8")
-    return dest
+
+def _ignore_from_inside(folder: Path) -> str:
+    """Give *folder* a .gitignore of its own that leaves out all of it. One that says something already stays."""
+    path = folder / ".gitignore"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        if not path.exists() or not path.read_bytes().strip():
+            path.write_bytes(b"# Written by synapt: this folder holds your transcripts.\n*\n")
+        return ""
+    except OSError as exc:
+        return f"could not write {path}: {exc.strerror or exc}"
+
+
+def _add_to_gitignore(project_dir: Path) -> str:
+    """Add .synapt/ to .gitignore if not already present. Returns "" when it is there, else why it is not.
+
+    The file is the user's: it is added to, never written anew in place, so a stop at any moment leaves their lines, and
+    its line ends and any byte that is not UTF-8 stay as they are.
+    """
+    path = project_dir / ".gitignore"
+    entry, old_entries = b".synapt/", (b".synapse-recall/", b".synapse/")
+    if path.is_symlink():
+        # An entry there would help nobody, and the file may serve other projects too: it is left alone.
+        return f"git does not read {path}, since it is a link"
+    try:
+        content = path.read_bytes() if path.exists() else b""
+        lines = content.splitlines(keepends=True)
+        names = [line.rstrip(b"\r\n") for line in lines]
+        if entry in names:
+            return ""
+        if any(name in old_entries for name in names):
+            _replace_file(path, b"".join(
+                entry + line[len(name):] if name in old_entries else line for name, line in zip(names, lines)))
+            return ""
+        end = b"\r\n" if b"\r\n" in content else b"\n"
+        with open(path, "ab") as f:
+            f.write((b"" if not content or content.endswith(b"\n") else end) + entry + end)
+        return ""
+    except OSError as exc:
+        return f"could not write {path}: {exc.strerror or exc}"
+
+
+def _replace_file(path: Path, content: bytes) -> None:
+    """Put *content* in the place of the file at *path* in one step, with the same mode."""
+    fd, part = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+        shutil.copymode(path, part)
+        os.replace(part, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(part)
+        raise
 
 
 def _build_lock_busy_message(data_dir: Path, name: str = "build.lock") -> str:
@@ -388,6 +413,7 @@ def _acquire_build_lock(data_dir: Path, timeout: float = 60.0, name: str = "buil
     from synapt.recall._filelock import lock_exclusive_nb
 
     lock_path = data_dir / name
+    keep_out_of_git(data_dir)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
 
@@ -744,8 +770,8 @@ class BuildStoppedByPressure(BaseException):
 
     **IT DERIVES FROM ``BaseException`` AND NOT ``Exception``, AND THAT IS LOAD-BEARING
     RATHER THAN STYLISTIC.** The stop is delivered by ``PyThreadState_SetAsyncExc``, which
-    raises an ORDINARY exception at an ORDINARY bytecode boundary -- so an ordinary
-    ``except Exception`` catches it, and the very function this watchdog wraps carries
+    raises it at an ORDINARY bytecode boundary -- so if it were an ``Exception``, an ordinary
+    ``except Exception`` would catch it, and the very function this watchdog wraps carries
     **seven** of them (1074, 1308, 1320, 1368, 1386, 1395, 1496). Line 1074 is a 37-line
     loop over every ``*.jsonl`` with per-file hashing, so with a 15-second sampling interval
     the main thread sits inside one of those regions for a large fraction of a multi-minute
@@ -856,6 +882,65 @@ KEYWORD_ONLY_LINE = (
 )
 
 
+BUILDING_LINE = (
+    "Embeddings are not built for this store yet; building them now "
+    "(this waits until they are done)."
+)
+
+
+def _no_embeddings_line() -> str:
+    """What to say before a build on a store with no chunk embeddings.
+
+    With a provider the build starts them and ``_wait_for_embeddings`` waits;
+    without one the store stays keyword-only, and the line says so.
+    """
+    from synapt.recall.embeddings import get_embedding_provider
+    try:
+        provider = get_embedding_provider()
+    except Exception:
+        provider = None
+    return BUILDING_LINE if provider else KEYWORD_ONLY_LINE
+
+
+def _wait_for_embeddings(index, poll: float = 2.0, say=print) -> None:
+    """Wait for the chunk-embedding build the index started, printing progress.
+
+    The build thread is a daemon: a one-shot CLI that returned without waiting
+    would exit in the middle of it and leave partial or no vectors.
+    """
+    import threading
+
+    thread = getattr(index, "_embedding_build_thread", None)
+    if not isinstance(thread, threading.Thread):
+        # No build of ours. If another process holds the store's one build, wait for it too: a one-shot
+        # `synapt build` that returned now would report a store that is still being filled.
+        if getattr(index, "_embedding_status", None) == "building" and getattr(index, "_db", None) is not None:
+            from synapt.recall.core import EMBED_CLAIM_STALE_S
+            total = index._embedding_progress[1]
+            last = None
+            while index._db.embedding_build_claim(EMBED_CLAIM_STALE_S) is not None:
+                done = index._db.embedded_chunk_count()
+                if done != last:
+                    say(f"[build] Embeddings: {done} of {total} chunks (another process is building them)")
+                    last = done
+                time.sleep(poll)
+            say(f"[build] Embeddings: {index._db.embedded_chunk_count()} of {total} chunks")
+        return
+    last = None
+    while thread.is_alive():
+        thread.join(poll)
+        progress = getattr(index, "_embedding_progress", (0, 0))
+        if progress != last and progress[1] and thread.is_alive():
+            say(f"[build] Embeddings: {progress[0]} of {progress[1]} chunks")
+            last = progress
+    done, total = getattr(index, "_embedding_progress", (0, 0))
+    status = getattr(index, "_embedding_status", "")
+    if status == "active":
+        say(f"[build] Embeddings: {done} of {total} chunks")
+    else:
+        say(f"[build] Embeddings: {status}. {getattr(index, '_embedding_reason', '')}".rstrip())
+
+
 def _store_has_embeddings(project: Path) -> bool:
     """Whether a build of *project* will compute embeddings.
 
@@ -888,6 +973,44 @@ def _store_has_embeddings(project: Path) -> bool:
     return False
 
 
+def _has_saved_chunks(index_dir: Path) -> bool:
+    """Whether a search has anything to read there. Read-only; a store that is there and will not open counts."""
+    import sqlite3
+    from synapt.recall.sharding import is_sharded
+    from synapt.recall.sharded_db import ShardedRecallDB
+    if (index_dir / "chunks.jsonl").exists():
+        return True
+    if not is_sharded(index_dir) and not (index_dir / "recall.db").exists():
+        return False
+    try:
+        db = ShardedRecallDB.open_readonly(index_dir)
+        try:
+            return db.has_chunks()
+        finally:
+            db.close()
+    except (sqlite3.Error, OSError):
+        return True
+
+
+#: What a build that returned no index says, by the phase it ended in. The stopped cases differ
+#: in what the user has: the old index untouched, or the new one live with the later steps missing.
+BUILD_NOT_FINISHED = {
+    "lock_timeout": "Another build is running, so this one did not start.",
+    "stopped_before_save": (
+        "The index was not changed: searches use the one from before. Run the same command again "
+        "when more memory is free."
+    ),
+    "stopped_first_build": (
+        "No index was saved yet, so there is nothing to search. Run the same command again when "
+        "more memory is free."
+    ),
+    "stopped_after_save": (
+        "The new index is saved and searchable. Topic groups and links may be incomplete until "
+        "the next build; run it again when more memory is free."
+    ),
+}
+
+
 def _archive_and_build(
     project_dir: Path,
     source_dirs: list[Path] | None = None,
@@ -896,6 +1019,8 @@ def _archive_and_build(
     chatgpt_archive: str | None = None,
     progress: Callable[[str], None] | None = None,
     skip_clustering: bool = False,
+    rescrub: bool = False,
+    copy_budget: CopyBudget | None = None,
 ) -> TranscriptIndex | None:
     """Archive transcripts and build the index. Shared by build/rebuild/setup.
 
@@ -919,7 +1044,12 @@ def _archive_and_build(
     unclustered until that maintenance op next runs, same tradeoff `maintain`'s
     own LLM-upgrade summaries already accept for the same reason.
 
-    Returns the final TranscriptIndex, or None if no chunks found.
+    *rescrub*: this rebuild follows a scrub of the archived files. If it is stopped before the
+    save, the notice names rescrub and not an ordinary build, which would keep the old text.
+    *copy_budget*: how long the archive step may take, for a build that a hook started.
+
+    Returns the final TranscriptIndex, or None if no chunks were found or the build did not
+    finish. *progress* tells the two apart: its last phase is a BUILD_NOT_FINISHED key then.
     """
     data_dir = project_data_dir(project_dir)
     if progress:
@@ -931,12 +1061,18 @@ def _archive_and_build(
         print(f"  Warning: another build is in progress (timed out waiting for lock; {_build_lock_busy_message(data_dir)})")
         return None
 
+    saved: list[bool] = []
     watchdog: "_PressureWatchdog | None" = None
     try:
+        # Inside the try: whatever fails from here on, the lock is released.
+        from synapt.recall.generations import read_current_generation
+        index_dir = data_dir / "index"
+        live_before = read_current_generation(index_dir)
         with _PressureWatchdog() as watchdog:
             built = _archive_and_build_locked(
                 project_dir, source_dirs, use_embeddings, incremental, chatgpt_archive,
-                progress, skip_clustering=skip_clustering,
+                progress, skip_clustering=skip_clustering, on_saved=lambda: saved.append(True),
+                copy_budget=copy_budget,
             )
         # THE WATCHDOG'S FLAG DECIDES THE OUTCOME, NOT THE EXCEPTION -- and the difference is
         # a real hole rather than a style choice.
@@ -968,14 +1104,86 @@ def _archive_and_build(
         # `finally` below releases the lock, which is the whole reason this stop is an
         # exception rather than an os._exit -- a killed holder leaves a lock no one clears.
         why = watchdog.stop_reason() if watchdog is not None else "pressure"
+        # The pointer is asked too: a stop can land after the new index went live and before
+        # the save returned.
+        kept = bool(saved) or read_current_generation(index_dir) != live_before
+        if kept:
+            phase_name = "stopped_after_save"
+        else:
+            phase_name = "stopped_before_save" if _has_saved_chunks(index_dir) else "stopped_first_build"
         print(
             f"  Build STOPPED mid-run: the host went under memory pressure while this build "
-            f"ran ({why}). Nothing was recorded; re-run it when the host is quieter.",
+            f"ran ({why}). {BUILD_NOT_FINISHED[phase_name]}",
             file=sys.stderr,
         )
+        from synapt.recall.build_deferrals import record_stop
+        record_stop(data_dir, why, saved=kept, rescrub=rescrub)
+        if progress:
+            progress(phase_name)
         return None
     finally:
         _release_build_lock(lock_fd)
+
+
+# Set once a build has given every session its own turn names; without it a plain build looks for lost turns.
+TURN_NAMES_KEY = "turn_names"
+TURN_NAMES_VERSION = "v2"
+
+
+def _files_sharing_a_short_name(build_sources: list[Path], db) -> set[str]:  # noqa: ANN001
+    """Names of the archived files whose session shares its short id with another session, on disk or stored."""
+    from synapt.recall.codex import transcript_session_id
+    from synapt.recall.core import _short_sid
+
+    files = {fp: transcript_session_id(fp) for src in build_sources for fp in src.glob("*.jsonl")}
+    sharing: dict[str, set[str]] = {}
+    for session_id in {*files.values(), *db.session_ids()}:
+        sharing.setdefault(_short_sid(session_id), set()).add(session_id)
+    return {fp.name for fp, session_id in files.items() if len(sharing[_short_sid(session_id)]) > 1}
+
+
+def _turns_not_read(db, index_dir: Path, read: list) -> list:  # noqa: ANN001
+    """The stored turns of every session that is not in *read*, scrubbed, for a build that starts from nothing.
+
+    They come from a ChatGPT export (recall keeps no copy of it), from an index that was merged in, or from
+    a transcript that is gone or could not be read. A session that was read wins whole, and so does a file that
+    gave turns: a Codex talk whose head could not be read was stored under its file's name, not its id. So no
+    turn is there twice. A ChatGPT turn has no file, and its empty path is no file that was read. The index may
+    be the only place that holds the others, so one that cannot be read stops the build: the save that follows
+    would replace it without them.
+    """
+    import dataclasses
+
+    from synapt.recall.scrub import scrub_text
+
+    try:
+        stored = db.load_turns_not_read({c.session_id for c in read})
+    except (sqlite3.DatabaseError, ValueError) as exc:
+        raise CorruptRecallDBError(
+            f"the index in {index_dir} could not be read ({exc}). The build stopped before replacing it, because it "
+            "can hold saved facts, and turns that are stored nowhere else, such as those of a ChatGPT export. To "
+            "build without them, move that folder aside and keep it, then run `synapt recall build` again."
+        ) from exc
+    files_read = {c.transcript_path for c in read if c.transcript_path}
+    kept = [
+        dataclasses.replace(
+            c,  # it may have been stored before its reader scrubbed anything
+            user_text=scrub_text(c.user_text),
+            assistant_text=scrub_text(c.assistant_text),
+            tool_content=scrub_text(c.tool_content),
+            tools_used=[scrub_text(t) for t in c.tools_used],
+            files_touched=[scrub_text(f) for f in c.files_touched],
+            text="",  # built again from the fields above
+        )
+        for c in stored
+        if c.transcript_path not in files_read
+    ]
+    if kept:
+        there = {path for path in {c.transcript_path for c in kept} if path and Path(path).exists()}
+        print(f"  Kept {len(kept)} turn(s) of {len({c.session_id for c in kept})} session(s) that this build did not "
+              f"read. {sum(c.transcript_path not in there for c in kept)} of them have no transcript here, such as "
+              "those of a ChatGPT export. They stay in the index")
+    return kept
 
 
 def _archive_and_build_locked(
@@ -987,6 +1195,8 @@ def _archive_and_build_locked(
     progress: Callable[[str], None] | None = None,
     source_dir: Path | None = None,
     skip_clustering: bool = False,
+    on_saved: Callable[[], None] | None = None,
+    copy_budget: CopyBudget | None = None,
 ) -> TranscriptIndex | None:
     """Inner build logic — caller must hold the build lock.
 
@@ -1000,6 +1210,7 @@ def _archive_and_build_locked(
     (this change's R2 (Atlas)).
 
     *skip_clustering*: see _archive_and_build's docstring (recall#435).
+    *on_saved*: called once the new index is live, before the steps that follow it.
     """
     import time as _time
 
@@ -1007,6 +1218,8 @@ def _archive_and_build_locked(
     from synapt.recall.codex import archive_codex_transcripts
     from synapt.recall.storage import RecallDB
 
+    # Passed on only when there is one, so the common call stays as it was for existing callers and mocks.
+    budgeted = {"budget": copy_budget} if copy_budget else {}
     effective_source = source_dir if source_dir is not None else project_dir
     build_t0 = _time.monotonic()
     index_dir = project_index_dir(project_dir)
@@ -1020,16 +1233,16 @@ def _archive_and_build_locked(
 
     if source_dirs:
         for src in source_dirs:
-            copied = archive_transcripts(project_dir, src)
+            copied = archive_transcripts(project_dir, src, **budgeted)
             if copied:
                 print(f"  Archived {len(copied)} new transcript(s) from {src}")
 
     # Only pass the store split when source and store actually differ, so the
     # common single-store call stays byte-identical for existing callers/mocks.
     if effective_source is project_dir:
-        codex_copied = archive_codex_transcripts(project_dir)
+        codex_copied = archive_codex_transcripts(project_dir, **budgeted)
     else:
-        codex_copied = archive_codex_transcripts(effective_source, store_dir=project_dir)
+        codex_copied = archive_codex_transcripts(effective_source, store_dir=project_dir, **budgeted)
     if codex_copied:
         print(f"  Archived {len(codex_copied)} Codex transcript(s)")
 
@@ -1077,6 +1290,7 @@ def _archive_and_build_locked(
     # "changed" costs one unnecessary build, while a wrong "unchanged" leaves
     # real content unindexed and prints a reassuring line about it.
     from synapt.recall.build_delta import (
+        MANIFEST_KEY as SIGNATURE_KEY,
         compute_input_signature,
         is_noop,
         signature_from_manifest,
@@ -1119,9 +1333,17 @@ def _archive_and_build_locked(
         journal_paths=_build_journal_files(project_dir),
         archive_paths=archive_paths,
     )
+    # A store written before turn names were settled may have lost turns of sessions that share the first
+    # 8 characters of their id, while its file list says their files are done. Read those files once more.
+    unsettled = (
+        _files_sharing_a_short_name(build_sources, db)
+        if incremental and db.get_metadata(TURN_NAMES_KEY) != TURN_NAMES_VERSION
+        else set()
+    )
     from synapt.recall.compaction import compaction_index_ready
     if (
         incremental
+        and not unsettled
         and compaction_index_ready(project_dir)
         and is_noop(signature_from_manifest(db.load_manifest()), build_signature)
     ):
@@ -1151,6 +1373,17 @@ def _archive_and_build_locked(
                 incremental_manifest = None
                 existing_chunks = []
 
+    parse_manifest = incremental_manifest
+    if incremental_manifest and unsettled:
+        print(f"  Reading {len(unsettled)} file(s) again: their sessions share a short id")
+        parse_manifest = {
+            **incremental_manifest,
+            "source_files": [
+                src for src in incremental_manifest.get("source_files", [])
+                if src.get("name") not in unsettled
+            ],
+        }
+
     # Strip old journal chunks — they'll be re-parsed fresh below
     all_chunks = [c for c in existing_chunks if c.turn_index >= 0]
 
@@ -1173,11 +1406,18 @@ def _archive_and_build_locked(
     skipped_oversize: list[dict] = []
     skipped_lines: list[dict] = []
     config_warnings: list[str] = []
+    # Each file's stamp is taken BEFORE it is read. The next build skips a file whose stamp matches,
+    # so a stamp taken afterwards would cover words added since the read, and they would stay out.
+    stamps = [
+        (build_source, fp, fp.stat())
+        for build_source in build_sources
+        for fp in sorted(build_source.glob("*.jsonl"))
+    ]
     for build_source in build_sources:
         index = build_index(
             build_source,
             use_embeddings=False,
-            incremental_manifest=incremental_manifest,
+            incremental_manifest=parse_manifest,
             subchunk_min_text=_subchunk_min,
         )
         all_chunks.extend(index.chunks)
@@ -1199,10 +1439,16 @@ def _archive_and_build_locked(
         print(f"[build] Parsed {len(chatgpt_chunks)} ChatGPT chunks")
         all_chunks.extend(chatgpt_chunks)
 
+    # Asked of "nothing was loaded" and not of the flag: a build without its list of files starts from nothing too.
+    # Here, so that the kept turns get their names and their journal stubs together with the turns just read.
+    if incremental_manifest is None:
+        all_chunks.extend(_turns_not_read(db, index_dir, read=all_chunks))
+
     # Channel messages → searchable chunks
     try:
         from synapt.recall.channel import _channels_dir, _read_messages, ChannelMessage
         from synapt.recall.core import TranscriptChunk
+        from synapt.recall.scrub import scrub_text
         import hashlib as _hashlib
         ch_dir = _channels_dir(project_dir)
         if ch_dir.exists():
@@ -1221,7 +1467,7 @@ def _archive_and_build_locked(
                             body_parts.append(f"{msg.from_agent}: {msg.body}")
                     if not body_parts:
                         continue
-                    text = "\n".join(body_parts)
+                    text = scrub_text("\n".join(body_parts))
                     seed = f"ch_{ch_name}_{batch[0].timestamp}_{i}"
                     chunk_id = f"ch_{_hashlib.sha256(seed.encode()).hexdigest()[:12]}:t{i//10}"
                     chunk = TranscriptChunk(
@@ -1318,13 +1564,23 @@ def _archive_and_build_locked(
             )
         return None
 
-    # Dedup by chunk id
+    # Dedup by chunk id. One session read twice drops out here; two sessions never may.
+    from synapt.recall.core import settle_turn_names
+    settle_turn_names(all_chunks, db.names_beside({c.session_id for c in all_chunks}))
     deduped = []
-    seen_ids = set()
+    seen_ids: dict[str, str] = {}
+    left_out: list[str] = []
     for chunk in all_chunks:
         if chunk.id not in seen_ids:
-            seen_ids.add(chunk.id)
+            seen_ids[chunk.id] = chunk.session_id
             deduped.append(chunk)
+        elif seen_ids[chunk.id] != chunk.session_id:
+            left_out.append(chunk.session_id)
+    if left_out:
+        print(
+            f"  WARNING: {len(left_out)} turn(s) from {len(set(left_out))} session(s) left out: "
+            "another session already has their name"
+        )
 
     # Build final index with SQLite backend
     if progress:
@@ -1340,8 +1596,77 @@ def _archive_and_build_locked(
     final_index.skipped_oversize = skipped_oversize
     final_index.config_warnings = config_warnings
     final_index.skipped_lines = skipped_lines
-    final_index.save(index_dir)
+    # The old "nothing changed" mark goes before the save and comes back only at the very end, so a
+    # build that stops anywhere in between is never followed by one that says "Up to date".
+    db.delete_metadata(SIGNATURE_KEY)
+    try:
+        final_index.save(index_dir)
+    finally:
+        if on_saved and final_index.chunks_saved:
+            on_saved()
     logger.info("build: FTS5 save complete in %.1fs", _time.monotonic() - save_t0)
+
+    # The file list is saved HERE, as soon as the chunks are live, and not at the end: a build stopped
+    # in the later steps would otherwise read every finished file again. The compaction summaries go
+    # first, because their step reads the same list to decide which files it has already handled.
+    # Compaction handoffs get an explicit continuity-metadata projection, so
+    # SessionStart need not rely on their incidental ordinary-turn shape or
+    # reopen and scan a transcript.
+    compaction_indexed = True
+    try:
+        from synapt.recall.compaction import update_compaction_summary_index
+        update_compaction_summary_index(
+            build_sources,
+            project=project_dir,
+            previous_manifest=incremental_manifest,
+        )
+    except Exception as exc:
+        compaction_indexed = False
+        logger.warning("Compaction summary indexing failed: %s", exc)
+
+    # Store source file info in DB metadata
+    #
+    # Oversize-skipped files are EXCLUDED from source_files
+    # deliberately: this list is what the next incremental build's
+    # already_indexed stamp-match reads (core.py build_index), and a stamp
+    # match there means "unchanged since a successful parse" -- true for
+    # every entry here except an oversize file, which was never parsed at
+    # all. Including it would make it match its own stamp on the very next
+    # build and vanish into the ordinary "already indexed" skip path forever,
+    # indistinguishable from content that WAS successfully searched. Leaving
+    # it out means the ceiling check re-runs (one cheap stat) and re-reports
+    # it every build instead.
+    #
+    # A file with a SKIPPED LINE is not excluded the same way: its other
+    # lines DID parse successfully, so its stamp genuinely reflects what is
+    # in the index (minus the one line, which will be skipped again on the
+    # next build regardless of the stamp match). skipped_lines is threaded
+    # through as its own manifest key purely for visibility, not staleness.
+    oversize_names = {(s["dir"], s["name"]) for s in skipped_oversize}
+    source_files = []
+    for build_source, fp, st in stamps:
+        if (build_source.name, fp.name) in oversize_names:
+            continue
+        source_files.append({
+            "name": fp.name,
+            # Exact identity for sidecar projections such as compaction
+            # summaries. ``dir`` remains for the transcript parser's
+            # backwards-compatible incremental key.
+            "source_path": str(fp),
+            # The source dir scopes the name. This list is FLAT across every
+            # build source, so two worktrees archiving the same session name
+            # produce two entries that are indistinguishable without it, and
+            # a basename-keyed reader silently keeps only one of them.
+            "dir": build_source.name,
+            "mtime": st.st_mtime,
+            "size": st.st_size,
+        })
+    db.save_manifest({
+        "source_files": source_files,
+        "skipped_oversize": skipped_oversize,
+        "skipped_lines": skipped_lines,
+    })
+    db.set_metadata(TURN_NAMES_KEY, TURN_NAMES_VERSION)
 
     # Cluster chunks by topic similarity. recall#435: full-corpus, O(store
     # size) not O(what changed) -- skipped for the automatic, silent rebuild
@@ -1459,8 +1784,11 @@ def _archive_and_build_locked(
                     continue
                 tags = _extract_tags(cl, j_entries)
                 if tags:
-                    cl["tags"] = tags
-                    new_search = cl.get("search_text", "") + " " + " ".join(tags)
+                    said = db.index_conn.execute(
+                        "SELECT search_text FROM clusters WHERE cluster_id = ?", (cl["cluster_id"],)
+                    ).fetchone()[0]
+                    # A build that skips the grouping finds the tags of the build before it at the end.
+                    new_search = said.removesuffix(" " + " ".join(cl["tags"])) + " " + " ".join(tags)
                     db.index_conn.execute(
                         "UPDATE clusters SET tags = ?, search_text = ? "
                         "WHERE cluster_id = ?",
@@ -1567,7 +1895,7 @@ def _archive_and_build_locked(
         logger.debug("Knowledge dedup failed: %s", exc)
 
     # Build cross-session links (pre-computed nearest neighbors across sessions)
-    if use_embeddings and final_index._all_embeddings:
+    if use_embeddings and final_index._has_chunk_embeddings():
         try:
             n_links = final_index.build_cross_session_links()
             if n_links:
@@ -1575,49 +1903,10 @@ def _archive_and_build_locked(
         except Exception as exc:
             logger.debug("Cross-session linking failed: %s", exc)
 
-    # Store source file info in DB metadata
-    #
-    # Oversize-skipped files are EXCLUDED from source_files
-    # deliberately: this list is what the next incremental build's
-    # already_indexed stamp-match reads (core.py build_index), and a stamp
-    # match there means "unchanged since a successful parse" -- true for
-    # every entry here except an oversize file, which was never parsed at
-    # all. Including it would make it match its own stamp on the very next
-    # build and vanish into the ordinary "already indexed" skip path forever,
-    # indistinguishable from content that WAS successfully searched. Leaving
-    # it out means the ceiling check re-runs (one cheap stat) and re-reports
-    # it every build instead.
-    #
-    # A file with a SKIPPED LINE is not excluded the same way: its other
-    # lines DID parse successfully, so its stamp genuinely reflects what is
-    # in the index (minus the one line, which will be skipped again on the
-    # next build regardless of the stamp match). skipped_lines is threaded
-    # through as its own manifest key purely for visibility, not staleness.
-    oversize_names = {(s["dir"], s["name"]) for s in skipped_oversize}
-    source_files = []
-    for build_source in build_sources:
-        for fp in sorted(build_source.glob("*.jsonl")):
-            if (build_source.name, fp.name) in oversize_names:
-                continue
-            st = fp.stat()
-            source_files.append({
-                "name": fp.name,
-                # Exact identity for sidecar projections such as compaction
-                # summaries. ``dir`` remains for the transcript parser's
-                # backwards-compatible incremental key.
-                "source_path": str(fp),
-                # The source dir scopes the name. This list is FLAT across every
-                # build source, so two worktrees archiving the same session name
-                # produce two entries that are indistinguishable without it, and
-                # a basename-keyed reader silently keeps only one of them.
-                "dir": build_source.name,
-                "mtime": st.st_mtime,
-                "size": st.st_size,
-            })
-    # Persist the signature alongside the file list so the NEXT run can tell
-    # "nothing changed" from "no idea". Written in the same call, because a
-    # manifest that has the file list but not the signature is a state where
-    # the no-op check silently never fires.
+    # Persist the signature so the NEXT run can tell "nothing changed" from "no
+    # idea". Written last and alone: the file list was saved right after the
+    # chunks, and a list without a signature is exactly what a stopped build must
+    # leave, since the next run then does the work instead of skipping it.
     # RECOMPUTED, not the pre-build value. The build MUTATES ONE OF ITS OWN
     # SIGNED INPUTS: it synthesizes auto-journal stubs, so the journal on disk
     # after a build differs from the journal it read. Storing the pre-build
@@ -1662,26 +1951,6 @@ def _archive_and_build_locked(
     # Its witness pins store resolution through the explicit env seam rather
     # than inferring it from cwd -- an earlier attempt inferred, was defeated by
     # its own inference, and was wrongly reported as blocked by test isolation.
-    # Compaction handoffs get an explicit continuity-metadata projection, so
-    # SessionStart need not rely on their incidental ordinary-turn shape or
-    # reopen and scan a transcript.
-    compaction_indexed = True
-    try:
-        from synapt.recall.compaction import update_compaction_summary_index
-        update_compaction_summary_index(
-            build_sources,
-            project=project_dir,
-            previous_manifest=incremental_manifest,
-        )
-    except Exception as exc:
-        compaction_indexed = False
-        logger.warning("Compaction summary indexing failed: %s", exc)
-
-    manifest_payload = {
-        "source_files": source_files,
-        "skipped_oversize": skipped_oversize,
-        "skipped_lines": skipped_lines,
-    }
     if skipped_oversize:
         total_skipped_bytes = sum(s["size"] for s in skipped_oversize)
         print(
@@ -1706,12 +1975,11 @@ def _archive_and_build_locked(
         ).digest == signature_at_read.digest
     )
     if inputs_stable and compaction_indexed:
-        manifest_payload.update(signature_to_manifest(signature_at_read))
+        db.save_manifest(signature_to_manifest(signature_at_read))
     elif not compaction_indexed:
         print("  Note: compaction summary indexing failed; next run will not skip")
     else:
         print("  Note: input changed during the build; next run will not skip")
-    db.save_manifest(manifest_payload)
 
     if progress:
         progress("finalizing")
@@ -1821,8 +2089,9 @@ def cmd_build(args: argparse.Namespace) -> None:
     use_emb = not args.no_embeddings
 
     # Re-scrub archives if requested
+    rescrubbed = False
     if getattr(args, "rescrub", False):
-        from synapt.recall.scrub import scrub_jsonl as _rescrub_jsonl
+        from synapt.recall.transcript_copy import scrub_again
 
         archive_dirs = list(all_worktree_archive_dirs(project))
         archive_dir = project_archive_dir(project)
@@ -1832,11 +2101,12 @@ def cmd_build(args: argparse.Namespace) -> None:
         total = 0
         for ad in archive_dirs:
             for jsonl_file in sorted(ad.glob("*.jsonl")):
-                _rescrub_jsonl(jsonl_file)
+                scrub_again(jsonl_file)
                 total += 1
         if total:
             print(f"[build] Re-scrubbed {total} archived transcript(s)")
             args.incremental = False  # Force full rebuild after rescrub
+            rescrubbed = True
 
     # Check for legacy index
     legacy = _check_legacy_index()
@@ -1877,10 +2147,11 @@ def cmd_build(args: argparse.Namespace) -> None:
             sys.exit(1)
 
     if use_emb and not _store_has_embeddings(project):
-        print(f"[build] {KEYWORD_ONLY_LINE}")
+        print(f"[build] {_no_embeddings_line()}")
     elif use_emb:
         print("[build] Computing embeddings (this may take a moment) ...")
 
+    phases: list[str] = []
     try:
         final_index = _archive_and_build(
             project,
@@ -1888,15 +2159,20 @@ def cmd_build(args: argparse.Namespace) -> None:
             use_embeddings=use_emb,
             incremental=args.incremental,
             chatgpt_archive=args.chatgpt_archive,
+            progress=phases.append,
+            rescrub=rescrubbed,
         )
     except CorruptRecallDBError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)
 
     if not final_index:
-        print("Error: no chunks found.", file=sys.stderr)
+        # A build that was stopped, or never got the lock, has already said so.
+        if not (phases and phases[-1] in BUILD_NOT_FINISHED):
+            print("Error: no chunks found.", file=sys.stderr)
         sys.exit(1)
 
+    _wait_for_embeddings(final_index)
     stats = final_index.stats()
     print(f"\n[build] Done!")
     print(f"  Chunks: {stats['chunk_count']}")
@@ -1906,6 +2182,22 @@ def cmd_build(args: argparse.Namespace) -> None:
     # index_dir is the store this build wrote: derived from the working directory with an explicit project, which
     # suppresses the environment's store roots. The zero-argument resolver reads those roots and names another store.
     print(f"  Saved to: {index_dir}")
+    _catch_up_id_index()
+
+
+def _catch_up_id_index() -> None:
+    """Bring the channel id index up to each room log's end after a build.
+
+    Only an existing channel store is caught up; a build never creates one.
+    A failure is printed and never fails the build.
+    """
+    from synapt.recall import channel
+
+    try:
+        if channel._db_path().exists():
+            channel.id_refs_catch_up()
+    except Exception as exc:
+        print(f"[build] id index catch-up failed: {type(exc).__name__}: {exc}", file=sys.stderr)
 
 
 def cmd_code(args: argparse.Namespace) -> None:
@@ -1920,6 +2212,27 @@ def cmd_code(args: argparse.Namespace) -> None:
             max_chunks=args.max_chunks,
         )
     )
+
+
+def cmd_why(args: argparse.Namespace) -> None:
+    """Who last wrote FILE:LINE, and which recorded sessions touched the file around then."""
+    from synapt.recall import code_git
+    from synapt.recall.sharding import is_sharded
+    from synapt.recall.why import why
+
+    try:
+        root = args.repo_root or code_git._run_git(".", ["rev-parse", "--show-toplevel"]).strip()
+        index_dir = _resolve_index_dir(args)
+        has_index = (
+            (index_dir / "recall.db").exists()
+            or (index_dir / "chunks.jsonl").exists()
+            or is_sharded(index_dir)
+        )
+        index = TranscriptIndex.load(index_dir, use_embeddings=False) if has_index else None
+        print(why(index, root, args.target, window_hours=args.window_hours, max_chunks=args.max_chunks))
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 def cmd_search(args: argparse.Namespace) -> None:
@@ -1937,7 +2250,7 @@ def cmd_search(args: argparse.Namespace) -> None:
         and not is_sharded(index_dir)
     ):
         print(f"Error: no index found at {index_dir}", file=sys.stderr)
-        print("Run 'synapt build' or 'synapt setup' first.", file=sys.stderr)
+        print("Run 'synapt recall build' or 'synapt recall setup' first.", file=sys.stderr)
         sys.exit(1)
 
     # Resolve max_tokens: CLI flag → config → default (500 for CLI)
@@ -2348,6 +2661,46 @@ def _onnx_model_available(model_name: str) -> bool:
         return False
 
 
+def cmd_redact(args: argparse.Namespace) -> None:
+    """Remove one value from every row of a knowledge node, in the jsonl and the index.
+
+    Exit 0: the value is gone from every place checked. 3: counts above 0 remain (printed, never
+    the value). 4: the node id has no row. 5: the value is empty. 6: the value sits in a structural
+    field (an id, status, date, category, session id); nothing was written. Counts only, never the value.
+    """
+    from synapt.recall import redact as _redact
+    from synapt.recall.sharding import live_store_path
+
+    raw = sys.stdin.read() if args.value_file == "-" else Path(args.value_file).read_text(encoding="utf-8")
+    value = raw[:-1] if raw.endswith("\n") else raw
+    index_dir = _resolve_index_dir(args)
+    jsonl = index_dir.parent / "knowledge.jsonl"   # <root>/.synapt/recall/{index,knowledge.jsonl}
+    db = live_store_path(index_dir)
+    try:
+        res = _redact.redact_node_value(args.id, value, jsonl, db)
+    except _redact.EmptyValue:
+        print("redact: the value is empty; nothing was read or written", file=sys.stderr)
+        sys.exit(5)
+    except _redact.StructuralValue as exc:
+        print(f"redact: the value sits in a structural field ({exc}); nothing was written, not even a backup", file=sys.stderr)
+        sys.exit(6)
+    except _redact.NodeNotFound:
+        print(f"redact: no row for node {args.id} in {jsonl}; nothing was written", file=sys.stderr)
+        sys.exit(4)
+    print(
+        f"redact: rewrote {res.rows_rewritten} row(s) of {args.id}; left in knowledge.jsonl: {res.jsonl_left}, "
+        f"in the index tables: {res.db_left}, in knowledge_fts: {res.fts_left}, in the masked backup "
+        f"({res.backup_dir}): {res.backup_left}"
+    )
+    print(
+        f"redact: NOT touched by this command: transcript chunks still holding the value: {res.chunks_left} "
+        "(-1 = not measured); other stores and their backups were not opened."
+    )
+    if not res.clean:
+        print("redact: the value is still held (counts above); other rows or copies carry it", file=sys.stderr)
+        sys.exit(3)
+
+
 def cmd_stats(args: argparse.Namespace) -> None:
     """Show index statistics."""
     from synapt.recall.sharding import is_sharded
@@ -2361,14 +2714,18 @@ def cmd_stats(args: argparse.Namespace) -> None:
         print(f"Error: no index found at {index_dir}", file=sys.stderr)
         sys.exit(1)
 
-    index = TranscriptIndex.load(index_dir, use_embeddings=False)
-    stats = index.stats()
+    from synapt.recall.sharded_db import open_for_stats
+
+    db, stats = open_for_stats(index_dir)
+    if db is None:
+        index = TranscriptIndex.load(index_dir, use_embeddings=False)
+        db, stats = index._db, index.stats()
 
     # Load manifest from DB or legacy file
     manifest: dict = {}
     try:
-        if index._db:
-            manifest = index._db.load_manifest()
+        if db:
+            manifest = db.load_manifest()
         elif (index_dir / "manifest.json").exists():
             with open(index_dir / "manifest.json", encoding="utf-8") as f:
                 manifest = json.load(f)
@@ -2405,10 +2762,11 @@ def cmd_stats(args: argparse.Namespace) -> None:
         print(f"  Source files:     {len(source_files)} ({format_size(total_source)})")
 
     # Cluster stats
-    if index._db:
-        n_clusters = index._db.cluster_count()
+    if db:
+        n_clusters = db.cluster_count()
         if n_clusters > 0:
             print(f"  Clusters:         {n_clusters}")
+        db.close()
 
     # Model configuration — resolved, not wished-for: a model is
     # listed active only when its provider resolves in this process; the
@@ -2432,7 +2790,7 @@ def cmd_sessions(args: argparse.Namespace) -> None:
         and not is_sharded(index_dir)
     ):
         print(f"Error: no index found at {index_dir}", file=sys.stderr)
-        print("Run 'synapt build' or 'synapt setup' first.", file=sys.stderr)
+        print("Run 'synapt recall build' or 'synapt recall setup' first.", file=sys.stderr)
         sys.exit(1)
 
     from synapt.recall.resume import load_resume_index
@@ -2637,6 +2995,12 @@ def cmd_resume(args: argparse.Namespace) -> None:
     # answered this resume; a repointed editable install can keep reporting
     # the same declared version while the linked worktree underneath it
     # changes out from under every running process.
+    # What changed since the previous session goes first, above the tail.
+    from synapt.recall.resume import what_changed_block
+
+    print(what_changed_block(caller_sources, index_dir, getattr(args, "project", None),
+                             os.environ.get("SYNAPT_AGENT_ID")))
+    print()
     print(_with_provenance(_with_query_freshness(format_resume(view), freshness_line)))
     _print_transcript_gap(args, project)
     from synapt.recall.build_deferrals import deferral_notice
@@ -2773,6 +3137,11 @@ def _attach_freshness(view, args, *, precomputed=None):
     return dataclasses.replace(view, freshness=result)
 
 
+def _say_what_waits(budget: CopyBudget) -> None:
+    if budget.waiting:
+        print(f"synapt: {budget.words()}", file=sys.stderr)
+
+
 def cmd_rebuild(args: argparse.Namespace) -> None:
     """Incremental rebuild triggered by hooks. Auto-discovers current project."""
     project = Path.cwd().resolve()
@@ -2786,11 +3155,13 @@ def cmd_rebuild(args: argparse.Namespace) -> None:
         project,
         use_embeddings=False,
         incremental=True,
+        copy_budget=(budget := CopyBudget()),
     )
 
     if final_index:
         stats = final_index.stats()
         print(f"synapt: rebuilt index ({stats['chunk_count']} chunks)", file=sys.stderr)
+    _say_what_waits(budget)
 
     # Optional sync after rebuild
     if getattr(args, "sync", False):
@@ -2815,12 +3186,12 @@ def cmd_rebuild(args: argparse.Namespace) -> None:
 def cmd_rescrub(args: argparse.Namespace) -> None:
     """Re-scrub archived transcripts with updated secret patterns.
 
-    Runs scrub_jsonl() on all archived transcript files in-place, then
+    Runs scrub_again() on all archived transcript files in-place, then
     does a full (non-incremental) rebuild so the index reflects the
     cleaned transcripts. Use after updating scrub patterns to retroactively
     remove secrets that slipped through earlier builds.
     """
-    from synapt.recall.scrub import scrub_jsonl
+    from synapt.recall.transcript_copy import scrub_again
 
     project = Path.cwd().resolve()
     archive_dirs = list(all_worktree_archive_dirs(project))
@@ -2835,7 +3206,7 @@ def cmd_rescrub(args: argparse.Namespace) -> None:
     total = 0
     for ad in archive_dirs:
         for jsonl_file in sorted(ad.glob("*.jsonl")):
-            scrub_jsonl(jsonl_file)  # in-place
+            scrub_again(jsonl_file)  # in-place
             total += 1
     print(f"[rescrub] Scrubbed {total} archived transcript(s)")
 
@@ -2843,23 +3214,41 @@ def cmd_rescrub(args: argparse.Namespace) -> None:
         _configure_codex_cwd_cache(project_index_dir(project))
         print("[rescrub] Rebuilding index from scrubbed transcripts ...")
         use_emb = not getattr(args, "no_embeddings", False)
-        final_index = _archive_and_build(
-            project,
-            use_embeddings=use_emb,
-            incremental=False,  # Full rebuild — must re-index everything
-        )
+        phases: list[str] = []
+        try:
+            final_index = _archive_and_build(
+                project,
+                use_embeddings=use_emb,
+                incremental=False,  # Full rebuild — must re-index everything
+                progress=phases.append,
+                rescrub=True,
+            )
+        except CorruptRecallDBError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(2)
         if final_index:
             stats = final_index.stats()
             print(f"[rescrub] Done! {stats['chunk_count']} chunks, {stats['session_count']} sessions")
+        elif phases and phases[-1] in BUILD_NOT_FINISHED:
+            words = BUILD_NOT_FINISHED[phases[-1]]
+            if phases[-1] in ("stopped_before_save", "lock_timeout") and _has_saved_chunks(project_index_dir(project)):
+                # An ordinary build keeps the text the index already holds for a turn, so it is no way out here.
+                when = "the other build has ended" if phases[-1] == "lock_timeout" else "more memory is free"
+                words = (
+                    "The archived files are scrubbed, but the index still holds the old text. Run `synapt recall "
+                    f"rescrub` again when {when}; `synapt recall build` keeps the old text."
+                )
+            print(f"[rescrub] Warning: the rebuild did not finish. {words}", file=sys.stderr)
         else:
             print("[rescrub] Warning: rebuild produced no chunks", file=sys.stderr)
     else:
-        print("[rescrub] Skipping rebuild (--no-rebuild). Run 'synapt recall build' manually.")
+        print("[rescrub] Skipping rebuild (--no-rebuild). The index still holds the old text until you run "
+              "'synapt recall rescrub' without this flag; 'synapt recall build' keeps it.")
 
 
 def _sync_after_rebuild(project: Path) -> None:
     """Push new transcripts to HF if sync is configured and debounce allows."""
-    from synapt.recall.archive import load_sync_config, upload_to_hf, should_sync
+    from synapt.recall.archive import SyncRefused, load_sync_config, upload_to_hf, should_sync
 
     config = load_sync_config(project)
     sync = config.get("sync", {})
@@ -2867,7 +3256,11 @@ def _sync_after_rebuild(project: Path) -> None:
         if not should_sync(project):
             return
         extra = sync.get("extra_files", [])
-        uploaded = upload_to_hf(project, sync["repo_id"], extra_files=extra)
+        try:
+            uploaded = upload_to_hf(project, sync["repo_id"], extra_files=extra)
+        except SyncRefused as exc:
+            print(f"synapt: sync refused. {exc}", file=sys.stderr)
+            return
         if uploaded:
             print(f"synapt: synced {uploaded} file(s) to HF", file=sys.stderr)
 
@@ -2883,7 +3276,9 @@ def cmd_archive(args: argparse.Namespace) -> None:
 
     total_copied: list[str] = []
     for transcript_dir in transcript_all:
-        copied = archive_transcripts(project, transcript_dir)
+        # None, not the cwd: an explicit root suppresses SYNAPT_RECALL_ROOT, and pack and every other verb
+        # resolve the archive through it.
+        copied = archive_transcripts(None, transcript_dir)
         if copied:
             total_copied.extend(copied)
             print(f"Archived {len(copied)} transcript(s) from {transcript_dir}", file=sys.stderr)
@@ -2923,12 +3318,12 @@ def cmd_export(args: argparse.Namespace) -> None:
 
 def cmd_import(args: argparse.Namespace) -> None:
     """Import portable recall state from a .synapt-archive file."""
-    from synapt.recall.archive import import_recall_archive
+    from synapt.recall.archive import import_notes, import_recall_archive
 
     # Same rule as export: None resolves via SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT
     # + inference.
     project = Path(args.path).expanduser().resolve() if getattr(args, "path", None) else None
-    mode = "merge" if args.merge else "replace"
+    mode = "merge" if args.merge else "replace" if args.replace else None
     try:
         summary = import_recall_archive(
             project,
@@ -2941,11 +3336,13 @@ def cmd_import(args: argparse.Namespace) -> None:
 
     print(f"Imported recall archive from {Path(args.archive).expanduser().resolve()}")
     print(
-        f"  mode={summary.get('mode', mode)} "
+        f"  mode={summary.get('mode')} "
         f"chunks={summary.get('chunk_count', 0)} "
         f"knowledge={summary.get('knowledge_count', 0)} "
         f"store={summary.get('data_dir', '?')}"
     )
+    for line in import_notes(summary):
+        print(f"  {line}")
 
 
 def _find_live_transcript(project: Path, session_id: str) -> Path | None:
@@ -2976,17 +3373,23 @@ def cmd_transcript(args: argparse.Namespace) -> None:
     project = Path.cwd().resolve()
     transcript_dir = project_transcript_dir(project)
 
-    if not transcript_dir:
+    # A missing live directory does not end a replay by id: the archived copy is still there
+    # Only the paths that need the live directory refuse without it.
+    if not transcript_dir and (not args.session_id or args.save or args.list):
         print("No transcript directory found for this project.", file=sys.stderr)
         sys.exit(1)
 
     # Find the transcript file
     if args.session_id:
-        target = _find_live_transcript(project, args.session_id) or transcript_dir / f"{args.session_id}.jsonl"
-        if not target.exists():
+        target = _find_live_transcript(project, args.session_id)
+        if target is None and transcript_dir:
+            target = transcript_dir / f"{args.session_id}.jsonl"
+        if target is None or not target.exists():
             # Also check archive
-            archive = project_archive_dir(project)
+            archive = project_archive_dir(None)
             target = archive / f"{args.session_id}.jsonl"
+            if target.exists():
+                print(f"Live session file not found; reading the archived copy {target}", file=sys.stderr)
         if not target.exists():
             print(f"Session not found: {args.session_id}", file=sys.stderr)
             # List available sessions
@@ -3001,7 +3404,7 @@ def cmd_transcript(args: argparse.Namespace) -> None:
 
     # --save: archive it locally
     if args.save:
-        copied = archive_transcripts(project, transcript_dir)
+        copied = archive_transcripts(None, transcript_dir)
         if copied:
             print(f"Archived {len(copied)} transcript(s) to .synapt/recall/transcripts/", file=sys.stderr)
         else:
@@ -3045,7 +3448,7 @@ def cmd_transcript(args: argparse.Namespace) -> None:
                 print(f"User: {user_text[:2000]}")
 
             elif entry.get("type") == "assistant":
-                text, tools, _files = _extract_assistant_content(entry)
+                text, tools, _files, _tool_uses = _extract_assistant_content(entry)
                 if text or tools:
                     if text:
                         print(f"Assistant: {text[:2000]}")
@@ -3056,15 +3459,15 @@ def cmd_transcript(args: argparse.Namespace) -> None:
     print(f"Total turns: {turn_count}")
 
 
-def _list_available_sessions(transcript_dir: Path, project: Path) -> None:
+def _list_available_sessions(transcript_dir: Path | None, project: Path) -> None:
     """List available transcript sessions."""
-    archive = project_archive_dir(project)
+    archive = project_archive_dir(None)
 
     # Gather all unique session IDs from both source and archive
     sessions: dict[str, tuple[float, int, str]] = {}  # id -> (mtime, size, location)
 
     for d, label in [(transcript_dir, "live"), (archive, "archived")]:
-        if not d.exists():
+        if d is None or not d.exists():
             continue
         for f in d.glob("*.jsonl"):
             sid = f.stem
@@ -3340,7 +3743,10 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
             print(format_knowledge_for_display(other))
         return
 
-    from synapt.recall.consolidate import consolidate, _resolve_consolidation_model
+    from synapt.recall.consolidate import (
+        consolidate, _resolve_consolidation_model, failed_groups_detail, inference_refusal_detail,
+        set_aside_detail,
+    )
 
     project = Path.cwd().resolve()
     # Resolve here rather than passing None through, so the line below prints the model
@@ -3357,6 +3763,8 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
         min_entries=args.min_entries,
         adapter_path=getattr(args, "adapter_path", ""),
     )
+    if result.groups_set_aside:
+        print(f"[consolidate] {set_aside_detail(result)}")
 
     if args.dry_run:
         if result.clusters_found:
@@ -3366,6 +3774,11 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
             print(f"\n[consolidate] Dry run: {result.entries_processed} entries, "
                   f"no clusters found (entries may not be related enough).")
         return
+
+    # Every model call failed, so "nothing extracted" would be a false all-clear.
+    if result.inference_unavailable:
+        print(f"[consolidate] refused: {inference_refusal_detail(result, model)}", file=sys.stderr)
+        sys.exit(1)
 
     parts = []
     if result.nodes_created:
@@ -3379,7 +3792,11 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
     if result.nodes_deduped:
         parts.append(f"{result.nodes_deduped} deduped")
 
-    if parts:
+    if result.groups_failed:
+        print(f"\n[consolidate] {failed_groups_detail(result)}")
+        if parts:
+            print(f"[consolidate] Knowledge nodes: {', '.join(parts)}.")
+    elif parts:
         print(f"\n[consolidate] Done! Knowledge nodes: {', '.join(parts)}.")
     else:
         print(f"\n[consolidate] No knowledge extracted from {result.entries_processed} entries.")
@@ -3390,6 +3807,8 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
         print(f"[consolidate] the model returned {result.nodes_emitted} node(s); "
               f"{result.nodes_rejected} rejected by the content filters"
               f"{': ' + shown if shown else ''}.", file=sys.stderr)
+    if result.groups_failed:
+        sys.exit(1)
 
 
 def cmd_remind(args: argparse.Namespace) -> None:
@@ -3438,6 +3857,10 @@ def cmd_remind(args: argparse.Namespace) -> None:
     reminder = add_reminder(args.text, sticky=args.sticky)
     sticky_label = " (sticky)" if args.sticky else ""
     print(f"Added reminder{sticky_label}: {reminder.text} (id: {reminder.id})")
+    if reminder.text != args.text:
+        from synapt.recall.scrub import TAKEN_OUT
+
+        print(TAKEN_OUT)
 
 
 # The inputs each `channel` action uses. Any other input the caller gives is
@@ -3465,11 +3888,13 @@ _CHANNEL_ACTION_INPUTS: dict[str, frozenset[str]] = {
     "read_message": frozenset({"channel", "message", "offset", "length"}),
     "watch": frozenset({"channel", "message", "rooms", "since", "include_mine",
                          "all_rooms"}),
+    "latest": frozenset({"channel", "n", "catch_up"}),
 }
 
 _CHANNEL_INPUT_LABELS = {"channel": "<channel>", "message": "<message>",
                          "rooms": "<room>...", "include_mine": "--include-mine",
-                         "all_rooms": "--all"}
+                         "all_rooms": "--all",
+                         "catch_up": "--catch-up"}
 
 _CHANNEL_INPUT_HINTS = {
     ("post", "name"): (
@@ -3482,7 +3907,7 @@ _CHANNEL_INPUT_HINTS = {
 # Every input the `channel` parser defines, in the order refusals check them.
 _CHANNEL_INPUT_DESTS = ("channel", "message", "limit", "since", "pin", "type",
                         "to", "target", "detail", "name", "offset", "length",
-                        "rooms", "include_mine", "all_rooms")
+                        "rooms", "include_mine", "all_rooms", "n", "catch_up")
 
 
 def _channel_inputs_given(args: argparse.Namespace) -> list[str]:
@@ -3508,6 +3933,37 @@ def _refuse_unused_channel_inputs(action: str, args: argparse.Namespace) -> None
             file=sys.stderr,
         )
         sys.exit(1)
+
+
+def _channel_latest_cli(args: argparse.Namespace) -> None:
+    """synapt recall channel latest <id> [--n N] [--catch-up]: exit 0 found, 3 none, 7 unknown."""
+    from synapt.recall.channel import _ID_TOKEN_RE, channel_latest, id_refs_catch_up
+    token = args.channel
+    if not token:
+        print("Usage: synapt recall channel latest <id> [--n 3] [--catch-up]", file=sys.stderr)
+        sys.exit(1)
+    if not _ID_TOKEN_RE.fullmatch(token):
+        print("synapt recall channel latest: not an id the index holds "
+              "(m_ + 8 hex, N.NNNNN..., cN.NN)", file=sys.stderr)
+        sys.exit(2)
+    n = args.n if args.n is not None else 3
+    if n < 1:
+        print("synapt recall channel latest: --n must be at least 1", file=sys.stderr)
+        sys.exit(2)
+    if args.catch_up:
+        id_refs_catch_up()
+    result = channel_latest(token, n=n)
+    if result["unknown"] is not None:
+        print(f"? ({result['unknown']})")
+        sys.exit(7)
+    for room, count in sorted(result.get("skipped", {}).items()):
+        print(f"skipped {count} unreadable line(s) in {room}")
+    if not result["posts"]:
+        print("none")
+        sys.exit(3)
+    for p in result["posts"]:
+        excerpt = " ".join(p["excerpt"].split())
+        print(f"  #{p['channel']} {p['timestamp'][:16]}  {p['from']}: {excerpt}")
 
 
 def cmd_channel(args: argparse.Namespace) -> None:
@@ -3536,6 +3992,9 @@ def cmd_channel(args: argparse.Namespace) -> None:
         # fills the channel slot; broadcast has no channel, so it is the body.
         args.message, args.channel = args.channel, None
     _refuse_unused_channel_inputs(action, args)
+    if action == "latest":
+        _channel_latest_cli(args)
+        return
     channel = args.channel or "dev"
 
     if action == "join":
@@ -3681,8 +4140,53 @@ _GLOBAL_HOOKS: dict[str, dict[str, str | int]] = {
 }
 
 
-def _install_global_hooks() -> int:
+class HookSettingsError(Exception):
+    """~/.claude/settings.json exists but cannot be merged into without losing the user's other settings."""
+
+    def __init__(self, path: Path, reason: str):
+        super().__init__(f"{path} {reason}")
+        self.path = path
+        self.reason = reason
+
+
+def _hook_tail(command: str) -> str:
+    """A hook command without its executable word, when that word is synapt (bare or an absolute path).
+
+    Matching hooks by this tail is what makes a hook written with one synapt path the SAME hook as one written
+    with another, so re-installing from a different venv replaces the entry instead of adding a second.
+    """
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return command
+    if words and os.path.basename(words[0]) == "synapt":
+        return " ".join(words[1:])
+    return command
+
+
+def _hook_command(template: str, executable: str | None) -> str:
+    """A hook command from its bare template, with the executable word replaced by an absolute path when given."""
+    if executable is None:
+        return template
+    return f"{shlex.quote(executable)} {_hook_tail(template)}"
+
+
+def _synapt_executable() -> str | None:
+    """The absolute path of the synapt on PATH, or None when there is no such executable file."""
+    found = shutil.which("synapt")
+    if not found:
+        return None
+    path = Path(found).absolute()
+    return str(path) if path.is_file() else None
+
+
+def _install_global_hooks(executable: str | None = None) -> int:
     """Register synapt hooks in ~/.claude/settings.json.
+
+    ``executable`` is the absolute path of synapt the hook commands call (None keeps the bare name, which only
+    resolves when Claude Code starts with synapt on PATH). A hook already present under another synapt path is
+    rewritten to this one, never doubled. Raises HookSettingsError, and writes nothing, when the file exists and
+    is not a JSON object: the old behaviour treated it as empty and replaced it, losing every other setting.
 
     Returns number of hooks newly installed (0 if all already present).
     """
@@ -3691,8 +4195,14 @@ def _install_global_hooks() -> int:
     if settings_path.exists():
         try:
             settings = json.loads(settings_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            pass
+        except json.JSONDecodeError:
+            raise HookSettingsError(settings_path, "does not parse as JSON") from None
+        except OSError as exc:
+            raise HookSettingsError(settings_path, f"cannot be read ({exc.__class__.__name__})") from None
+        if not isinstance(settings, dict):
+            raise HookSettingsError(settings_path, "is not a JSON object")
+        if not isinstance(settings.get("hooks", {}), dict):
+            raise HookSettingsError(settings_path, 'has a "hooks" entry that is not a JSON object')
 
     hooks = settings.setdefault("hooks", {})
     installed = 0
@@ -3724,7 +4234,8 @@ def _install_global_hooks() -> int:
             m["hooks"] = filtered
 
     for event, hook_cfg in _GLOBAL_HOOKS.items():
-        command = hook_cfg["command"]
+        command = _hook_command(str(hook_cfg["command"]), executable)
+        tail = _hook_tail(command)
         timeout = hook_cfg.get("timeout", 60)
         desired_matcher = str(hook_cfg.get("matcher", ""))
         matchers = hooks.setdefault(event, [])
@@ -3741,22 +4252,24 @@ def _install_global_hooks() -> int:
             inner = matcher.get("hooks", [])
             filtered = [
                 hook for hook in inner
-                if not (isinstance(hook, dict) and hook.get("command") == command)
+                if not (isinstance(hook, dict) and _hook_tail(str(hook.get("command", ""))) == tail)
             ]
             if len(filtered) < len(inner):
                 migrated += len(inner) - len(filtered)
             matcher["hooks"] = filtered
 
         # Check if our command is already registered under the right matcher.
-        already = any(
-            isinstance(m, dict)
-            and str(m.get("matcher") or "") == desired_matcher
-            and any(
-                isinstance(h, dict) and h.get("command") == command
-                for h in m.get("hooks", [])
-            )
-            for m in matchers
-        )
+        already = False
+        for m in matchers:
+            if not (isinstance(m, dict) and str(m.get("matcher") or "") == desired_matcher):
+                continue
+            for h in m.get("hooks", []):
+                if not (isinstance(h, dict) and _hook_tail(str(h.get("command", ""))) == tail):
+                    continue
+                already = True
+                if executable is not None and h.get("command") != command:
+                    h["command"] = command
+                    migrated += 1
         if already:
             continue
 
@@ -3783,7 +4296,9 @@ def _install_global_hooks() -> int:
     return installed
 
 
-def _catchup_archive_and_journal(project: Path, transcript_dir: Path) -> None:
+def _catchup_archive_and_journal(
+    project: Path, transcript_dir: Path, budget: CopyBudget | None = None,
+) -> None:
     """Ensure all transcripts are archived and journaled.
 
     Called at session-start to catch up after /clear or crash where
@@ -3803,7 +4318,7 @@ def _catchup_archive_and_journal(project: Path, transcript_dir: Path) -> None:
     )
 
     # Archive transcripts (copies from Claude Code's dir to .synapt/recall/transcripts/)
-    copied = archive_transcripts(project, transcript_dir)
+    copied = archive_transcripts(project, transcript_dir, **({"budget": budget} if budget else {}))
     if copied:
         print(f"  Catch-up: archived {len(copied)} transcript(s)", file=sys.stderr)
 
@@ -4270,6 +4785,18 @@ def _dev_loop_activation_prompt(project: Path) -> str | None:
     )
 
 
+def _write_stdout_as_utf8() -> None:
+    """Make stdout UTF-8, which the context for an agent is written, counted and read in.
+
+    On Windows a pipe takes the code page of the machine, and one sign that is not in it, such as the arrow
+    in the head line of a wake, ended the whole command. What UTF-8 cannot hold, half a surrogate pair, is
+    replaced.
+    """
+    reconfigure = getattr(sys.stdout, "reconfigure", None)  # a stream that a caller put there may have none
+    if reconfigure is not None:
+        reconfigure(encoding="utf-8", errors="replace")
+
+
 def cmd_startup(args: argparse.Namespace) -> None:
     """Generate startup context for any tool (Codex, Claude, etc.).
 
@@ -4281,6 +4808,7 @@ def cmd_startup(args: argparse.Namespace) -> None:
         synapt recall startup --compact    # single-line summary
         synapt recall startup --json       # machine-readable output
     """
+    _write_stdout_as_utf8()
     project = Path.cwd().resolve()
 
     # Optional: compact journal before surfacing (same as SessionStart)
@@ -4415,6 +4943,7 @@ def cmd_hook(args: argparse.Namespace) -> None:
     Called directly from Claude Code hooks config:
         "command": "synapt recall hook session-start"
     """
+    _write_stdout_as_utf8()
     # Read the hook payload (JSON on stdin). SessionStart carries ``source``:
     # "startup" | "resume" | "clear" | "compact" | "fork". It used to be
     # drained and discarded; it is the one field that says WHY we are waking.
@@ -4511,6 +5040,26 @@ def cmd_hook(args: argparse.Namespace) -> None:
             except Exception:
                 pass
 
+        with run.phase("sync_refused_notice"):
+            try:
+                from synapt.recall.archive import SYNC_REFUSED_FILE, load_sync_config
+                note = project_data_dir(project) / SYNC_REFUSED_FILE
+                if note.exists() and load_sync_config(project).get("sync", {}).get("auto_sync"):
+                    banners.append(f"WARNING: sync refused. {note.read_text(encoding='utf-8').strip()} "
+                                   "(this line goes away after a sync that passes: synapt recall sync push)")
+            except Exception:
+                pass
+
+        with run.phase("earlier_store_notice"):
+            try:
+                from synapt.recall.core import _import_leftovers, _is_initialized_store
+                store = project_data_dir(project)
+                earlier = _import_leftovers(store)[0]
+                if earlier and not _is_initialized_store(store):
+                    banners.append(f"INFO: this store is empty. An earlier one is at {', '.join(map(str, earlier.values()))}")
+            except Exception:
+                pass
+
         # 2. Compact journal (dedup + sort) before surfacing context. Cheap
         #    (tens of ms on a 5 MB journal) and it keeps the read consistent.
         with run.phase("compact_journal"):
@@ -4571,67 +5120,96 @@ def cmd_hook(args: argparse.Namespace) -> None:
     elif event == "precompact":
         # Rebuild with sync
         project = Path.cwd().resolve()
-        if project_transcript_dirs(project):
-            precompact_index_dir = project_index_dir(project)
-            # recall#1123 hardening: same invariant assertion as cmd_build --
-            # index_dir is derived FROM project here, so a live refusal would
-            # mean a future change gave this branch its own ambient index
-            # resolution.
-            _refuse_if_index_disagrees_with_source(args, precompact_index_dir, project)
-            _configure_codex_cwd_cache(precompact_index_dir)
-            # The rebuild is the memory consumer here (measured at 1.58 GB in 2.5
-            # minutes, which took free+inactive to 3.63 GB and held off another
-            # build), so it is gated on host memory and limited to one host-wide,
-            # the same way cmd_catchup gates its tail. The journal write below is
-            # deliberately OUTSIDE both gates: crash-recovery state is why this
-            # hook exists, so it must survive a refusal.
-            verdict, numbers = _host_memory_verdict()
-            if verdict == "refuse":
-                # The origin travels on the REFUSE line, and only there: a deferred user needs
-                # to know WHERE to change the number, and a pass has nothing to change. It is
-                # the NOTE when there is one, because a REJECTED setting returns source
-                # "default", so printing the source alone would tell the reader the least at
-                # exactly the moment they need the most.
-                _floor, _source, _note = _resolve_build_min_free_gb()
-                print(f"[precompact] rebuild skipped: memory gate REFUSE ({numbers}; "
-                      f"{_note or f'floor from {_source}'})",
-                      file=sys.stderr)
-                from synapt.recall.build_deferrals import record_deferral
-                record_deferral(project_data_dir(project), "precompact", numbers)
-            else:
-                if verdict == "cannot_measure":
-                    print(f"[precompact] memory gate could not measure ({numbers}); "
-                          "rebuilding, because an unreadable instrument is not a "
-                          "memory verdict", file=sys.stderr)
-                host_fd = _acquire_build_lock(
-                    _host_synapt_dir(), timeout=0, name=_HOST_BUILD_LOCK
-                )
-                if host_fd is None:
-                    print(f"[precompact] rebuild skipped: {_HOST_BUILD_LOCK} is held "
-                          f"({_build_lock_busy_message(_host_synapt_dir(), name=_HOST_BUILD_LOCK)})",
-                          file=sys.stderr)
-                else:
-                    try:
-                        final_index = _archive_and_build(
-                            project, use_embeddings=False, incremental=True
-                        )
-                        if final_index:
-                            stats = final_index.stats()
-                            print(f"synapt: rebuilt index ({stats['chunk_count']} chunks)",
-                                  file=sys.stderr)
-                        _sync_after_rebuild(project)
-                    finally:
-                        _release_build_lock(host_fd)
-            # Write an interim journal entry so mid-session state is captured
-            # even when SessionEnd never fires (crash, kill, etc.).
-            _precompact_journal_write(project)
-
-        # Heartbeat to keep presence alive
+        # The run record: one `started` row and one `completed` (or `failed`) row in hook-runs.jsonl, carrying
+        # what the memory gate said, the phase timings and the process peak RSS. Before this a precompact that
+        # PASSED the gate left no trace at all (only a refusal wrote a row, to build-deferrals.jsonl), so "did the
+        # gate run on that hook, and how large did it get" could not be answered. It changes nothing the hook does
+        # or prints: a previous run that never finished is recorded on the new row, not printed.
+        from synapt.recall.session_start import HookRun
+        run = None
+        _previous_unfinished = None
+        gate_fields: dict = {}
         try:
-            from synapt.recall.channel import channel_heartbeat
-            channel_heartbeat()
-        except Exception:
-            pass  # Channel is non-critical
+            if project_transcript_dirs(project):
+                # The record sits in the PROJECT's store, beside build-deferrals.jsonl and the index, so the
+                # three evidence files of one run stay together. HookRun's default path is the ambient one
+                # (SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT first), which can name a different store than the
+                # project this hook runs in. A run with nothing to rebuild leaves no row, as before.
+                run = HookRun("precompact", "hook", log_path=project_data_dir(project) / "hook-runs.jsonl")
+                _previous_unfinished = run.begin()
+                precompact_index_dir = project_index_dir(project)
+                # recall#1123 hardening: same invariant assertion as cmd_build --
+                # index_dir is derived FROM project here, so a live refusal would
+                # mean a future change gave this branch its own ambient index
+                # resolution.
+                _refuse_if_index_disagrees_with_source(args, precompact_index_dir, project)
+                _configure_codex_cwd_cache(precompact_index_dir)
+                # The rebuild is the memory consumer here (measured at 1.58 GB in 2.5
+                # minutes, which took free+inactive to 3.63 GB and held off another
+                # build), so it is gated on host memory and limited to one host-wide,
+                # the same way cmd_catchup gates its tail. The journal write below is
+                # deliberately OUTSIDE both gates: crash-recovery state is why this
+                # hook exists, so it must survive a refusal.
+                with run.phase("gate"):
+                    verdict, numbers = _host_memory_verdict()
+                gate_fields["gate_verdict"], gate_fields["gate_numbers"] = verdict, numbers
+                if verdict == "refuse":
+                    # The origin travels on the REFUSE line, and only there: a deferred user needs
+                    # to know WHERE to change the number, and a pass has nothing to change. It is
+                    # the NOTE when there is one, because a REJECTED setting returns source
+                    # "default", so printing the source alone would tell the reader the least at
+                    # exactly the moment they need the most.
+                    _floor, _source, _note = _resolve_build_min_free_gb()
+                    print(f"[precompact] rebuild skipped: memory gate REFUSE ({numbers}; "
+                          f"{_note or f'floor from {_source}'})",
+                          file=sys.stderr)
+                    from synapt.recall.build_deferrals import record_deferral
+                    record_deferral(project_data_dir(project), "precompact", numbers)
+                else:
+                    if verdict == "cannot_measure":
+                        print(f"[precompact] memory gate could not measure ({numbers}); "
+                              "rebuilding, because an unreadable instrument is not a "
+                              "memory verdict", file=sys.stderr)
+                    with run.phase("lock"):
+                        host_fd = _acquire_build_lock(
+                            _host_synapt_dir(), timeout=0, name=_HOST_BUILD_LOCK
+                        )
+                    if host_fd is None:
+                        print(f"[precompact] rebuild skipped: {_HOST_BUILD_LOCK} is held "
+                              f"({_build_lock_busy_message(_host_synapt_dir(), name=_HOST_BUILD_LOCK)})",
+                              file=sys.stderr)
+                    else:
+                        try:
+                            with run.phase("build"):
+                                final_index = _archive_and_build(
+                                    project, use_embeddings=False, incremental=True,
+                                    copy_budget=(budget := CopyBudget()),
+                                )
+                                if final_index:
+                                    stats = final_index.stats()
+                                    print(f"synapt: rebuilt index ({stats['chunk_count']} chunks)",
+                                          file=sys.stderr)
+                                _say_what_waits(budget)
+                                _sync_after_rebuild(project)
+                        finally:
+                            _release_build_lock(host_fd)
+                # Write an interim journal entry so mid-session state is captured
+                # even when SessionEnd never fires (crash, kill, etc.).
+                with run.phase("journal"):
+                    _precompact_journal_write(project)
+
+            # Heartbeat to keep presence alive
+            try:
+                from synapt.recall.channel import channel_heartbeat
+                channel_heartbeat()
+            except Exception:
+                pass  # Channel is non-critical
+        except BaseException as exc:
+            if run is not None:
+                run.fail(exc, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
+            raise
+        if run is not None:
+            run.finish(output_bytes=0, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
 
     elif event == "check-directives":
         # Fast path: check for unread directives targeted at this agent.
@@ -4644,6 +5222,20 @@ def cmd_hook(args: argparse.Namespace) -> None:
                 print(output)
         except Exception:
             pass  # Never block a tool call for channel issues
+
+
+def _precompact_record_fields(gate_fields: dict, previous_unfinished: "str | None") -> dict:
+    """The fields a precompact run adds to its terminal row: what the gate said, the process
+    peak RSS (always BYTES, with the unit named in the row so a reader cannot take it for KiB),
+    and a previous precompact that never finished, which is recorded here rather than printed."""
+    from synapt.recall.session_start import process_peak_rss_bytes
+
+    fields = dict(gate_fields)
+    fields["peak_rss_bytes"] = process_peak_rss_bytes()
+    fields["peak_rss_unit"] = "bytes"
+    if previous_unfinished:
+        fields["previous_unfinished"] = previous_unfinished
+    return fields
 
 
 def _precompact_journal_write(project: Path) -> None:
@@ -4702,8 +5294,28 @@ def cmd_install_hook(args: argparse.Namespace) -> None:
     print("\nThe synapt index will auto-rebuild on context compaction.")
 
 
+def _setup_not_done_lines(mcp_done: bool, hooks_done: bool) -> list[str]:
+    """What a setup left alone, each with the exact command that does it.
+
+    Setup is local by default: it builds the project index and gitignores .synapt/. The two edits outside the project
+    each need their own flag, and this is the one place that says so, for the CLI summary and for recall_setup alike.
+    """
+    lines = []
+    if not mcp_done:
+        lines.append(
+            "Not done: MCP registration with Claude Code (edits Claude Code's MCP config). "
+            "To do it, run in a terminal: synapt recall setup --register-mcp"
+        )
+    if not hooks_done:
+        lines.append(
+            "Not done: the three global hooks in ~/.claude/settings.json. "
+            "To do it, run in a terminal: synapt recall setup --install-hooks (or call recall_setup(install_hooks=True))"
+        )
+    return lines
+
+
 def cmd_setup(args: argparse.Namespace) -> None:
-    """One-command setup: build index, register MCP server, install hook."""
+    """Build the project index and gitignore .synapt/. --register-mcp and --install-hooks add the two edits outside it."""
     from synapt.recall.archive import (
         load_sync_config,
         save_sync_config,
@@ -4711,9 +5323,21 @@ def cmd_setup(args: argparse.Namespace) -> None:
     )
 
     project = Path.cwd().resolve()
-    _configure_codex_cwd_cache(project_index_dir(project))
     print(f"[setup] Project: {project}")
     print()
+
+    register_mcp = bool(getattr(args, "register_mcp", False))
+    install_hooks = bool(getattr(args, "install_hooks", False))
+    total_steps = 2 + int(register_mcp) + int(install_hooks)
+
+    # First of all: from here on transcripts lie in .synapt/, and a stop in the build must not leave them open to git.
+    print(f"[setup] Step 1/{total_steps}: Ensuring .gitignore ...")
+    not_ignored = _ensure_gitignore(project, project_data_dir(project))
+    if not_ignored:
+        print(f"  NOT ignored by git: {not_ignored}.", file=sys.stderr)
+    print()
+
+    _configure_codex_cwd_cache(project_index_dir(project))
 
     # Warn about legacy index
     legacy = _check_legacy_index()
@@ -4723,8 +5347,9 @@ def cmd_setup(args: argparse.Namespace) -> None:
         print(f"  rm -rf {legacy}")
         print()
 
-    total_steps = 5 if not args.no_hook else 4
-    step = 1
+    step = 2
+    mcp_done = False
+    hooks_done = False
 
     # --- 0. Configure sync (if requested) ---
     sync_repo = None
@@ -4744,8 +5369,10 @@ def cmd_setup(args: argparse.Namespace) -> None:
             "auto_sync": True,
             "extra_files": existing_sync.get("extra_files", []),
         }
-        save_sync_config(project, config)
+        saved_at = save_sync_config(project, config)
         print(f"[setup] Sync configured: HuggingFace -> {sync_repo}")
+        print("  From now on a rebuild uploads new transcripts there by itself. To stop that, set "
+              f'"auto_sync" to false in {saved_at}.')
 
         # Pull from HF first (new machine scenario)
         print(f"[setup] Pulling transcripts from HF ...")
@@ -4788,96 +5415,117 @@ def cmd_setup(args: argparse.Namespace) -> None:
     if not has_transcripts:
         print(f"  No transcripts found yet. Skipping index build.")
         print(f"  Start a Claude Code or Codex session, then run 'synapt init' again to index.")
+        # An empty index, so a first search answers "No results found." instead of "no index found".
+        from synapt.recall.sharding import is_sharded
+        from synapt.recall.storage import RecallDB
+        index_dir = project_index_dir(project)
+        if not is_sharded(index_dir) and not (index_dir / "recall.db").exists():
+            try:
+                index_dir.mkdir(parents=True, exist_ok=True)
+                RecallDB(index_dir / "recall.db").close()
+                print(f"  Created an empty index at {index_dir}; it fills as you save facts and work.")
+            except (OSError, sqlite3.Error) as e:
+                print(f"  Could not create an empty index at {index_dir} ({e}); "
+                      f"run 'synapt recall build' once there are transcripts.")
     else:
         use_emb = not args.no_embeddings
         if use_emb and not _store_has_embeddings(project):
-            print(f"  {KEYWORD_ONLY_LINE}")
+            print(f"  {_no_embeddings_line()}")
         elif use_emb:
             print("  Computing embeddings ...")
 
+        phases: list[str] = []
         final_index = _archive_and_build(
             project,
             use_embeddings=use_emb,
+            progress=phases.append,
         )
 
+        if final_index:
+            _wait_for_embeddings(final_index)
         if final_index and final_index.chunks:
             stats = final_index.stats()
             print(f"  Index saved: {stats['chunk_count']} chunks, {stats['session_count']} sessions")
             if stats.get("date_range"):
                 dr = stats["date_range"]
                 print(f"  Date range: {dr['earliest'][:10]} to {dr['latest'][:10]}")
+        elif phases and phases[-1] in BUILD_NOT_FINISHED:
+            print(f"  The build did not finish. {BUILD_NOT_FINISHED[phases[-1]]}")
         else:
             print(f"  No chunks parsed from transcripts. Index not built.")
     print()
 
-    # --- 2. Register MCP server ---
-    print(f"[setup] Step {step}/{total_steps}: Registering MCP server ...")
-    step += 1
     scope = "user" if args.global_scope else "project"
 
-    if not shutil.which("claude"):
-        print("  Warning: 'claude' CLI not found in PATH. Skipping MCP registration.", file=sys.stderr)
-        print("  Register manually: claude mcp add -s user -t stdio synapt synapt server", file=sys.stderr)
-    else:
-        try:
-            result = subprocess.run(
-                ["claude", "mcp", "add", "-s", scope, "-t", "stdio",
-                 "synapt", "synapt", "server"],
-                capture_output=True, text=True, timeout=15,
-            )
-            if result.returncode == 0:
-                print(f"  Registered MCP server (scope: {scope})")
-            else:
-                stderr = result.stderr.strip()
-                if "already exists" in stderr.lower():
-                    print(f"  MCP server already registered (scope: {scope})")
+    # --- 2. Register MCP server (only with --register-mcp) ---
+    if register_mcp:
+        print(f"[setup] Step {step}/{total_steps}: Registering MCP server ...")
+        step += 1
+        cmd = ["claude", "mcp", "add", "-s", scope, "-t", "stdio", "synapt", "synapt", "server"]
+        print(f"  Running: {' '.join(cmd)}  (edits Claude Code's MCP config, scope: {scope})")
+        if not shutil.which("claude"):
+            print("  Warning: 'claude' CLI not found in PATH. Skipping MCP registration.", file=sys.stderr)
+            print("  Register manually: claude mcp add -s user -t stdio synapt synapt server", file=sys.stderr)
+        else:
+            try:
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=15,
+                )
+                if result.returncode == 0:
+                    mcp_done = True
+                    print(f"  Registered MCP server (scope: {scope})")
                 else:
-                    print(f"  MCP registration returned: {stderr or result.stdout.strip()}")
-        except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-            print(f"  Warning: MCP registration failed: {e}", file=sys.stderr)
-    print()
+                    stderr = result.stderr.strip()
+                    if "already exists" in stderr.lower():
+                        mcp_done = True
+                        print(f"  MCP server already registered (scope: {scope})")
+                    else:
+                        print(f"  MCP registration returned: {stderr or result.stdout.strip()}")
+            except (subprocess.TimeoutExpired, FileNotFoundError) as e:
+                print(f"  Warning: MCP registration failed: {e}", file=sys.stderr)
+        print()
 
-    # --- 3. Install hooks ---
-    if not args.no_hook:
+    # --- 3. Install hooks (only with --install-hooks) ---
+    if install_hooks:
         print(f"[setup] Step {step}/{total_steps}: Installing hooks ...")
         step += 1
-        installed = _install_global_hooks()
-        if installed:
-            print(f"  Registered {installed} global hook(s) in ~/.claude/settings.json")
+        exe = _synapt_executable()
+        if exe is None:
+            print("  Warning: no synapt executable found on PATH, so no hook was written.", file=sys.stderr)
+            print("  Hook commands must name an absolute path; install synapt, then run: synapt recall setup --install-hooks",
+                  file=sys.stderr)
         else:
-            print(f"  Global hooks already registered")
-    else:
-        print(f"[setup] Step {step}/{total_steps}: Skipping hooks (--no-hook)")
-        step += 1
-    print()
+            print(f"  Writing 3 hooks to ~/.claude/settings.json; each calls {exe}")
+            try:
+                installed = _install_global_hooks(exe)
+            except HookSettingsError as exc:
+                print(f"  Not written: {exc.path} {exc.reason}. Nothing was changed.", file=sys.stderr)
+                print("  Fix or move that file, then run: synapt recall setup --install-hooks", file=sys.stderr)
+            else:
+                hooks_done = True
+                if installed:
+                    print(f"  Registered {installed} global hook(s) in ~/.claude/settings.json")
+                else:
+                    print("  Global hooks already registered")
+        print()
 
-    # --- 4. Install Codex skill ---
-    print(f"[setup] Step {step}/{total_steps}: Installing Codex skill ...")
-    step += 1
-    skill_path = _install_codex_skill()
-    if skill_path is not None:
-        print(f"  Installed dev-loop skill at {skill_path}")
-    else:
-        print("  No packaged Codex skill found")
-    print()
-
-    # --- 5. Ensure .gitignore ---
-    print(f"[setup] Step {step}/{total_steps}: Ensuring .gitignore ...")
-    step += 1
-    _ensure_gitignore(project)
-    print()
-
-    # --- 6. Push to HF if sync configured ---
+    # --- 4. Push to HF if sync configured ---
+    sync_refused = False
     if sync_repo:
-        from synapt.recall.archive import upload_to_hf
+        from synapt.recall.archive import SyncRefused, upload_to_hf
         print("[setup] Pushing to HF ...")
         cfg = load_sync_config(project).get("sync", {})
         extra = cfg.get("extra_files", [])
-        uploaded = upload_to_hf(project, sync_repo, extra_files=extra)
-        if uploaded:
-            print(f"  Uploaded {uploaded} file(s)")
+        try:
+            uploaded = upload_to_hf(project, sync_repo, extra_files=extra)
+        except SyncRefused as exc:
+            sync_refused = True
+            print(f"  Sync refused. {exc}", file=sys.stderr)
         else:
-            print(f"  All files already synced")
+            if uploaded:
+                print(f"  Uploaded {uploaded} file(s)")
+            else:
+                print(f"  All files already synced")
         print()
 
     # --- Summary ---
@@ -4889,23 +5537,26 @@ def cmd_setup(args: argparse.Namespace) -> None:
         print(f"  Index:    {index_dir} ({format_size(total_size)})")
         print(f"  Chunks:   {stats['chunk_count']}")
         print(f"  Sessions: {stats['session_count']}")
+    elif not has_transcripts and (index_dir / "recall.db").exists():
+        print(f"  Index:    {index_dir} (empty; no transcripts yet)")
     else:
         print(f"  Index:    not yet built (no transcripts)")
-    print(f"  MCP:      registered (scope: {scope})")
-    if not args.no_hook:
-        print(f"  Hook:     installed")
-    if skill_path is not None:
-        print(f"  Codex:    skill deployed ({skill_path})")
+    print(f"  MCP:      {'registered (scope: ' + scope + ')' if mcp_done else 'not registered'}")
+    print(f"  Hooks:    {'installed' if hooks_done else 'not installed'}")
     if sync_repo:
-        print(f"  Sync:     {sync_repo}")
+        print(f"  Sync:     {sync_repo}{' (NOT synced, see above)' if sync_refused else ''}")
     print()
-    print("  Restart Claude Code to activate MCP tools.")
+    for line in _setup_not_done_lines(mcp_done, hooks_done):
+        print(f"  {line}")
+    if mcp_done:
+        print("  Restart Claude Code to activate MCP tools.")
     print("=" * 50)
 
 
 def cmd_sync(args: argparse.Namespace) -> None:
     """Sync transcripts to/from HuggingFace."""
     from synapt.recall.archive import (
+        SyncRefused,
         load_sync_config,
         upload_to_hf,
         download_from_hf,
@@ -4918,7 +5569,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
     repo_id = args.repo or sync.get("repo_id")
     if not repo_id:
         print("Error: no sync target configured.", file=sys.stderr)
-        print("Run 'synapt setup --sync hf:user/repo' first,", file=sys.stderr)
+        print("Run 'synapt recall setup --sync hf:user/repo' first,", file=sys.stderr)
         print("or specify --repo user/repo.", file=sys.stderr)
         sys.exit(1)
 
@@ -4932,7 +5583,11 @@ def cmd_sync(args: argparse.Namespace) -> None:
     if direction in ("push", "both"):
         print(f"[sync] Pushing to {repo_id} ...")
         extra = sync.get("extra_files", [])
-        uploaded = upload_to_hf(project, repo_id, extra_files=extra)
+        try:
+            uploaded = upload_to_hf(project, repo_id, extra_files=extra)
+        except SyncRefused as exc:
+            print(f"  Sync refused. {exc}", file=sys.stderr)
+            sys.exit(1)
         print(f"  Uploaded {uploaded} file(s)")
 
 
@@ -5076,7 +5731,7 @@ def cmd_maintain(args: argparse.Namespace) -> None:
     min_chunks = 5
     index_dir = project_data_dir(None) / "index"
     if not index_dir.exists():
-        print(f"No recall index at {index_dir}; run `synapt build` first.")
+        print(f"No recall index at {index_dir}; run `synapt recall build` first.")
         return
 
     from synapt.recall.sharding import is_sharded
@@ -5428,6 +6083,41 @@ def _check_build_floor() -> int:
     return CHECK_FLOOR_REFUSE if verdict == "refuse" else CHECK_FLOOR_OK
 
 
+def _code_record_state(path: "Path | str", recorded: "str | None") -> str:
+    """Does the installed file still hash to what its package's RECORD says it was shipped as?
+
+    ``match`` or ``MISMATCH``; ``unknown (...)`` when there is nothing to compare (an editable
+    install or a source tree has no RECORD entry for the file, and an unreadable file has no
+    hash). ``unknown`` is deliberately not ``match``: a check that could not run must not read
+    as one that passed. *recorded* is the RECORD's own ``sha256=<urlsafe base64>`` string.
+    """
+    if not recorded:
+        return "unknown (no RECORD entry: an editable install or a source tree)"
+    import base64
+    import hashlib
+
+    try:
+        digest = hashlib.sha256(Path(path).read_bytes()).digest()
+    except OSError as exc:
+        return f"unknown ({type(exc).__name__})"
+    actual = "sha256=" + base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+    return "match" if actual == recorded else "MISMATCH"
+
+
+def _installed_record_hash(path: "Path | str") -> "str | None":
+    """The RECORD's hash string for *path* in the installed ``synapt`` distribution, or ``None``."""
+    try:
+        from importlib import metadata
+
+        target = Path(path).resolve()
+        for entry in metadata.distribution("synapt").files or []:
+            if entry.hash is not None and Path(entry.locate()).resolve() == target:
+                return f"{entry.hash.mode}={entry.hash.value}"
+    except Exception:  # noqa: BLE001 -- no metadata is "unknown", never a reason to fail a status
+        return None
+    return None
+
+
 def cmd_maintenance(args: argparse.Namespace) -> None:
     """``synapt maintenance status`` -- each guard beside its live reading and its source.
 
@@ -5451,6 +6141,19 @@ def cmd_maintenance(args: argparse.Namespace) -> None:
     if note:
         line += f"  |  note: {note}"
     print(line)
+
+    # Which code answered. Two installs can carry the same version number and read the same config
+    # differently (one had a local edit); without this line the same command prints OK on one and
+    # DEFER on the other and nothing says why.
+    try:
+        from importlib import metadata
+
+        version = metadata.version("synapt")
+    except Exception:  # noqa: BLE001 -- a source tree has no distribution
+        version = "unknown"
+    module_file = Path(__file__).resolve()
+    print(f"code  {module_file}  version {version}  record: "
+          f"{_code_record_state(module_file, _installed_record_hash(module_file))}")
 
     # A project config carrying a guard key looks applied and is not (these are host
     # properties). Saying so is the difference between a user fixing their setting and a user
@@ -5504,8 +6207,12 @@ def cmd_catchup(args: argparse.Namespace) -> None:
         return
     try:
         dirs = project_transcript_dirs(project)
+        # Session start runs this with --no-build. Run by hand without it, everything is done.
+        budget = CopyBudget() if getattr(args, "no_build", False) else None
         for transcript_dir in dirs:
-            _catchup_archive_and_journal(project, transcript_dir)
+            _catchup_archive_and_journal(project, transcript_dir, *([budget] if budget else []))
+        if budget:
+            _say_what_waits(budget)
         removed = compact_journal()
         if removed:
             print(f"[catchup] journal: compacted ({removed} duplicate(s) removed)", file=sys.stderr)
@@ -5582,8 +6289,14 @@ class _FullRebuild(argparse.Action):
         namespace.incremental = False
 
 
-def make_parser() -> argparse.ArgumentParser:
-    """Build the full `synapt` argument parser.
+def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
+    """Build the full `synapt recall` argument parser.
+
+    ``prog`` is the command a user typed to reach this parser, so every usage line
+    names a command that exists: "synapt recall" through synapt.cli (the documented
+    front door), "synapt-recall" through recall's own console script. The top-level
+    ``synapt`` refuses recall's subcommands ("Unknown command: build"), so a usage
+    line that said "synapt build" sent a reader to a verb that does not exist.
 
     Extracted from ``main()`` so DEFAULTS ARE TESTABLE. While the parser was
     built inline, no test could ask what a bare ``synapt build`` actually
@@ -5591,16 +6304,21 @@ def make_parser() -> argparse.ArgumentParser:
     defaults for the same operation without anything going red.
     """
     parser = argparse.ArgumentParser(
-        prog="synapt",
+        prog=prog,
         description="Persistent conversational memory for Claude Code sessions (per-project)",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # Setup
-    setup_parser = subparsers.add_parser("setup", help="One-command setup: build index, register MCP, install hook")
-    setup_parser.add_argument("--global", dest="global_scope", action="store_true", help="Register MCP server globally (default: project-scoped)")
+    setup_parser = subparsers.add_parser(
+        "setup",
+        help="Build the project index and gitignore .synapt/; --register-mcp and --install-hooks add the edits outside the project",
+    )
+    setup_parser.add_argument("--global", dest="global_scope", action="store_true", help="With --register-mcp, register the MCP server globally (default: project-scoped)")
+    setup_parser.add_argument("--register-mcp", action="store_true", help="Also register the MCP server with Claude Code (runs `claude mcp add`, which edits Claude Code's MCP config)")
+    setup_parser.add_argument("--install-hooks", action="store_true", help="Also write synapt's three hooks into ~/.claude/settings.json, each calling the absolute path of this synapt")
     setup_parser.add_argument("--no-embeddings", action="store_true", help="Skip embeddings (BM25-only, faster build)")
-    setup_parser.add_argument("--no-hook", action="store_true", help="Skip global hook installation")
+    setup_parser.add_argument("--no-hook", action="store_true", help=argparse.SUPPRESS)  # hooks are off by default; kept so old scripts do not error
     setup_parser.add_argument("--sync", default=None, help="Configure HF sync (e.g., hf:user/repo or user/repo)")
 
     # Build
@@ -5644,6 +6362,14 @@ def make_parser() -> argparse.ArgumentParser:
     split_parser.add_argument("--dry-run", action="store_true", help="Show split plan without writing")
 
     # Search
+    why_parser = subparsers.add_parser(
+        "why", help="Who last wrote FILE:LINE, and which recorded sessions touched the file around then")
+    why_parser.add_argument("target", help="FILE:LINE or FILE:START-END")
+    why_parser.add_argument("--repo-root", default=None, help="Repository root (default: the git root of the current directory)")
+    why_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
+    why_parser.add_argument("--window-hours", type=int, default=48, help="Hours either side of a blame commit (default: 48)")
+    why_parser.add_argument("--max-chunks", type=int, default=3, help="Sessions shown per blame commit (default: 3)")
+
     search_parser = subparsers.add_parser("search", help="Search transcript index")
     search_parser.add_argument("query", help="Search query")
     search_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
@@ -5693,6 +6419,17 @@ def make_parser() -> argparse.ArgumentParser:
     # Stats
     stats_parser = subparsers.add_parser("stats", help="Show index statistics")
     stats_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
+
+    redact_parser = subparsers.add_parser(
+        "redact",
+        help="Remove one value from every row of a knowledge node (counts only, value never printed)",
+    )
+    redact_parser.add_argument("--id", required=True, help="Knowledge node id")
+    redact_parser.add_argument(
+        "--value-file", required=True,
+        help="File holding the value to remove ('-' reads stdin); never pass the value as an argument",
+    )
+    redact_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
 
     # Sessions
     sessions_parser = subparsers.add_parser("sessions", help="List recent sessions with summaries")
@@ -5745,14 +6482,14 @@ def make_parser() -> argparse.ArgumentParser:
     export_parser.add_argument("output", nargs="?", default=None, help="Output .synapt-archive path (default: <project>.synapt-archive)")
     export_parser.add_argument("--exclude-transcripts", action="store_true", help="Skip raw transcript archives")
     export_parser.add_argument("--exclude-channels", action="store_true", help="Skip channel history files")
-    export_parser.add_argument("--path", default=None, help="Workspace root to export (default: SYNAPT_RECALL_ROOT, else GRIPSPACE_ROOT, else inferred from git/gripspace, else the current directory; $HOME is refused, not used)")
+    export_parser.add_argument("--path", default=None, help="Workspace root to export; refused when recall uses another store from there (default: SYNAPT_RECALL_ROOT, else GRIPSPACE_ROOT, else inferred from git/gripspace, else the current directory; $HOME is refused, not used)")
 
     import_parser = subparsers.add_parser("import", help="Import portable recall data from a .synapt-archive file")
     import_parser.add_argument("archive", help="Path to a .synapt-archive file")
     import_mode = import_parser.add_mutually_exclusive_group()
     import_mode.add_argument("--merge", action="store_true", help="Merge imported data into existing recall state")
-    import_mode.add_argument("--replace", action="store_true", help="Replace existing recall state (default)")
-    import_parser.add_argument("--path", default=None, help="Workspace root to import into (default: SYNAPT_RECALL_ROOT, else GRIPSPACE_ROOT, else inferred from git/gripspace, else the current directory; $HOME is refused, not used)")
+    import_mode.add_argument("--replace", action="store_true", help="Replace existing recall state; the earlier store is kept beside it")
+    import_parser.add_argument("--path", default=None, help="Workspace root to import into; refused when recall uses another store from there (default: SYNAPT_RECALL_ROOT, else GRIPSPACE_ROOT, else inferred from git/gripspace, else the current directory; $HOME is refused, not used)")
 
     # Transcript (display/save a session)
     transcript_parser = subparsers.add_parser("transcript", help="Display or save a session transcript")
@@ -5872,7 +6609,7 @@ def make_parser() -> argparse.ArgumentParser:
                                          "heartbeat", "unread", "pin",
                                          "directive", "mute", "unmute", "kick",
                                          "broadcast", "list", "search", "chat",
-                                         "read_message", "watch"],
+                                         "read_message", "watch", "latest"],
                                 help="Channel action")
     channel_parser.add_argument("channel", nargs="?", default=None,
                                 help="Channel name (default: dev)")
@@ -5908,6 +6645,10 @@ def make_parser() -> argparse.ArgumentParser:
                                 help="Also show posts sent under SYNAPT_AGENT_ID (for 'watch')")
     channel_parser.add_argument("--all", dest="all_rooms", action="store_true",
                                 help="Watch every room in the store and the room map (for 'watch')")
+    channel_parser.add_argument("--n", type=int, default=None,
+                                help="Posts to show (for 'latest'; default: 3)")
+    channel_parser.add_argument("--catch-up", dest="catch_up", action="store_true",
+                                help="Index every room's unindexed lines first (for 'latest')")
 
     catchup_parser = subparsers.add_parser(
         "catchup",
@@ -6010,7 +6751,8 @@ def main():
             stream=sys.stderr,
         )
 
-    parser = make_parser()
+    entered = os.path.basename(sys.argv[0]) if sys.argv else ""
+    parser = make_parser("synapt-recall" if entered.split(".")[0] == "synapt-recall" else "synapt recall")
 
     args = parser.parse_args()
 
@@ -6026,6 +6768,8 @@ def main():
         cmd_split(args)
     elif args.command == "code":
         cmd_code(args)
+    elif args.command == "why":
+        cmd_why(args)
     elif args.command == "search":
         cmd_search(args)
     elif args.command == "benchmark":
@@ -6034,6 +6778,8 @@ def main():
         cmd_pack(args)
     elif args.command == "stats":
         cmd_stats(args)
+    elif args.command == "redact":
+        cmd_redact(args)
     elif args.command == "sessions":
         cmd_sessions(args)
     elif args.command == "resume":

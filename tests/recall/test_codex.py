@@ -1080,8 +1080,7 @@ class TestCodexCwdCacheWiredIntoCommands(unittest.TestCase):
         )
         with mock.patch.object(cli, "_check_legacy_index", return_value=None), \
              mock.patch("synapt.recall.codex.discover_codex_sessions", return_value=None), \
-             mock.patch.object(cli.shutil, "which", return_value=None), \
-             mock.patch.object(cli, "_install_codex_skill", return_value=None):
+             mock.patch.object(cli.shutil, "which", return_value=None):
             cli.cmd_setup(args)
 
     def _invoke_cmd_resume(self, project: Path):

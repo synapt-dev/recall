@@ -233,12 +233,22 @@ def append_node(node: KnowledgeNode, path: Path | None = None) -> Path:
     prior = _max_revision_for_id(node.id, path)
     record = node.to_dict()
     record["revision"] = _next_revision(prior)
+    _scrub_record(record)
     from synapt.recall._filelock import lock_exclusive
     with open(path, "a", encoding="utf-8") as f:
         lock_exclusive(f)
         f.write(json.dumps(record) + "\n")
         f.flush()
     return path
+
+
+def _scrub_record(record: dict) -> None:
+    """Clean the two free texts of a record, whoever wrote it. Ids and tags are left as they are."""
+    from synapt.recall.scrub import scrub_text
+
+    for name in ("content", "contradiction_note"):
+        if record.get(name):
+            record[name] = scrub_text(record[name])
 
 
 def save_knowledge_node(
@@ -281,9 +291,11 @@ def save_knowledge_node(
     from synapt.recall.storage import RecallDB
 
     jsonl_path = append_node(node, knowledge_path)
+    record = node.to_dict()
+    _scrub_record(record)
     db = RecallDB(live_store_path(index_dir))
     try:
-        db.upsert_knowledge_node(node.to_dict())
+        db.upsert_knowledge_node(record)
     finally:
         db.close()
     return jsonl_path
@@ -428,6 +440,7 @@ def batch_update_nodes(
         # file reads [0, 1, 1] after create/update/batch and the batch's record
         # only wins by the tie-break, which the docstring says it does not.
         d["revision"] = _next_revision(target.revision)
+        _scrub_record(d)
         to_append.append(KnowledgeNode.from_dict(d))
     if not to_append:
         return 0
@@ -684,5 +697,14 @@ def dedup_knowledge_nodes(
                 f.write(json.dumps(node.to_dict()) + "\n")
             f.flush()
         tmp.replace(kn_path)
+        # The rewrite above changed node statuses and the survivor's sources in
+        # the jsonl only. Search and quick read the DB, so without this a
+        # merged duplicate stays active there (and is served beside its
+        # survivor) until some later sync. Finish the job in both stores, as
+        # forget and retract do. The sync catches failures while writing the
+        # DB; resolving the store can raise, as it already can earlier in this
+        # function, which resolves the same root.
+        from synapt.recall.consolidate import _sync_knowledge_to_db
+        _sync_knowledge_to_db(project_dir, kn_path)
 
     return len(merges)

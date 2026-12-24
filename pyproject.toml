@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synapt"
-version = "0.30.0"
+version = "0.31.0"
 description = "Persistent conversational memory for AI coding assistants"
 readme = "README.md"
 license = "MIT"
@@ -67,7 +67,7 @@ transformers = ["transformers>=4.30", "peft>=0.7"]
 extract = ["synapt-extract>=0.6.0"]
 x = ["tweepy>=4.14"]
 dashboard = ["fastapi>=0.100", "uvicorn[standard]>=0.20", "sse-starlette>=1.0", "markdown>=3.4", "nh3>=0.2.14"]
-code-index = ["tree-sitter>=0.23", "tree-sitter-language-pack>=0.7"]
+code-index = ["tree-sitter>=0.23", "tree-sitter-language-pack>=0.7,<2"]
 all = [
     "sentence-transformers>=2.0",
     "mlx-lm>=0.10; sys_platform == 'darwin' and platform_machine == 'arm64'",
@@ -88,7 +88,7 @@ all = [
     "peft>=0.7",
     "synapt-extract>=0.6.0",
     "tree-sitter>=0.23",
-    "tree-sitter-language-pack>=0.7",
+    "tree-sitter-language-pack>=0.7,<2",
     "tiktoken>=0.12,<1",
 ]
 # `all` keeps the historical broad installation shape. `full` is the explicit
@@ -115,13 +115,16 @@ full = [
     "peft>=0.7",
     "synapt-extract>=0.6.0",
     "tree-sitter>=0.23",
-    "tree-sitter-language-pack>=0.7",
+    "tree-sitter-language-pack>=0.7,<2",
     "tiktoken>=0.12,<1",
 ]
 dev = ["watchfiles>=0.20"]
 test = [
     "build>=1.0",
-    "pytest>=7.0",
+    # Upper bound: pytest 9.2.0 removed Function._nodeid, which pytest-benchmark 5.3.0 reads, so
+    # every tests/recall/test_benchmarks.py row errors at setup. Lift it when a pytest-benchmark
+    # release supports pytest 9.2 (ionelmc/pytest-benchmark#321).
+    "pytest>=7.0,<9.2",
     "pytest-asyncio>=0.23",
     "tomli>=2.0; python_version < '3.11'",
     "numpy",
@@ -133,7 +136,7 @@ test = [
     "nh3>=0.2.14",
     "synapt-extract>=0.6.0",
     "tree-sitter>=0.23",
-    "tree-sitter-language-pack>=0.7",
+    "tree-sitter-language-pack>=0.7,<2",
     "tiktoken>=0.12,<1",
 ]
 
@@ -178,5 +181,4 @@ markers = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-"synapt.resources" = ["skills/dev-loop/SKILL.md"]
 "synapt.dashboard" = ["template.html"]

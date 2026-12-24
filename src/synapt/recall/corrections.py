@@ -47,6 +47,10 @@ def log_correction(
     path = _corrections_path(project)
     path.parent.mkdir(parents=True, exist_ok=True)
 
+    from synapt.recall.scrub import scrub_to_save
+
+    (question, wrong_answer, correct_answer, category), _ = scrub_to_save(
+        question, wrong_answer, correct_answer, category)
     entry = {
         "question": question,
         "wrong_answer": wrong_answer,

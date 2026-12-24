@@ -467,7 +467,7 @@
         <div class="feature-card">
           <div class="tag tag-tools">Local-first</div>
           <h3>Zero cloud dependencies</h3>
-          <p>SQLite + local embeddings. No API keys, no external services. All data stays on your machine. Works offline.</p>
+          <p>SQLite + local embeddings. No API keys. What your sessions hold stays on your machine unless you turn on a cloud backend or sync.</p>
         </div>
         <div class="feature-card">
           <div class="tag tag-search">Search</div>
@@ -543,9 +543,7 @@
         <thead>
           <tr>
             <th>System</th>
-            <th>Multi-Hop</th>
             <th>Temporal</th>
-            <th>Single-Hop</th>
             <th>Open-Domain</th>
             <th>Overall</th>
             <th>Infra</th>
@@ -554,98 +552,40 @@
         <tbody>
           <tr class="highlight-row">
             <td><strong>synapt (audited)</strong></td>
-            <td class="best">70.92</td>
             <td>59.19</td>
-            <td>62.50</td>
             <td>79.19</td>
-            <td class="best"><strong>72.4</strong></td>
-            <td>Ministral 8B cloud</td>
-          </tr>
-          <tr class="highlight-row">
-            <td><strong>synapt local-first</strong></td>
-            <td>67.02</td>
-            <td>61.06</td>
-            <td>64.58</td>
-            <td>79.43</td>
             <td><strong>72.4</strong></td>
-            <td>local 3B model</td>
+            <td>Ministral 8B cloud</td>
           </tr>
           <tr>
             <td>Memobase</td>
-            <td>46.88</td>
             <td class="best">85.05</td>
-            <td class="best">70.92</td>
             <td>77.17</td>
             <td>75.78</td>
             <td>cloud service</td>
           </tr>
           <tr>
-            <td>Zep</td><td>41.35</td><td>49.31</td><td>61.70</td><td>76.60</td><td>65.99</td><td>cloud service</td>
+            <td>Zep</td><td>49.31</td><td>76.60</td><td>65.99</td><td>cloud service</td>
           </tr>
           <tr style="color: var(--text-dim);">
-            <td>Full-Context</td><td>&mdash;</td><td>&mdash;</td><td>&mdash;</td><td>&mdash;</td><td>72.90</td><td>upper bound</td>
+            <td>Full-Context</td><td>&mdash;</td><td>&mdash;</td><td>72.90</td><td>upper bound</td>
           </tr>
           <tr>
-            <td>Mem0+Graph</td><td>47.19</td><td>58.13</td><td>65.71</td><td>75.71</td><td>68.44</td><td>cloud GPT-4</td>
+            <td>Mem0+Graph</td><td>58.13</td><td>75.71</td><td>68.44</td><td>cloud GPT-4</td>
           </tr>
           <tr>
-            <td>Mem0</td><td>51.15</td><td>55.51</td><td>67.13</td><td>72.93</td><td>66.88</td><td>cloud GPT-4</td>
+            <td>Mem0</td><td>55.51</td><td>72.93</td><td>66.88</td><td>cloud GPT-4</td>
           </tr>
           <tr>
-            <td>LangMem</td><td>47.92</td><td>23.43</td><td>62.23</td><td>71.12</td><td>58.10</td><td>cloud</td>
+            <td>LangMem</td><td>23.43</td><td>71.12</td><td>58.10</td><td>cloud</td>
           </tr>
           <tr>
-            <td>OpenAI Memory</td><td>42.92</td><td>21.71</td><td>63.79</td><td>62.29</td><td>52.90</td><td>cloud</td>
-          </tr>
-        </tbody>
-      </table>
-      <div style="text-align: center; margin: 2.5rem 0 1.5rem;">
-        <img src="assets/locomo_radar.svg" alt="LOCOMO benchmark radar chart — synapt vs Mem0, Mem0+Graph, Zep"
-             style="max-width: 550px; width: 100%;">
-      </div>
-      <h3 style="text-align: center; font-size: 1.4rem; margin: 3rem 0 1rem;">CodeMemo &mdash; Coding Memory</h3>
-      <p style="text-align: center; color: var(--text-dim); margin-bottom: 2rem; max-width: 650px; margin-left: auto; margin-right: auto;">
-        <a href="https://github.com/laynepenney/synapt/tree/main/evaluation/codememo">CodeMemo</a> evaluates memory systems on realistic coding assistant tasks:
-        factual recall, debugging context, architecture decisions, temporal ordering, coding conventions, and cross-session continuity.
-      </p>
-      <table>
-        <thead>
-          <tr>
-            <th>System</th>
-            <th>Factual</th>
-            <th>Debug</th>
-            <th>Architecture</th>
-            <th>Temporal</th>
-            <th>Convention</th>
-            <th>Cross-Session</th>
-            <th>Overall</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr class="highlight-row">
-            <td><strong>synapt v0.6.2</strong></td>
-            <td class="best">97.14</td>
-            <td class="best">100.0</td>
-            <td>92.86</td>
-            <td class="best">90.91</td>
-            <td class="best">80.0</td>
-            <td class="best">86.36</td>
-            <td class="best"><strong>90.51</strong></td>
-          </tr>
-          <tr>
-            <td>Mem0</td>
-            <td>72.73</td>
-            <td>77.78</td>
-            <td class="best">100.0</td>
-            <td>87.50</td>
-            <td>42.86</td>
-            <td>71.43</td>
-            <td>76.0</td>
+            <td>OpenAI Memory</td><td>21.71</td><td>62.29</td><td>52.90</td><td>cloud</td>
           </tr>
         </tbody>
       </table>
       <p class="footnote">
-        The LOCOMO headline now uses the independently audited, reproducible 72.4% score rather than the older 76.04% run affected by judge-model drift. synapt stays competitive while preserving a local-first operating model, and CodeMemo still shows a strong advantage on real coding-memory tasks.
+        synapt's 72.4 is from our audit of March 2026, with gpt-4o-mini as the judge.
       </p>
     </div>
   </section>
@@ -717,7 +657,7 @@
           <div class="step-num">3</div>
           <div>
             <h3>Initialize the project</h3>
-            <p>Builds the index, installs Claude hooks, deploys the Codex <code>dev-loop</code> skill, and prepares the local memory store.</p>
+            <p>Builds the index and prepares the local memory store. It changes nothing outside the project; <code>--install-hooks</code> and <code>--register-mcp</code> add the Claude hooks and the MCP registration.</p>
             <pre><code>synapt init</code></pre>
           </div>
         </div>

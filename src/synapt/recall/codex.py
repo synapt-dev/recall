@@ -26,6 +26,8 @@ from pathlib import Path
 import re
 
 from synapt.recall.core import TranscriptChunk, _short_sid, project_archive_dir
+from synapt.recall.scrub import scrub_string, scrub_text, scrub_value
+from synapt.recall.transcript_copy import CopyBudget, update_copies
 
 # Simple file path regex — matches common Unix and Windows absolute file paths
 _FILE_RE = re.compile(
@@ -236,7 +238,7 @@ def _session_cwd_uncached(path: Path) -> Path | None:
                     return None
                 try:
                     entry = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     continue
                 if entry.get("type") != "session_meta":
                     return None
@@ -262,12 +264,29 @@ def is_codex_transcript(path: Path) -> bool:
                     continue
                 try:
                     entry = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     continue
                 return entry.get("type") == "session_meta"
     except OSError:
         return False
     return False
+
+
+def transcript_session_id(path: Path) -> str:
+    """The session id a build gives *path*, read from its first entry only."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except (json.JSONDecodeError, RecursionError):
+                    continue
+                if entry.get("type") == "session_meta":
+                    return entry.get("payload", {}).get("id", path.stem)
+                break
+    except (OSError, UnicodeDecodeError, AttributeError):
+        pass
+    return path.stem
 
 
 def _matches_project(
@@ -345,12 +364,13 @@ def archive_codex_transcripts(
     project_dir: Path,
     sessions_dir: Path | None = None,
     store_dir: Path | None = None,
+    budget: CopyBudget | None = None,
 ) -> list[Path]:
     """Copy project-relevant Codex transcripts into the project archive.
 
-    Uses the same size-based semantics as Claude transcript archiving:
-    unchanged files are skipped, grown files overwrite the archive copy,
-    and shrunken sources do not replace larger archived copies.
+    Uses the same step as Claude transcript archiving: each copy is scrubbed,
+    unchanged files are skipped, grown files are read on, and shrunken
+    sources do not replace larger archived copies.
 
     *project_dir* is the SOURCE scope — it filters which Codex rollouts belong
     to this project. *store_dir*, when given, is the STORE scope the archive is
@@ -359,24 +379,23 @@ def archive_codex_transcripts(
     resolved separately from the source (this change's R2 (Atlas): a cold no-caller
     resume on a spawned desk archives cwd's rollouts INTO the GRIPSPACE_ROOT
     store, never a cwd-derived secondary one).
+    *budget*: how long the step may take, for a hook; without one it does every file.
     """
     archive_dir = project_archive_dir(store_dir if store_dir is not None else project_dir)
     archive_dir.mkdir(parents=True, exist_ok=True)
 
-    copied: list[Path] = []
-    for src_file in list_codex_transcripts(sessions_dir, project_dir=project_dir):
-        dst_file = archive_dir / src_file.name
-        src_size = src_file.stat().st_size
-        if dst_file.exists():
-            dst_size = dst_file.stat().st_size
-            if src_size == dst_size:
-                continue
-            if src_size < dst_size:
-                continue
-        dst_file.write_bytes(src_file.read_bytes())
-        copied.append(dst_file)
+    return update_copies(
+        ((src_file, archive_dir / src_file.name)
+         for src_file in list_codex_transcripts(sessions_dir, project_dir=project_dir)), budget)
 
-    return copied
+
+# What Codex itself puts into a user message: not said by the user, not kept.
+_NOT_SAID = ("<permissions", "<environment", "# AGENTS.md")
+
+
+def _blocks_and_texts(blocks: list[dict]) -> list[tuple[dict, str]]:
+    """Each block of one message with its text, scrubbed together: a private key can begin in one and end in a later one."""
+    return list(zip(blocks, scrub_value([block.get("text", "") for block in blocks])))
 
 
 def parse_codex_transcript(
@@ -430,6 +449,7 @@ def parse_codex_transcript(
         if not isinstance(args, str):
             return
 
+        args = scrub_string(args)  # before any cut: half a key no longer looks like one
         summary = args[:_CUSTOM_TOOL_SUMMARY_LIMIT]
         if len(args) < 500:
             try:
@@ -448,11 +468,13 @@ def parse_codex_transcript(
 
     def _append_assistant_text(text: str) -> None:
         """Retain each assistant message once, regardless of its producer."""
+        text = scrub_text(text)
         if text and text not in current_assistant_texts:
             current_assistant_texts.append(text)
 
     def _append_commentary_text(text: str) -> None:
         """Retain each commentary message outside the primary retrieval text."""
+        text = scrub_text(text)
         if text and text not in current_commentary_texts:
             current_commentary_texts.append(text)
 
@@ -464,10 +486,11 @@ def parse_codex_transcript(
         short_id = _short_sid(session_id) if session_id else path.stem[:8]
         chunk_id = f"{short_id}:t{turn_index}"
 
-        # Dedup
-        if chunk_id in seen_uuids:
+        # Dedup by the whole session id: the first 8 characters are shared by sessions begun close together.
+        turn_key = f"{session_id or path.stem}:t{turn_index}"
+        if turn_key in seen_uuids:
             return
-        seen_uuids.add(chunk_id)
+        seen_uuids.add(turn_key)
 
         assistant_text = "\n".join(current_assistant_texts).strip()
         if len(assistant_text) > 5000:
@@ -522,7 +545,7 @@ def parse_codex_transcript(
 
                 try:
                     entry = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     current_offset += line_bytes
                     continue
 
@@ -549,6 +572,8 @@ def parse_codex_transcript(
                         tool_name = payload.get("name", "unknown")
                         current_tools.append(tool_name)
                         args = payload.get("arguments", "")
+                        if isinstance(args, str):
+                            args = scrub_string(args)
                         if isinstance(args, str) and len(args) < 500:
                             try:
                                 args_parsed = json.loads(args)
@@ -586,21 +611,14 @@ def parse_codex_transcript(
                         current_timestamp = timestamp
                         turn_start_offset = current_offset
 
-                        for block in content_blocks:
-                            text = block.get("text", "")
+                        said = [b for b in content_blocks if not (b.get("text") or "").startswith(_NOT_SAID)]
+                        for block, text in _blocks_and_texts(said):
                             if block.get("type") == "input_text" and text:
-                                # Skip system-level content (permissions, env context)
-                                if text.startswith("<permissions") or text.startswith("<environment"):
-                                    continue
-                                # Skip AGENTS.md injections
-                                if text.startswith("# AGENTS.md"):
-                                    continue
-                                current_user_text += text + "\n"
+                                current_user_text += scrub_text(text) + "\n"
 
                     elif role == "assistant":
                         # Assistant response text
-                        for block in content_blocks:
-                            text = block.get("text", "")
+                        for block, text in _blocks_and_texts(content_blocks):
                             if block.get("type") == "output_text" and text:
                                 # Skip commentary phase — it's intermediate thinking
                                 if phase == "commentary":
@@ -619,7 +637,7 @@ def parse_codex_transcript(
                         text = payload.get("message", "")
                         if text and not current_user_text:
                             _flush_turn(current_offset)
-                            current_user_text = text
+                            current_user_text = scrub_text(text)
                             current_assistant_texts = []
                             current_commentary_texts = []
                             current_tools = []

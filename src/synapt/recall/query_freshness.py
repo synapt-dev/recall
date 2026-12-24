@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import time
@@ -15,6 +16,7 @@ from synapt.recall.cli import (
     _release_build_lock,
     build_lock_has_waiter,
 )
+from synapt.recall.core import settle_turn_names
 from synapt.recall.resume import CallerTranscript, caller_transcripts, session_label
 from synapt.recall.sharded_db import ShardedRecallDB
 from synapt.recall.storage import query_tail_source_key
@@ -184,6 +186,53 @@ def _parse_slice(
     )
 
 
+# Set by a caller that must know whether another connection committed while this refresh ran:
+# a dict holding "token", a no-argument callable reading the caller's own view of the store.
+# Right after it opens, the refresh reads its connection's PRAGMA data_version, THEN the token ("open");
+# just before it releases the build lock, the token, THEN its data_version again ("after"). data_version
+# moves on other connections' commits and their TRUNCATE checkpoints, so an unchanged value means no other
+# commit up to the last token read.
+REFRESH_PROBE: contextvars.ContextVar[dict | None] = contextvars.ContextVar("refresh_probe", default=None)
+
+
+def _refresh_data_version(db) -> int | None:  # noqa: ANN001
+    try:
+        return db._index.data_version()
+    except Exception:
+        return None
+
+
+class _TurnNames:
+    """The stored turn names beside one session, for a loop that writes in small steps.
+
+    Read once and carried along: the list grows with the session, so asking the store at
+    every step would make a long catch-up quadratic. Read again when another process wrote.
+    """
+
+    def __init__(self, db, session_id: str) -> None:  # noqa: ANN001
+        self._db, self._session_id = db, session_id
+        self._version: int | None = None
+        self._named: dict[str, str] = {}
+
+    def settle(self, chunks) -> None:  # noqa: ANN001
+        version = _refresh_data_version(self._db)
+        if version is None or version != self._version:
+            self._named = self._db.names_beside({self._session_id})
+            self._version = version
+        settle_turn_names(chunks, self._named)
+        self._named.update((chunk.id, chunk.session_id) for chunk in chunks)
+
+
+def _probe_open(db, probe: dict) -> None:  # noqa: ANN001
+    version = _refresh_data_version(db)
+    probe["open"] = (version, probe["token"]())
+
+
+def _probe_after(db, probe: dict) -> None:  # noqa: ANN001
+    token = probe["token"]()
+    probe["after"] = (token, _refresh_data_version(db))
+
+
 def refresh_current_session(
     index_dir: Path,
     caller_root: Path | None = None,
@@ -240,6 +289,9 @@ def refresh_current_session(
     db = None
     try:
         db = ShardedRecallDB.open(index_dir)
+        probe = REFRESH_PROBE.get()
+        if probe is not None:
+            _probe_open(db, probe)
         cursor = db.load_query_tail_cursor(key)
         prior_session_cursor = db.load_query_tail_cursor_for_session(source.session_id)
         base_extent = db.session_indexed_extent(source.session_id)
@@ -350,6 +402,7 @@ def refresh_current_session(
         indexed_bytes = 0
         indexed_chunks = 0
         reason = ""
+        names = _TurnNames(db, source.session_id)
         while observed < live_size:
             if indexed_bytes >= policy.byte_cap:
                 reason = "byte_cap"
@@ -383,6 +436,7 @@ def refresh_current_session(
                 end=end,
                 turn_index=rewind_turn,
             )
+            names.settle(chunks)
             next_rewind = chunks[-1].byte_offset if chunks else end
             next_turn = chunks[-1].turn_index if chunks else rewind_turn
             projected = _latest_projected_timestamp(
@@ -470,9 +524,21 @@ def refresh_current_session(
             reason=f"{type(exc).__name__}:{exc}",
         )
     finally:
-        if db is not None:
-            db.close()
-        _release_build_lock(lock_fd)
+        # The store is closed and the build lock let go whatever the probe does: a lock kept by a
+        # failed read would stop every later refresh and build until this process ends.
+        try:
+            if db is not None:
+                try:
+                    probe = REFRESH_PROBE.get()
+                    if probe is not None and "open" in probe:
+                        _probe_after(db, probe)
+                except Exception:
+                    # No "after" reading: the caller cannot say the write was only ours, and loads again.
+                    pass
+                finally:
+                    db.close()
+        finally:
+            _release_build_lock(lock_fd)
 
 
 def index_oversize_source(
@@ -584,6 +650,7 @@ def index_oversize_source(
         indexed_chunks = 0
         index_changed = False
         reason = ""
+        names = _TurnNames(db, source.session_id)
         while observed < live_size:
             if indexed_bytes >= policy.byte_cap:
                 reason = "byte_cap"
@@ -633,6 +700,7 @@ def index_oversize_source(
                     end=end,
                     turn_index=rewind_turn,
                 )
+                names.settle(chunks)
                 next_rewind = chunks[-1].byte_offset if chunks else end
                 next_turn = chunks[-1].turn_index if chunks else rewind_turn
                 projected = _latest_projected_timestamp(
@@ -871,8 +939,14 @@ def catchup_oversize_transcripts(
     return results
 
 
-def format_query_freshness(result: QueryFreshnessResult) -> str:
-    """Render one stable, caller-scoped freshness line."""
+def format_query_freshness(
+    result: QueryFreshnessResult, call_wall_seconds: float | None = None,
+) -> str:
+    """Render one stable, caller-scoped freshness line.
+
+    refresh_wall times only the caller-tail refresh; call_wall, when given,
+    times the whole tool call the line closes.
+    """
     parts = [f"Freshness: {result.state.value}"]
     if result.session_id:
         parts.append(f"session={session_label(result.session_id)}")
@@ -892,7 +966,12 @@ def format_query_freshness(result: QueryFreshnessResult) -> str:
                 f"indexed_now={result.indexed_now_bytes}B/"
                 f"{result.indexed_now_chunks}chunks"
             ),
-            f"wall={result.wall_seconds:.3f}s",
+            f"refresh_wall={result.wall_seconds:.3f}s",
+            *(
+                [f"call_wall={call_wall_seconds:.3f}s"]
+                if call_wall_seconds is not None
+                else []
+            ),
             "remaining=" + (
                 f"{result.remaining_bytes}B"
                 if result.remaining_bytes is not None

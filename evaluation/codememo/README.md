@@ -66,9 +66,8 @@ python -m evaluation.codememo.audit --project project_01_cli_tool --json
 
 ## Competitor comparison
 
-Run the same benchmark against Mem0 or Memobase to compare apples-to-apples.
-Same questions, same judge model (gpt-4o-mini), same scoring — only the memory
-system differs.
+Run the same benchmark against Mem0 or Memobase, with the same questions and
+the same judge model (gpt-4o-mini).
 
 ### Mem0
 
@@ -128,12 +127,9 @@ synapt's indexing, embedding, and retrieval are fully local — runs on a laptop
 with no cloud dependencies. The only API calls are for answer generation and
 judging, which are identical across all systems in this benchmark.
 
-### Published results (2026-03-14)
+### Published results
 
-| System | Factual | Debug | Architecture | Temporal | Convention | Cross-Session | **Overall** |
-|--------|---------|-------|-------------|----------|------------|---------------|-------------|
-| **synapt v0.5.2** (local 3B) | **97.14** | **100.0** | 92.86 | **90.91** | **80.0** | **86.36** | **90.51** |
-| Mem0 (OSS + OpenAI) | 72.73 | 77.78 | **100.0** | 87.50 | 42.86 | 71.43 | **76.0** |
+None are shown here. The table of 2026-03-14 was withdrawn on 2026-12-24: the two systems were not scored on the same questions, and its figures cannot be reproduced from files in this repository.
 
 ## Pluggable systems
 

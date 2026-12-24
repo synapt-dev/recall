@@ -210,6 +210,8 @@ def _wire_build(monkeypatch, build):
 
     recorded: list[object] = []
     monkeypatch.setattr(_deferrals, "record_build", lambda d: recorded.append(d))
+    # A stop leaves a row too, and these builds name a folder that must not be created.
+    monkeypatch.setattr(_deferrals, "record_stop", lambda *a, **k: None)
     return released, recorded
 
 

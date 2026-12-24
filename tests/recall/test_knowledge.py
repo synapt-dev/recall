@@ -546,12 +546,18 @@ class TestDedupKnowledgeNodes(unittest.TestCase):
         cmod._dedup_decisions_path = lambda project_dir=None: (
             self.kn_path.parent / "dedup_decisions.jsonl"
         )
+        # dedup now syncs the knowledge DB after a merge. These tests own a temp
+        # jsonl and no store, so the sync would resolve the implicit one; it is
+        # pinned in test_dedup_syncs_knowledge_db.py, not here.
+        self._orig_sync = cmod._sync_knowledge_to_db
+        cmod._sync_knowledge_to_db = lambda project_dir, kn_path: None
 
     def tearDown(self):
         import synapt.recall.knowledge as kmod
         import synapt.recall.consolidate as cmod
         kmod._knowledge_path = self._orig_knowledge_path
         cmod._dedup_decisions_path = self._orig_dedup_path
+        cmod._sync_knowledge_to_db = self._orig_sync
 
     def test_dedup_empty_noop(self):
         """No knowledge file → returns 0."""

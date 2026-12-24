@@ -27,14 +27,14 @@ import threading
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from synapt.recall.core import TranscriptChunk, TranscriptIndex
 
 import logging
 
-from synapt.recall.bm25 import _tokenize
+from synapt.recall.bm25 import _search_tokens, _tokenize
 from synapt.recall.journal import extract_session_id, latest_transcript_path
 
 logger = logging.getLogger("synapt.recall.live")
@@ -126,6 +126,7 @@ def _get_live_chunks(transcript_path: str) -> tuple[str, list[TranscriptChunk]]:
 def _score_chunks(
     chunks: list[TranscriptChunk],
     query_tokens: list[str],
+    tokens: Callable[[str], list[str]] = _search_tokens,
 ) -> list[tuple[int, float]]:
     """Score live chunks against query tokens.
 
@@ -152,7 +153,7 @@ def _score_chunks(
 
         # Build a frequency map once per chunk (O(n)) rather than calling
         # list.count() per query term (O(n * Q)).
-        doc_tokens = _tokenize(chunk.text)
+        doc_tokens = tokens(chunk.text)
         if not doc_tokens:
             continue
 
@@ -309,8 +310,13 @@ def search_live_transcript(
         logger.debug("Live search skipped — session %s already indexed", session_id[:8])
         return ""
 
-    query_tokens = _tokenize(query)
-    scored = _score_chunks(chunks, query_tokens)
+    # "release ... release." are two words to _tokenize and one to _search_tokens: a chunk keeps the higher
+    # score, so that none falls under min_score because the end of a sentence now counts as the same word.
+    best: dict[int, float] = {}
+    for tokens in (_tokenize, _search_tokens):
+        for i, score in _score_chunks(chunks, tokens(query), tokens):
+            best[i] = max(score, best.get(i, 0.0))
+    scored = sorted(best.items(), key=lambda t: (-t[1], t[0]))
 
     # Apply min_score gate: suppress weakly-relevant live context so it does
     # not create spurious recency bias when the current session only mentions

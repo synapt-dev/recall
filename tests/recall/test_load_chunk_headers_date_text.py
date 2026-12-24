@@ -1,13 +1,10 @@
-"""load_chunk_headers must serve the stored date_text, not recompute it.
+"""load_chunk_headers must not recompute date_text for every chunk.
 
-Regression coverage for the cold/warm-path fix: RecallDB.load_chunk_headers()
-now selects date_text from the chunks table and passes it into TranscriptChunk
-instead of leaving the field blank and letting __post_init__ recompute it via
-_build_date_text() on every header load. The equal-output property this test
-asserts: for every chunk, the date_text a caller of load_chunk_headers() sees
-must be byte-identical to a fresh call to _build_date_text() on that chunk's
-own timestamp -- i.e. the stored value and the recomputed value never diverge,
-across a representative spread of timestamp shapes.
+Regression coverage for the cold-path fix: a header load once left the field
+blank, so __post_init__ made it anew for each of them. Now it is made once a
+day. For every chunk, the date_text a caller of load_chunk_headers() sees must
+be byte-identical to a fresh call to _build_date_text() on that chunk's own
+timestamp, across a representative spread of timestamp shapes.
 """
 import tempfile
 import unittest
@@ -37,45 +34,39 @@ def _sample_timestamps(n: int) -> list[str]:
 
 
 class TestLoadChunkHeadersDoesNotRecompute(unittest.TestCase):
-    """The discriminating witness: load_chunk_headers() must not call
-    _build_date_text() at all once chunks are already stored. A value-
-    equality check alone cannot tell "recomputed the same answer" apart
-    from "served the stored answer" -- both give the same output -- so
-    this poisons _build_date_text() after save_chunks() and asserts
-    load_chunk_headers() still returns the correct, already-computed
-    text without invoking it. This is the property the fix changes;
-    it fails against the pre-fix loader (which recomputes on every
-    call, including via this poisoned function) and passes against
-    the fixed one.
+    """load_chunk_headers() must not make date_text once per chunk: that made
+    a cold load slow. It reads no row for it either, since date_text lies
+    behind the texts there; it is made from the timestamp once a day.
+    A value check alone cannot see this, so the calls are counted.
     """
 
-    def test_load_chunk_headers_never_calls_build_date_text(self):
+    def test_load_chunk_headers_makes_date_text_once_a_day(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db = RecallDB(Path(tmpdir) / "recall.db")
             try:
-                chunk = TranscriptChunk(
-                    id="c0",
-                    session_id="s1",
-                    timestamp="2025-06-15T10:30:00Z",
-                    turn_index=0,
-                    user_text="hello",
-                    assistant_text="world",
-                )
-                expected_date_text = chunk.date_text
-                self.assertTrue(expected_date_text)
-                db.save_chunks([chunk])
+                chunks = [
+                    TranscriptChunk(
+                        id=f"c{day}-{i}",
+                        session_id="s1",
+                        timestamp=f"2025-06-{day}T10:{i:02d}:00Z",
+                        turn_index=i,
+                        user_text="hello",
+                        assistant_text="world",
+                    )
+                    for day in (15, 16, 17)
+                    for i in range(40)
+                ]
+                expected = [c.date_text for c in chunks]
+                self.assertTrue(all(expected))
+                db.save_chunks(chunks)
 
                 with mock.patch(
-                    "synapt.recall.core._build_date_text",
-                    side_effect=AssertionError(
-                        "load_chunk_headers() recomputed date_text instead "
-                        "of using the stored value"
-                    ),
-                ):
+                    "synapt.recall.core._build_date_text", side_effect=_build_date_text
+                ) as made:
                     headers = db.load_chunk_headers()
 
-                self.assertEqual(len(headers), 1)
-                self.assertEqual(headers[0].date_text, expected_date_text)
+                self.assertEqual([h.date_text for h in headers], expected)
+                self.assertLessEqual(made.call_count, 3)
             finally:
                 db.close()
 

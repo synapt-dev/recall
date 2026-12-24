@@ -378,7 +378,7 @@ def setup_recalldb_index(
     index = build_synapt_index(transcript_dir, index_dir, db=db)
 
     # Build cross-session links for threading
-    if index._all_embeddings:
+    if index._has_chunk_embeddings():
         try:
             n_links = index.build_cross_session_links()
             if n_links:
@@ -520,7 +520,7 @@ def setup_full_pipeline_index(
     index = build_synapt_index(archive_dir, index_dir, db=db)
 
     # Build cross-session links for threading
-    if index._all_embeddings:
+    if index._has_chunk_embeddings():
         try:
             n_links = index.build_cross_session_links()
             if n_links:
