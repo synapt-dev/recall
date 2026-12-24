@@ -524,12 +524,21 @@ def refresh_current_session(
             reason=f"{type(exc).__name__}:{exc}",
         )
     finally:
-        if db is not None:
-            probe = REFRESH_PROBE.get()
-            if probe is not None and "open" in probe:
-                _probe_after(db, probe)
-            db.close()
-        _release_build_lock(lock_fd)
+        # The store is closed and the build lock let go whatever the probe does: a lock kept by a
+        # failed read would stop every later refresh and build until this process ends.
+        try:
+            if db is not None:
+                try:
+                    probe = REFRESH_PROBE.get()
+                    if probe is not None and "open" in probe:
+                        _probe_after(db, probe)
+                except Exception:
+                    # No "after" reading: the caller cannot say the write was only ours, and loads again.
+                    pass
+                finally:
+                    db.close()
+        finally:
+            _release_build_lock(lock_fd)
 
 
 def index_oversize_source(
