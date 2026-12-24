@@ -34,6 +34,12 @@ All notable changes to synapt are documented here.
   never listed.
 - Anthropic memory tool: with `SYNAPT_RECALL_ROOT` set and no `project_root`, a
   later session lists the files from the store they were saved to.
+- **A merge keeps two sessions apart whose ids begin alike.** Codex sessions started
+  within about a minute of each other share the first 8 characters of their id, and
+  recall names their turns by those. When one was in your store and the other in the
+  archive, `synapt recall import --merge` kept only your turn wherever both had one of
+  the same number. The turn that comes in now gets its whole session id as its name;
+  yours keep theirs. Merge the archive again to get back what an earlier merge left out.
 
 ## [0.31.0] - 2026-12-24
 
