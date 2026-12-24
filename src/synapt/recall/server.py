@@ -3402,7 +3402,7 @@ def _apply_contest_resolution(
     version of this function wrote SQLite only, matching ``_apply_supersession``'s own
     SQLite-only shape -- but ``_apply_supersession`` isn't consolidation's own write path
     the way contest resolution effectively is: ``_sync_knowledge_to_db`` treats
-    ``knowledge.jsonl`` as authoritative and does an unconditional ``INSERT OR REPLACE``
+    ``knowledge.jsonl`` as authoritative and writes every node over the stored one
     from it into SQLite for every node present. Writing SQLite alone meant the very next
     sync silently reverted every valid resolution back to both-contested — deterministic,
     not crash-dependent (Opus's r1 under-rated this as a rare crash-mid-sequence risk;
@@ -3957,7 +3957,7 @@ def recall_save(
                 return f"Knowledge node retracted: {node_id}. Hidden from search, preserved for audit."
 
             # --- Create/update path ---
-            from synapt.recall.scrub import scrub_to_save
+            from synapt.recall.scrub import scrub_text, scrub_to_save
 
             (content, *clean_tags), taken_out = scrub_to_save(content, *(tags or []))
             tags = clean_tags if tags else tags
@@ -4111,8 +4111,9 @@ def recall_save(
             if embedding is not None:
                 rowid = db.get_knowledge_rowid(node.id)
                 if rowid is not None:
-                    db.save_knowledge_embeddings({rowid: embedding})
-                    embedded = True
+                    # Another save of this node may have replaced the text since: then the vector is not its.
+                    stored_text = scrub_text(node.content)
+                    embedded = db.save_knowledge_embeddings({rowid: embedding}, {rowid: stored_text}) > 0
                 # A HEALTHY SAVE HEALS WHAT AN UNHEALTHY ONE LEFT BEHIND.
                 # Placed AFTER this node's own vector is written, so the node
                 # just saved is not in the queue this drains. It runs only when

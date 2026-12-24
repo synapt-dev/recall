@@ -1387,9 +1387,9 @@ def backfill_knowledge_embeddings(db, provider, limit: int | None = None) -> int
         emb_mapping = dict(zip(rowids, all_embs))
         if not emb_mapping:
             return 0
-        db.save_knowledge_embeddings(emb_mapping)
-        logger.info("Built embeddings for %d knowledge nodes", len(emb_mapping))
-        return len(emb_mapping)
+        filled = db.save_knowledge_embeddings(emb_mapping, dict(missing))
+        logger.info("Built embeddings for %d knowledge nodes", filled)
+        return filled
     except Exception as e:
         logger.warning("Knowledge embedding build failed: %s", e)
         return 0
@@ -3992,6 +3992,9 @@ class TranscriptIndex:
             for rowid in all_rowids:
                 node = nodes_by_rowid.get(rowid)
                 if not node:
+                    continue
+                # The loaded vectors are of facts that were active then; another process may have retired one since.
+                if not include_historical and node.get("status", "active") != "active":
                     continue
                 node_id = node.get("id", str(rowid))
                 if node_id in seen_ids:
