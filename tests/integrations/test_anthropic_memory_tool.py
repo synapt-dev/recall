@@ -22,8 +22,17 @@ from anthropic.types.beta import (
 def tool():
     with patch("synapt.integrations.anthropic._RecallBridge") as MockBridge:
         bridge_instance = MockBridge.return_value
-        bridge_instance.save.return_value = "saved"
-        bridge_instance.retract.return_value = "retracted"
+        saved: list[str] = []
+
+        def save(path, content, node_id=None):
+            saved.append(node_id)
+            return f"Knowledge node created: {node_id}"
+
+        bridge_instance.new_node_id.side_effect = lambda path: f"id of {path}"
+        bridge_instance.save.side_effect = save
+        bridge_instance.update.return_value = "Knowledge node updated: id"
+        bridge_instance.retract.return_value = "Knowledge node retracted: id"
+        bridge_instance.live_ids.side_effect = lambda: (list(saved), 0)
         bridge_instance.search.return_value = "No results found."
         bridge_instance.load_knowledge_files.return_value = None
 
@@ -262,7 +271,7 @@ class TestClearAll:
         tool.create(_create("/memories/notes/a.md", "aaa"))
         tool.create(_create("/memories/notes/b.md", "bbb"))
         result = tool.clear_all_memory()
-        assert "cleared" in result
+        assert "All memory cleared: 2 note(s) removed" in result
         with pytest.raises(Exception, match="does not exist"):
             tool.view(_view("/memories/notes/a.md"))
 

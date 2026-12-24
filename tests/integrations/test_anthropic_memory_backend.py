@@ -21,6 +21,13 @@ from anthropic.types.beta import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _own_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # recall_save follows this variable; without it each save is refused as a
+    # write to the checkout's own store.
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(tmp_path))
+
+
 def _load_synapt_memory_tool():
     try:
         module = importlib.import_module("synapt.integrations.anthropic")

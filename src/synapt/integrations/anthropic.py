@@ -31,9 +31,11 @@ Usage:
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import threading
+import uuid
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -63,6 +65,8 @@ log = logging.getLogger("synapt.integrations.anthropic")
 
 _VIRTUAL_ROOT = "/memories"
 _VIRTUAL_DIRS = ("knowledge", "sessions", "notes")
+_MAX_LISTED = 200  # records a new session lists
+_OWN_TAG = "anthropic-memory"
 
 
 def _require_anthropic() -> None:
@@ -103,6 +107,36 @@ def _path_to_node_id(path: str) -> str:
     return hashlib.sha1(path.encode("utf-8")).hexdigest()[:12]
 
 
+def _node_tags(node: dict) -> list:
+    tags = node.get("tags") or []
+    if isinstance(tags, str):
+        try:
+            tags = json.loads(tags)
+        except ValueError:
+            return []
+    return tags if isinstance(tags, list) else []
+
+
+def _refusal(result: Any) -> str | None:
+    """The store's reason when a write did not happen, else None.
+
+    recall_save answers in text rather than raising: every success begins
+    "Knowledge node ", and any other answer ("Error: ...", "Knowledge save
+    failed: ...") is the reason.
+    """
+    if isinstance(result, str) and result.startswith("Knowledge node "):
+        return None
+    text = str(result)
+    return text[len("Error:"):].strip() if text.startswith("Error:") else text
+
+
+def _store(call: Any, *args: Any) -> str | None:
+    try:
+        return _refusal(call(*args))
+    except Exception as e:
+        return str(e) or type(e).__name__
+
+
 def _numbered_lines(text: str, start: int = 1) -> str:
     lines = text.split("\n")
     width = len(str(start + len(lines) - 1))
@@ -116,18 +150,28 @@ class _FileCache:
 
     def __init__(self) -> None:
         self._files: dict[str, str] = {}
+        # path -> id of the recall record that holds it; an edit or delete
+        # must reach that record, whatever name it is listed under.
+        self._ids: dict[str, Any] = {}
         self._lock = threading.Lock()
 
     def get(self, path: str) -> str | None:
         with self._lock:
             return self._files.get(path)
 
-    def set(self, path: str, content: str) -> None:
+    def get_id(self, path: str) -> Any:
+        with self._lock:
+            return self._ids.get(path)
+
+    def set(self, path: str, content: str, node_id: Any = None) -> None:
         with self._lock:
             self._files[path] = content
+            if node_id is not None:
+                self._ids[path] = node_id
 
     def delete(self, path: str) -> bool:
         with self._lock:
+            self._ids.pop(path, None)
             return self._files.pop(path, None) is not None
 
     def rename(self, old_path: str, new_path: str) -> bool:
@@ -136,6 +180,9 @@ class _FileCache:
             if content is None:
                 return False
             self._files[new_path] = content
+            node_id = self._ids.pop(old_path, None)
+            if node_id is not None:
+                self._ids[new_path] = node_id
             return True
 
     def list_dir(self, dir_path: str) -> list[str]:
@@ -156,6 +203,7 @@ class _FileCache:
     def clear(self) -> None:
         with self._lock:
             self._files.clear()
+            self._ids.clear()
 
 
 class _RecallBridge:
@@ -164,7 +212,65 @@ class _RecallBridge:
     def __init__(self, *, project_root: "Path | None" = None) -> None:
         self._project_root = project_root
 
-    def save(self, path: str, content: str) -> str:
+    def _open_db(self) -> Any:
+        from pathlib import Path
+
+        from synapt.recall.core import project_index_dir
+        from synapt.recall.sharding import live_store_path
+        from synapt.recall.storage import RecallDB
+
+        # The store recall_save writes to: with no project_root, None lets
+        # project_index_dir follow SYNAPT_RECALL_ROOT and the project's own
+        # root, not the current folder.
+        project = self._project_root.resolve() if self._project_root else None
+        db_path = live_store_path(project_index_dir(project))
+        if not db_path.exists():
+            return None
+        return RecallDB(db_path)
+
+    def _all_nodes(self) -> list[dict]:
+        db = self._open_db()
+        if db is None:
+            return []
+        try:
+            return db.load_knowledge_nodes()
+        finally:
+            db.close()
+
+    def new_node_id(self, path: str) -> str:
+        """The path hash, unless a record of any state already has it."""
+        node_id = _path_to_node_id(path)
+        db = self._open_db()
+        if db is None:
+            return node_id
+        try:
+            if db.get_knowledge_node(node_id) is None:
+                return node_id
+        finally:
+            db.close()
+        return _path_to_node_id(f"{path}\0{uuid.uuid4().hex}")
+
+    def live_ids(self) -> tuple[list[str], int]:
+        """Ids of this tool's live records in the store, and the count of others."""
+        own: list[str] = []
+        others = 0
+        for node in self._all_nodes():
+            if node.get("status") == "retracted":
+                continue
+            if _OWN_TAG in _node_tags(node):
+                own.append(node.get("id", ""))
+            else:
+                others += 1
+        return own, others
+
+    def update(self, node_id: str, content: str) -> str:
+        from synapt.recall.server import recall_save
+
+        # Text and id only: recall_save keeps the record's own category,
+        # confidence and tags when they are left out.
+        return recall_save(content=content, node_id=node_id)
+
+    def save(self, path: str, content: str, node_id: str | None = None) -> str:
         from synapt.recall.knowledge import VALID_CATEGORIES
         from synapt.recall.server import recall_save
 
@@ -189,15 +295,15 @@ class _RecallBridge:
             content=content,
             category=category,
             confidence=0.85,
-            tags=["anthropic-memory", PurePosixPath(path).name],
-            node_id=_path_to_node_id(path),
+            tags=[_OWN_TAG, PurePosixPath(path).name],
+            node_id=node_id or _path_to_node_id(path),
         )
 
-    def retract(self, path: str) -> str:
+    def retract(self, node_id: str) -> str:
         from synapt.recall.server import recall_save
 
         return recall_save(
-            node_id=_path_to_node_id(path),
+            node_id=node_id,
             retract=True,
         )
 
@@ -213,25 +319,20 @@ class _RecallBridge:
     def load_knowledge_files(self, cache: _FileCache) -> None:
         """Seed the cache with existing recall knowledge nodes."""
         try:
-            from synapt.recall.core import project_index_dir
-            from synapt.recall.sharding import live_store_path
-            from synapt.recall.storage import RecallDB
-            from pathlib import Path
-
-            project = self._project_root.resolve() if self._project_root else Path.cwd().resolve()
-            db_path = live_store_path(project_index_dir(project))
-            if not db_path.exists():
+            db = self._open_db()
+            if db is None:
                 return
-            db = RecallDB(db_path)
             try:
                 # load_knowledge_nodes has no limit= parameter -- slice after,
                 # not before (the method existed as list_knowledge_nodes(limit=200),
                 # which RecallDB has never defined; silently swallowed by the
                 # except below, so this seeded nothing on any store, ever).
-                nodes = db.load_knowledge_nodes()[:200]
-                for node in nodes:
-                    if node.get("status") == "retracted":
-                        continue
+                # Retracted records go first: cut before that, a store with 200
+                # cleared files in it lists no new one.
+                live = [n for n in db.load_knowledge_nodes() if n.get("status") != "retracted"]
+                # The last written first, so a file just created is always listed.
+                live.sort(key=lambda n: n.get("updated_at") or "", reverse=True)
+                for node in live[:_MAX_LISTED]:
                     content = node.get("content", "")
                     node_id = node.get("id", "")
                     category = node.get("category", "knowledge")
@@ -240,7 +341,7 @@ class _RecallBridge:
                     slug = re.sub(r"[^a-z0-9]+", "-", content[:60].lower()).strip("-")
                     filename = f"{slug}-{node_id[:6]}.md"
                     path = f"{_VIRTUAL_ROOT}/{category}/{filename}"
-                    cache.set(path, content)
+                    cache.set(path, content, node_id)
             finally:
                 db.close()
         except Exception as e:
@@ -313,14 +414,24 @@ class _MemoryToolCore:
         if self._cache.get(path) is not None:
             raise Exception(f"file '{path}' already exists. Use `str_replace` to edit or `delete` first.")
 
-        self._cache.set(path, command.file_text)
-
         try:
-            self._bridge.save(path, command.file_text)
+            node_id = self._bridge.new_node_id(path)
         except Exception as e:
-            log.warning("Recall save failed for %s: %s", path, e)
+            raise Exception(f"{path} was not saved: {e}") from e
+        reason = _store(self._bridge.save, path, command.file_text, node_id)
+        if reason is not None:
+            raise Exception(f"{path} was not saved: {reason}")
+        self._cache.set(path, command.file_text, node_id)
 
         return f"File created successfully at: {path}"
+
+    def _write(self, path: str, old: str, new: str) -> None:
+        """Send an edit to the path's own record; on refusal keep the old text."""
+        self._cache.set(path, new)
+        reason = _store(self._bridge.update, self._cache.get_id(path), new)
+        if reason is not None:
+            self._cache.set(path, old)
+            raise Exception(f"{path} was not saved: {reason}")
 
     def do_str_replace(self, command: Any) -> str:
         self._ensure_initialized()
@@ -337,12 +448,7 @@ class _MemoryToolCore:
             raise Exception(f"`old_str` found {occurrences} times in {path}. Please provide a more unique string.")
 
         new_content = content.replace(command.old_str, command.new_str, 1)
-        self._cache.set(path, new_content)
-
-        try:
-            self._bridge.save(path, new_content)
-        except Exception as e:
-            log.warning("Recall update failed for %s: %s", path, e)
+        self._write(path, content, new_content)
 
         replace_start = new_content.find(command.new_str)
         all_lines = new_content.split("\n")
@@ -381,12 +487,7 @@ class _MemoryToolCore:
         new_lines = text.split("\n")
         lines[insert_line:insert_line] = new_lines
         new_content = "\n".join(lines)
-        self._cache.set(path, new_content)
-
-        try:
-            self._bridge.save(path, new_content)
-        except Exception as e:
-            log.warning("Recall update failed for %s: %s", path, e)
+        self._write(path, content, new_content)
 
         return f"The file {path} has been edited."
 
@@ -394,24 +495,42 @@ class _MemoryToolCore:
         self._ensure_initialized()
         path = _normalize_path(command.path)
 
-        children = self._cache.list_dir(path)
-        if children:
-            for child in children:
-                child_path = path.rstrip("/") + "/" + child
+        prefix = path.rstrip("/") + "/"
+        inside = [p for p in self._cache.list_all() if p.startswith(prefix)]
+        if inside:
+            # Only this tool's own records are withdrawn; a fact saved
+            # another way stays, though it is listed here.
+            removed = kept = 0
+            reasons: list[str] = []
+            try:
+                own_ids = set(self._bridge.live_ids()[0])
+            except Exception as e:
+                own_ids = set()
+                reasons.append(str(e))
+            for child_path in inside:
+                node_id = self._cache.get_id(child_path)
+                if node_id not in own_ids:
+                    kept += 1
+                    continue
+                reason = _store(self._bridge.retract, node_id)
+                if reason is not None:
+                    kept += 1
+                    reasons.append(reason)
+                    continue
                 self._cache.delete(child_path)
-                try:
-                    self._bridge.retract(child_path)
-                except Exception:
-                    pass
-            return f"Directory '{path}' and {len(children)} file(s) deleted."
+                removed += 1
+            said = f"Directory '{path}': {removed} file(s) deleted, {kept} kept"
+            if reasons:
+                return f"{said}; some were not deleted: {reasons[0]}"
+            return f"{said} (saved another way, not by this tool)."
 
-        if not self._cache.delete(path):
+        content = self._cache.get(path)
+        if content is None:
             raise Exception(f"path '{path}' does not exist.")
-
-        try:
-            self._bridge.retract(path)
-        except Exception as e:
-            log.warning("Recall retract failed for %s: %s", path, e)
+        reason = _store(self._bridge.retract, self._cache.get_id(path))
+        if reason is not None:
+            raise Exception(f"{path} was not deleted: {reason}")
+        self._cache.delete(path)
 
         return f"Successfully deleted {path}"
 
@@ -423,23 +542,35 @@ class _MemoryToolCore:
         if self._cache.get(new_path) is not None:
             raise Exception(f"destination '{new_path}' already exists.")
 
+        # The record keeps its id under the new name; nothing is written.
         if not self._cache.rename(old_path, new_path):
             raise Exception(f"source '{old_path}' does not exist.")
-
-        try:
-            content = self._cache.get(new_path)
-            if content is not None:
-                self._bridge.retract(old_path)
-                self._bridge.save(new_path, content)
-        except Exception as e:
-            log.warning("Recall rename failed: %s", e)
 
         return f"Successfully renamed {old_path} to {new_path}"
 
     def do_clear_all(self) -> str:
+        # Every live record this tool wrote, found in the store and not only
+        # among the listed ones; facts saved another way are kept.
+        try:
+            own, kept = self._bridge.live_ids()
+        except Exception as e:
+            raise Exception(f"Memory was not cleared: {e}") from e
+        removed = 0
+        reasons: list[str] = []
+        for node_id in own:
+            reason = _store(self._bridge.retract, node_id)
+            if reason is None:
+                removed += 1
+            else:
+                reasons.append(reason)
         self._cache.clear()
         self._initialized = False
-        return "All memory cleared."
+        if reasons:
+            return (
+                f"Memory not fully cleared: {removed} note(s) removed, "
+                f"{len(reasons)} not removed ({reasons[0]}), {kept} other fact(s) kept."
+            )
+        return f"All memory cleared: {removed} note(s) removed, {kept} other fact(s) kept."
 
 
 if BetaAbstractMemoryTool is not None:
