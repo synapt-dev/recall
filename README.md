@@ -635,12 +635,7 @@ Sources:
 
 CodeMemo evaluates coding-memory tasks across factual recall, debugging context, architecture, temporal ordering, conventions, and cross-session continuity.
 
-*Comparison as of 2026-05-21. Single-evaluation snapshot under matched methodology.*
-
-| System | Overall |
-|--------|---------|
-| **synapt v0.5.2** (local 3B) | **90.51** |
-| Mem0 | 76.00 |
+No results are shown here. An earlier table compared synapt with another system; it was withdrawn on 2026-12-24, because the two were not scored on the same questions and its figures cannot be reproduced from files in this repository.
 
 Source:
 - [CodeMemo benchmark](evaluation/codememo/README.md)

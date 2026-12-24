@@ -24,6 +24,8 @@ claims to have run at a specific ref.
 
 **LOCOMO (audited, 2026-03-26):** All versions (v0.6.1, v0.7.8, v0.8.0) converge at **~72.4% J-score** when re-evaluated with the current gpt-4o-mini API. The original 76.04% is not reproducible — it reflected an earlier gpt-4o-mini API version, not a code regression. See "Judge model drift" note below.
 
+**Withdrawn 2026-12-24: the two systems were not scored on the same questions, and these figures cannot be reproduced from files in this repository.** The next paragraph is kept as it was published.
+
 **CodeMemo v0.6.2 (local 3B, no cloud) — J-Score: 90.51%** (158 questions, 3 projects) — beats Mem0 (cloud OpenAI) by +14.51pp on coding memory.
 
 ### BEAM Adapter Status (preliminary, 2026-04-24)
@@ -55,6 +57,8 @@ The original v0.6.1 LOCOMO score of 76.04% was obtained with gpt-4o-mini in Marc
 | v0.8.0 | — | 72.47% | — |
 
 The regression was in the judge model API (silent gpt-4o-mini version update), not our code. There was never a real code regression between v0.6.1 and v0.8.0. Our honest, audited LOCOMO J-score is **72.4%** with current gpt-4o-mini.
+
+**Withdrawn 2026-12-24: the two systems were not scored on the same questions, and these figures cannot be reproduced from files in this repository.** The next paragraph is kept as it was published.
 
 **Mem0 gpt-5-mini CodeMemo rerun:** Attempted but failed (0 memories stored, 0 questions evaluated). Harness patched, rerun pending. The canonical Mem0 comparison remains the gpt-4o-mini run (90.51% vs 76.0%).
 
@@ -89,6 +93,8 @@ Important caveats:
   `codememo_summary.json` to make this visible in run artifacts.
 
 ### CodeMemo v0.6.2 — Synapt vs Mem0 (2026-03-14)
+
+**Withdrawn 2026-12-24: the two systems were not scored on the same questions, and these figures cannot be reproduced from files in this repository.** This section is kept as it was published.
 
 First apples-to-apples comparison of coding memory systems on the CodeMemo benchmark. Same 158 questions, same gpt-4o-mini judge, same transcript data — only the memory system differs.
 
@@ -407,6 +413,8 @@ Live head-to-head: same 80 LOCOMO questions, same LLM (Claude Haiku 4.5), same c
 ## Competitive Landscape
 
 ### CodeMemo (Coding Memory)
+
+**Withdrawn 2026-12-24: the two systems were not scored on the same questions, and these figures cannot be reproduced from files in this repository.** This section is kept as it was published.
 
 J-score (LLM-as-Judge) on CodeMemo — 158 questions across 3 coding projects, 6 categories. First benchmark specifically testing coding session memory.
 
