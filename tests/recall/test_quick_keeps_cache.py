@@ -176,6 +176,37 @@ def test_a_tail_swap_that_raises_loads_again(store, monkeypatch, error):
     assert [cid for cid, _ in kept] == [cid for cid, _ in fresh]
 
 
+def test_a_probe_that_fails_after_the_refresh_lets_the_build_lock_go(store):
+    """The probe's second reading is taken while the refresh still holds the build lock. If it
+    raised, the lock stayed held until the process ended, and every later refresh said busy."""
+    from synapt.recall.cli import _acquire_build_lock, _release_build_lock
+
+    transcript, index_dir, _ = store
+    _append_turn(transcript)
+    calls: list[int] = []
+
+    def token():
+        calls.append(1)
+        if len(calls) > 1:
+            raise PermissionError("CURRENT could not be read")
+        return ("held",)
+
+    probe = {"token": token}
+    reset = query_freshness.REFRESH_PROBE.set(probe)
+    try:
+        result = query_freshness.refresh_current_session(index_dir, index_dir.parent)
+    finally:
+        query_freshness.REFRESH_PROBE.reset(reset)
+
+    assert len(calls) == 2, "the probe's second reading never ran"
+    assert result.index_changed
+    # No second reading: the caller cannot tell that the write was only ours, and loads again.
+    assert "after" not in probe
+    fd = _acquire_build_lock(index_dir.parent, timeout=0)
+    assert fd is not None, "the build lock is still held after the refresh"
+    _release_build_lock(fd)
+
+
 def _ranked(index: TranscriptIndex, query: str) -> list[tuple[str, float]]:
     seen: list[list[tuple[int, float]]] = []
     real = index._format_results
