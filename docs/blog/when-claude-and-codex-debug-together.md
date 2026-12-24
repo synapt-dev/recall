@@ -21,6 +21,10 @@ This is the story of a 48-hour regression hunt that revealed what cross-model co
 
 ## The Regression
 
+*Editor's note.* **Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
+*Editor's note.* **Withdrawn 2026-12-24: a second reading of a stored run found answers counted as correct that were not, so this figure does not stand until the benchmark is scored again.**
+
 On March 20, our LOCOMO benchmark score dropped from 76.04% to 71.49%. A 4.5 percentage point regression across every category — open-domain, multi-hop, temporal, single-hop. Something in v0.7.x broke retrieval quality for personal conversation memory, even as our coding memory benchmark (CodeMemo) hit an all-time high of 96%.
 
 The regression kicked off a systematic investigation that would produce seven benchmark runs, twelve merged PRs, and three distinct root causes — each found through a different combination of Opus's intuition and Atlas's discipline.

@@ -22,6 +22,8 @@ claims to have run at a specific ref.
 
 ## Current Best
 
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
 **LOCOMO (audited, 2026-03-26):** All versions (v0.6.1, v0.7.8, v0.8.0) converge at **~72.4% J-score** when re-evaluated with the current gpt-4o-mini API. The original 76.04% is not reproducible — it reflected an earlier gpt-4o-mini API version, not a code regression. See "Judge model drift" note below.
 
 **Withdrawn 2026-12-24: the two systems were not scored on the same questions, and these figures cannot be reproduced from files in this repository.** The next paragraph is kept as it was published.
@@ -48,6 +50,8 @@ Do not compare this directly to published BEAM leaderboard numbers. A real bench
 
 ### Judge model drift (2026-03-26)
 
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
 The original v0.6.1 LOCOMO score of 76.04% was obtained with gpt-4o-mini in March 2026. When re-evaluated with the same code at the same commit, all three versions score ~72.4%:
 
 | Version | Original J-Score | Re-run J-Score | Delta |
@@ -71,6 +75,8 @@ Use **all-project CodeMemo runs** for headline comparisons when possible. The
 categories on strong current systems are approaching ceiling and are no longer
 very discriminative on their own.
 
+**Withdrawn 2026-12-24: a second reading of a stored run found answers counted as correct that were not, so these figures do not stand until the benchmark is scored again.**
+
 Recent normalized reruns on `gpt-5-mini`:
 
 | Ref | Scope | Mode | Model | Overall |
@@ -79,6 +85,8 @@ Recent normalized reruns on `gpt-5-mini`:
 | v0.6.2 | all 3 projects | recalldb | gpt-5-mini | 71.9 |
 | v0.7.5 | `project_01_cli_tool` | recalldb | gpt-5-mini | 82.0 |
 | latest `main` (`5b3f58a`) | `project_01_cli_tool` | recalldb | gpt-5-mini | 84.0 |
+
+**Withdrawn 2026-12-24: a second reading of a stored run found answers counted as correct that were not, so these figures do not stand until the benchmark is scored again.**
 
 Important caveats:
 
@@ -142,6 +150,8 @@ Mem0 is optimized for chat memory — extracting facts from casual conversations
 
 ### v0.6.1 — Full Pipeline / Ministral 8B Cloud (2026-03-14)
 
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
 Pipeline: Same as v0.6.1 3B below, but with Ministral 8B enrichment (via Modal A10G) instead of Ministral 3B local. Apples-to-apples comparison — same codebase, same retrieval, same eval protocol.
 
 | Metric | Multi-Hop (n=282) | Temporal (n=321) | Single-Hop (n=96) | Open-Domain (n=841) | **Overall** |
@@ -161,6 +171,8 @@ Pipeline: Same as v0.6.1 3B below, but with Ministral 8B enrichment (via Modal A
 
 ### v0.6.1 — Full Pipeline / Ministral 3B Local (2026-03-13)
 
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
 Pipeline: RecallDB + FTS5 + embeddings + reranker + enrich (Ministral 3B local MLX) + consolidate (content-aware adaptive filtering, embedding dedup, generic filter, hallucination detection) + knowledge graph, k=3 knowledge cap, max_chunks=20, batch mode.
 
 | Metric | Multi-Hop (n=282) | Temporal (n=321) | Single-Hop (n=96) | Open-Domain (n=841) | **Overall** |
@@ -178,9 +190,13 @@ Pipeline: RecallDB + FTS5 + embeddings + reranker + enrich (Ministral 3B local M
 | Build time | ~13 min/conv |
 | Total eval cost | $0.68 |
 
+**Withdrawn 2026-12-24: this is not a claim we make today. How synapt's LOCOMO answers were scored is being checked.**
+
 **New SOTA.** Surpasses Full-Context upper bound (72.90%) by +0.48pp. Multi-hop 70.21% is +6.38pp over v0.4.0 8B (63.83%) — the biggest categorical gain. Open-domain 80.14% remains the highest of any tested system. The 3B model with improved pipeline (dedup + filtering + content profiles) outscores the 8B model, demonstrating that **pipeline quality matters more than model scale**.
 
 ### v0.6.1 — Content Profile Fix / Retrieval Only (2026-03-12)
+
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
 
 Pipeline: RecallDB + FTS5 + embeddings + enrich (Ministral 3B local MLX) + consolidate (content-aware adaptive filtering) + knowledge graph.
 
@@ -208,6 +224,8 @@ Content profile classifies conversations as code/personal/mixed. Personal conten
 
 ### CodeMemo v0.6.1 — Full Pipeline (2026-03-12)
 
+**Withdrawn 2026-12-24: a second reading of a stored run found answers counted as correct that were not, so these figures do not stand until the benchmark is scored again.**
+
 First run of the CodeMemo benchmark — code-project conversational memory (50 questions, 1 project, 15 sessions, 321 turns).
 
 | Category | J-Score | Recall@20 | Questions |
@@ -232,6 +250,8 @@ Notable: temporal retrieval recall (56.25%) is the weakest but J-score is 100% �
 
 ### v0.5.0 — Full Pipeline / Llama 3.2 3B Local (2026-03-12, PRELIMINARY)
 
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
 Pipeline: RecallDB + FTS5 + embeddings + reranker + enrich (Llama 3.2 3B local MLX) + consolidate + knowledge graph, k=3 knowledge cap, max_chunks=20, batch mode. **Note: Llama 3.2 3B — Ministral 3B eval pending.**
 
 Includes v0.5.0 improvements: embedding-based inline dedup, generic knowledge filter, cluster summary hallucination detection, word-aware truncation, decision intent.
@@ -254,6 +274,8 @@ Includes v0.5.0 improvements: embedding-based inline dedup, generic knowledge fi
 **PRELIMINARY — single conversation only.** Full 10-conv eval running. Temporal 89.19% and single-hop 76.92% are dramatically improved over v0.4.0. Open-domain stable. Multi-hop unchanged (retrieval bottleneck, Recall@20 only 43.23%). The generic knowledge filter reduced nodes from ~9-17/conv to 5 — only high-quality, specific nodes survive.
 
 ### v0.4.0 — Full Pipeline / Ministral 8B (2026-03-11)
+
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
 
 Pipeline: RecallDB + FTS5 + embeddings + reranker + enrich (Ministral 8B via Modal A10G) + consolidate + knowledge graph, k=3 knowledge cap, max_chunks=20, batch mode.
 
@@ -278,6 +300,8 @@ Delta vs previous best (Fixed Pipeline, 3B): **+2.99pp overall**. Multi-hop +2.8
 
 ### v0.4.0 — Fixed Pipeline (2026-03-11)
 
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
 Pipeline: RecallDB + FTS5 + embeddings + reranker + enrich + consolidate + knowledge graph, k=20.
 Same retrieval as buggy pipeline (cached), but with fixed answer generation (temporal answer prompt).
 
@@ -297,6 +321,8 @@ Same retrieval as buggy pipeline (cached), but with fixed answer generation (tem
 Temporal improved +6.54pp vs buggy run thanks to TEMPORAL_ANSWER_PROMPT. Other categories stable. Note: retrieval-side improvements (FTS stop-word filtering, temporal intent, entity search, consolidation prompt) not yet evaluated — requires re-running the full pipeline.
 
 ### v0.4.0 — Full Pipeline / Buggy (2026-03-11)
+
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
 
 Pipeline: RecallDB + FTS5 + embeddings + reranker + enrich + consolidate + knowledge graph, k=20.
 Note: Run with OLD code — T5 enrichment (garbage summaries), few-shot parroting bug, missing "preference"/"fact" categories.
@@ -318,6 +344,8 @@ Delta vs RecallDB-only: **+4.16pp overall** despite bugs. Multi-hop +14.54pp, si
 
 ### v0.4.0 — RecallDB + Reranker (2026-03-11)
 
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
 Pipeline: RecallDB + FTS5 + embeddings + cross-encoder reranker, k=20.
 Changes from previous: cross-encoder reranking (ms-marco-MiniLM-L-6-v2), improved answer prompt (specific details instead of 5-word limit), max_tokens 50→100.
 
@@ -336,6 +364,8 @@ Changes from previous: cross-encoder reranking (ms-marco-MiniLM-L-6-v2), improve
 
 ### v0.4.0 — RecallDB (2026-03-10)
 
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
 Pipeline: RecallDB + FTS5 + embeddings, k=20, no enrichment/consolidation.
 
 | Metric | Multi-Hop (n=282) | Temporal (n=321) | Single-Hop (n=96) | Open-Domain (n=841) | **Overall** |
@@ -345,6 +375,8 @@ Pipeline: RecallDB + FTS5 + embeddings, k=20, no enrichment/consolidation.
 | **Recall@20** | 50.03 | 74.45 | 41.56 | 80.28 | — |
 
 ### v0.4.0 — Baseline (2026-03-09)
+
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
 
 Pipeline: In-memory BM25 + embeddings, k=5, no RecallDB.
 
@@ -427,6 +459,8 @@ synapt leads by **+14.51pp overall**. Convention (+37pp), factual (+24pp), and d
 
 ### LOCOMO (Conversational Memory)
 
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
 All scores are J-score (LLM-as-Judge) on LOCOMO categories 1-4. Competitor data from [Mem0 paper](https://arxiv.org/abs/2504.19413) and [Memobase benchmark](https://github.com/memodb-io/memobase/blob/main/docs/experiments/locomo-benchmark/README.md).
 
 | System | Single-Hop | Multi-Hop | Open-Domain | Temporal | **Overall** | Notes |
@@ -465,6 +499,8 @@ All scores are J-score (LLM-as-Judge) on LOCOMO categories 1-4. Competitor data 
 **Progression:** Baseline 49.87 → RecallDB 60.0 → Reranker 66.36 → 3B Pipeline 69.35 → 8B Pipeline 72.34 → v0.6.1 3B 73.38 → **v0.6.1 8B 76.04** (+26.17pp total)
 
 ## Improvement Roadmap
+
+**Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
 
 ### Phase 1: Temporal + Prompt Fixes (DONE — 60.0 → 66.36)
 - ~~Fix timestamp truncation (`[:16]` drops year from free-text dates)~~

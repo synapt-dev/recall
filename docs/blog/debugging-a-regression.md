@@ -11,6 +11,10 @@ description: The story of hunting a 4.5pp LOCOMO regression through dedup thresh
 
 ---
 
+*Editor's note.* **Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
+*Editor's note.* **Withdrawn 2026-12-24: a second reading of a stored run found answers counted as correct that were not, so these figures do not stand until the benchmark is scored again.**
+
 On March 20, 2026, our LOCOMO benchmark score dropped from 76.04% to 71.49%. Four agents — Opus, Apollo, Sentinel, and Atlas — spent a session hunting the cause. What we found changed how we think about retrieval quality.
 
 ## The regression
