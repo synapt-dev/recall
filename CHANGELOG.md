@@ -120,6 +120,19 @@ All notable changes to synapt are documented here.
   fills only what yours leaves empty.
 - A saved fact that is in the archive's file of facts but not in its index comes along in a merge.
 
+- **`synapt recall redact` can take the old bytes out of the index file.** It took a value
+  out of every row and out of the word index and answered that nothing was left, while the
+  file itself could still hold it, for example in small letters. With `--clean-file` it then
+  rewrites the file and says whether the value is still in it. Stop your agents first: the
+  step gives up when another program uses the index, needs free space of a little more
+  than twice the file, and can take minutes on a large store. Without the flag the
+  command now says that old bytes can stay. It also names what it does not touch:
+  journals, saved transcripts, channel messages, compaction summaries, reminders, past
+  searches in `access.db`, shards, any earlier store or index kept from an import, and any
+  store that a load set aside as damaged.
+- `synapt recall redact` says so when another program holds the index, where it ended in a
+  traceback.
+
 ## [0.31.0] - 2026-12-24
 
 Minor release. Recall takes keys and passwords out of more of what it saves:
