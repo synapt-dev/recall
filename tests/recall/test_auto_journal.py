@@ -241,6 +241,14 @@ class TestFilterProjectFiles:
         result = _filter_project_files(files, project_root="/home/user/project")
         assert result == ["src/main.py"]
 
+    def test_leading_slash_counts_where_isabs_says_no(self, monkeypatch):
+        """Windows with Python 3.13: isabs is False for a path without a drive."""
+        monkeypatch.setattr("synapt.recall.journal.os.path.isabs", lambda p: False)
+        files = ["src/a.py", "/home/user/project/src/main.py",
+                 "/home/user/other-project/src/lib.py"]
+        result = _filter_project_files(files, project_root="/home/user/project")
+        assert result == ["src/a.py", "src/main.py"]
+
     def test_deduplicates(self):
         files = ["a.py", "b.py", "a.py"]
         assert _filter_project_files(files) == ["a.py", "b.py"]

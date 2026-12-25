@@ -203,8 +203,10 @@ def _filter_project_files(
         # Skip known noise paths
         if any(seg in norm_fp for seg in _NOISE_PATH_SEGMENTS):
             continue
-        # Relative paths are already project-scoped (no leading / or drive letter)
-        if not os.path.isabs(fp):
+        # Relative paths are already project-scoped (no leading / or drive letter).
+        # From Python 3.13 on, isabs on Windows is False for "/c/Users/me/x.py",
+        # which has no drive letter, so the leading slash is asked for as well.
+        if not (os.path.isabs(fp) or norm_fp.startswith("/")):
             result.add(fp)
             continue
         # Absolute paths: keep only if under project root
