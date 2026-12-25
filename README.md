@@ -559,7 +559,10 @@ Search prior sessions, file history, timelines, and journals on one machine.
 
 ```bash
 synapt recall search "how did we fix auth"
+synapt recall hidden
 ```
+
+`synapt recall hidden` lists the saved facts that an earlier build hid although their words differ.
 
 File history and timelines are MCP tools your agent calls:
 

@@ -507,17 +507,20 @@ def send_message(
 
     # Write to recipient's inbox JSONL (gripspace-local; intra-org fast path)
     inbox = _inbox_path(to_agent, project_dir)
-    line = json.dumps(msg.to_dict(), ensure_ascii=False) + "\n"
-    with open(inbox, "a", encoding="utf-8") as f:
-        f.write(line)
+    from synapt.recall._filelock import lock_exclusive, write_line
+    line = json.dumps(msg.to_dict(), ensure_ascii=False)
+    with open(inbox, "a+", encoding="utf-8") as f:
+        lock_exclusive(f)
+        write_line(f, line)
 
     # recall#820: dual-write to the project-independent cross-org canonical
     # inbox so a recipient in a different gripspace reads it (the silo fix).
     cross_inbox = _cross_org_inbox_path(
         to_agent, project_dir, recipient_store_coordinate=recipient_store_coordinate
     )
-    with open(cross_inbox, "a", encoding="utf-8") as f:
-        f.write(line)
+    with open(cross_inbox, "a+", encoding="utf-8") as f:
+        lock_exclusive(f)
+        write_line(f, line)
 
     # Track in SQLite
     conn = _get_db(project_dir)

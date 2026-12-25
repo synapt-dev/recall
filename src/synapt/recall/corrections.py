@@ -60,8 +60,10 @@ def log_correction(
         "source": "user_correction",
     }
 
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    from synapt.recall._filelock import lock_exclusive, write_line
+    with open(path, "a+", encoding="utf-8") as f:
+        lock_exclusive(f)
+        write_line(f, json.dumps(entry, ensure_ascii=False))
 
     logger.info("Logged correction: %s", question[:80])
     return path
