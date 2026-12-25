@@ -7,7 +7,10 @@ transcript that fits one call is read again from byte 0 and replaced in one tran
 on as before, never less searchable, until a full build mends it.
 """
 
+import builtins
+import errno
 import hashlib
+import io
 import json
 import logging
 import os
@@ -331,19 +334,54 @@ def test_a_release_and_this_version_in_turn(make):
     store.assert_numbers()
 
 
+def refuse_reading(monkeypatch, path):
+    """Every open of this one file raises PermissionError, as a mode that forbids reading does; stat still answers.
+
+    Not chmod: Windows reads a file whatever its mode, and so does root. Returns the list of refused opens.
+    """
+    target = os.path.normcase(os.path.abspath(path))
+    refused = []
+
+    def check(file):
+        if isinstance(file, (str, bytes, os.PathLike)):
+            if os.path.normcase(os.path.abspath(os.fsdecode(file))) == target:
+                refused.append(file)
+                raise PermissionError(errno.EACCES, "Permission denied", os.fsdecode(file))
+
+    real_path_open, real_open, real_os_open = Path.open, builtins.open, os.open
+
+    def path_open(self, *args, **kwargs):  # Path.read_bytes and read_text open through it
+        check(self)
+        return real_path_open(self, *args, **kwargs)
+
+    def any_open(file, *args, **kwargs):  # the parsers' own open(path, "rb")
+        check(file)
+        return real_open(file, *args, **kwargs)
+
+    def fd_open(file, *args, **kwargs):
+        check(file)
+        return real_os_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", path_open)
+    monkeypatch.setattr(builtins, "open", any_open)
+    monkeypatch.setattr(io, "open", any_open)
+    monkeypatch.setattr(os, "open", fd_open)
+    return refused
+
+
 def test_b_an_unreadable_transcript_changes_nothing_and_says_so_once(make, caplog, monkeypatch):
     monkeypatch.setattr(query_freshness, "_UNREADABLE_SAID", set(), raising=False)
     store = make()
     store.drift(upto=2)
     before = (store.tail(), store.cursor())
-    store.path.chmod(0)
-    try:
+    with monkeypatch.context() as patch:
+        refused = refuse_reading(patch, store.path)
         with caplog.at_level(logging.INFO, logger="synapt.recall.query_freshness"):
             store.refresh()
+            first = len(refused)
             store.refresh()
-    finally:
-        store.path.chmod(0o644)
     assert (store.tail(), store.cursor()) == before
+    assert first >= 1 and len(refused) > first, f"each refresh must meet the refusal: {first}, {len(refused)}"
     said = [r for r in caplog.records if SID in r.getMessage()]
     assert len(said) == 1, [r.getMessage() for r in caplog.records]
 
