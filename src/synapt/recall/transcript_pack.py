@@ -129,7 +129,24 @@ def _parse_idx_line(line: bytes):
         row = json.loads(line.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         return None
-    return row if isinstance(row, dict) and "session_id" in row else None
+    return row if _row_shape_ok(row) else None
+
+
+def _row_shape_ok(row) -> bool:
+    """A row has its five fields: two strings and three whole numbers of
+    nought or more (True and False are not numbers here). Every writer
+    (seal, fetch, repair) has always written all five."""
+    if not isinstance(row, dict):
+        return False
+    if not all(isinstance(row.get(k), str) for k in ("session_id", "sha256")):
+        return False
+    return all(type(row.get(k)) is int and row[k] >= 0
+               for k in ("pack_offset", "compressed_length", "raw_length"))
+
+
+def _file_name_ok(session_id: str) -> bool:
+    """Whether a session id can be a file name in one folder."""
+    return session_id not in ("", ".", "..") and "/" not in session_id and "\\" not in session_id
 
 
 def _append_idx_row(idx_file: Path, row: dict) -> None:
@@ -310,6 +327,12 @@ def verify_pack(index_dir: Path) -> VerifyResult:
         except (gzip.BadGzipFile, zlib.error, OSError) as exc:
             result.unreadable.append((row["session_id"], f"its bytes in the pack are damaged ({exc})"))
             continue
+        if bounded._remaining > 0:
+            # the member ended and the pack did too, short of the row's length
+            result.unreadable.append(
+                (row["session_id"], f"its row gives it {row['compressed_length']} bytes in the pack, "
+                                    f"and the pack ends {bounded._remaining} byte(s) sooner"))
+            continue
         if raw_length > 0:
             ends_clean = last_byte == b"\n"
 
@@ -410,21 +433,32 @@ def _walk_members(pack_file: Path, start: int = 0):
 
 def _next_member_start(pack_file: Path, after: int) -> int | None:
     """The first offset past ``after`` where a whole gzip member starts (a
-    seal after a torn member packs right behind it), or None."""
-    data = pack_file.read_bytes()
-    at = data.find(b"\x1f\x8b\x08", after + 1)
-    while at != -1:
-        first = next(_walk_members(pack_file, at), None)
-        if first is not None and "unended" not in first:
-            return at
-        at = data.find(b"\x1f\x8b\x08", at + 1)
-    return None
+    seal after a torn member packs right behind it), or None. Reads by
+    chunks; the last two bytes of one chunk go before the next, so a member
+    whose first three bytes lie across the edge is found."""
+    magic = b"\x1f\x8b\x08"
+    with pack_file.open("rb") as f:
+        f.seek(after + 1)
+        base, carry = after + 1, b""
+        while True:
+            chunk = f.read(CHUNK_SIZE)
+            if not chunk:
+                return None
+            data = carry + chunk
+            at = data.find(magic)
+            while at != -1:
+                first = next(_walk_members(pack_file, base + at), None)
+                if first is not None and "unended" not in first:
+                    return base + at
+                at = data.find(magic, at + 1)
+            carry = data[-(len(magic) - 1):]
+            base += len(data) - len(carry)
 
 
 def _loose_by_sha(dirs) -> dict[str, Path]:
     found: dict[str, Path] = {}
     for d in dirs:
-        if d is None or not d.is_dir():
+        if not d.is_dir():
             continue
         for p in sorted(d.glob("*.jsonl")):
             sha = hashlib.sha256()
@@ -459,9 +493,9 @@ def _same_name(row: dict, dirs: list[Path]) -> tuple[list[Path], list[tuple[Path
     with another sha256, with whether its first raw_length bytes hash to the
     row (a session resumed after its seal holds the sealed one at its start)."""
     looked = list(dict.fromkeys(d for d in dirs if d.is_dir()))
-    sid, length = str(row.get("session_id") or ""), row.get("raw_length")
+    sid, length = row["session_id"], row["raw_length"]
     found: list[tuple[Path, bool]] = []
-    if sid in ("", ".", "..") or "/" in sid or "\\" in sid or not isinstance(length, int):
+    if not _file_name_ok(sid):
         return looked, found
     for d in looked:
         p = d / f"{sid}.jsonl"
@@ -476,18 +510,51 @@ def _same_name(row: dict, dirs: list[Path]) -> tuple[list[Path], list[tuple[Path
     return looked, found
 
 
+def _row_is_member(row: dict, whole: dict[int, dict]) -> bool:
+    """Whether the whole member at the row's offset has the row's sha256,
+    raw_length and compressed_length."""
+    member = whole.get(row["pack_offset"])
+    return member is not None and all(member[k] == row[k] for k in ("sha256", "raw_length", "compressed_length"))
+
+
+class PackRemoteUnreadable(ValueError):
+    """The remote named to a repair is not there, or its list cannot be read."""
+
+
+def _read_repair_remote(remote_dir: Path) -> dict[str, dict]:
+    """The remote's list by sha256, or one plain sentence of why it cannot
+    be read."""
+    from synapt.recall.transcript_pack_origin import read_remote_manifest
+
+    if not remote_dir.is_dir():
+        raise PackRemoteUnreadable(f"the remote {remote_dir} is not a folder that exists; nothing was changed")
+    try:
+        rows = read_remote_manifest(remote_dir)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PackRemoteUnreadable(
+            f"a line of the remote's list at {remote_dir} is damaged and cannot be read ({exc}); "
+            f"nothing was changed"
+        ) from None
+    return {r["sha256"]: r for r in rows if isinstance(r, dict) and isinstance(r.get("sha256"), str)}
+
+
 def _set_aside(idx_file: Path, data: bytes) -> Path:
     """Copy the idx as it was to a new name beside it, never over an earlier
-    copy, and make sure the copy is on disk before anything else is written."""
+    copy, and make sure the copy is on disk before anything else is written.
+    The copy has the idx's own mode from its creation, so it is never open
+    to more people than the idx was, not even for a moment."""
     import os
+    import stat
     import time
 
+    mode = stat.S_IMODE(idx_file.stat().st_mode)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     for n in range(1, 1000):
         name = f"{idx_file.name}.damaged-{stamp}" + ("" if n == 1 else f"-{n}")
         copy = idx_file.with_name(name)
         try:
-            with copy.open("xb") as f:
+            fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), mode)
+            with os.fdopen(fd, "wb") as f:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
@@ -519,6 +586,7 @@ def repair_idx(
     result = RepairResult()
     idx_file = idx_path(index_dir)
     pfile = pack_path(index_dir)
+    listed = _read_repair_remote(remote_dir) if remote_dir is not None else {}
     had = idx_file.exists()
     if not had and not pfile.exists():
         return result
@@ -550,8 +618,8 @@ def repair_idx(
                 idx_file.unlink(missing_ok=True)
 
     with f, _unmade():
-        kept: list[bytes] = []
-        rows_at: dict[int, dict] = {}
+        # (line number, line, row); two rows may name one offset
+        kept: list[tuple[int, bytes, dict]] = []
         for number, line in enumerate(data.split(b"\n"), 1):
             row = _parse_idx_line(line)
             if row is _BLANK:
@@ -559,12 +627,9 @@ def repair_idx(
             if row is None:
                 result.damaged_lines.append((number, line))
                 continue
-            kept.append(line.strip())
-            if isinstance(row.get("pack_offset"), int):
-                rows_at[row["pack_offset"]] = row
+            kept.append((number, line, row))
 
-        lost = []
-        whole: dict[int, str] = {}
+        whole: dict[int, dict] = {}
         start = 0 if pfile.exists() else None
         while start is not None:
             torn = None
@@ -572,10 +637,7 @@ def repair_idx(
                 if "unended" in member:
                     torn = member["unended"]
                     break
-                whole[member["pack_offset"]] = member["sha256"]
-                row = rows_at.get(member["pack_offset"])
-                if row is None or row.get("sha256") != member["sha256"]:
-                    lost.append(member)
+                whole[member["pack_offset"]] = member
             start = None
             if torn is not None:
                 # go on from the next place a whole member starts; the bytes
@@ -583,28 +645,25 @@ def repair_idx(
                 start = _next_member_start(pfile, torn)
                 result.unaccounted.append((torn, start if start is not None else pfile.stat().st_size))
 
-        # every row with no whole session of its sha256 at its offset: cut,
-        # past the end, or bytes that hash to something else
-        cut = [row for at, row in sorted(rows_at.items()) if whole.get(at) != row.get("sha256")]
+        # a row stands only when the member at its offset has its sha256,
+        # raw_length and compressed_length, as --verify reads it; every other
+        # row is cut, past the end, or names other bytes
+        standing = {row["pack_offset"] for _, _, row in kept if _row_is_member(row, whole)}
+        lost = [m for at, m in sorted(whole.items()) if at not in standing]
+        cut = [(number, line, row) for number, line, row in kept if not _row_is_member(row, whole)]
         if lost or cut:
-            dirs = list(transcript_dirs) + sorted(
-                {Path(r["source_path"]).parent for r in rows_at.values() if r.get("source_path")}
+            # no transcript folder of the project is None: drop it here, once
+            dirs = [d for d in transcript_dirs if d is not None] + sorted(
+                {Path(row["source_path"]).parent for _, _, row in kept if isinstance(row.get("source_path"), str)}
             )
             loose = _loose_by_sha(dirs)
-            listed = {}
-            if remote_dir is not None:
-                from synapt.recall.transcript_pack_origin import read_remote_manifest
-
-                listed = {r["sha256"]: r for r in read_remote_manifest(remote_dir)}
-            for row in cut:
-                result.unreadable.append((row, *_whole_copy(row, loose, listed, remote_dir), *_same_name(row, dirs)))
             for member in lost:
                 fields = {k: member[k] for k in ("sha256", "raw_length", "line_count", "pack_offset", "compressed_length")}
                 if member["sha256"] in loose:
                     source = loose[member["sha256"]]
                     name, kind, where = source.stem, "transcript", str(source)
                     source_path = str(source)
-                elif member["sha256"] in listed:
+                elif isinstance(listed.get(member["sha256"], {}).get("session_id"), str):
                     named = listed[member["sha256"]]
                     name, kind, where = named["session_id"], named.get("kind", "transcript"), str(remote_dir)
                     source_path = None
@@ -617,12 +676,23 @@ def repair_idx(
                        "compressed_length": fields["compressed_length"],
                        "indexed_by": None, "parser_version": None}
                 result.remade.append((row, where))
+            # a row whose bytes, by place or by sha256, have a row made again
+            # in this run goes with the damaged lines, in the same write as
+            # its replacement; one that cannot be made again stays, named
+            made = {(r["pack_offset"], r["sha256"]) for r, _ in result.remade}
+            for number, line, row in cut:
+                if any(row["pack_offset"] == at or row["sha256"] == sha for at, sha in made):
+                    result.damaged_lines.append((number, line))
+                else:
+                    result.unreadable.append((row, *_whole_copy(row, loose, listed, remote_dir), *_same_name(row, dirs)))
+            result.damaged_lines.sort()
 
         if not write or result.stopped or not result.to_mend:
             return result
         if data:
             result.set_aside = _set_aside(idx_file, data)
-        new_lines = [line.decode("utf-8") for line in kept]
+        dropped = {number for number, _ in result.damaged_lines}
+        new_lines = [line.strip().decode("utf-8") for number, line, _ in kept if number not in dropped]
         new_lines += [json.dumps(row) for row, _ in result.remade]
         _replace_text(idx_file, "".join(line + "\n" for line in new_lines))
         result.written = True

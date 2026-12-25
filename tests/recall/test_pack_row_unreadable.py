@@ -50,6 +50,8 @@ def test_a_row_whose_bytes_hash_to_another_sha_is_named(world):
     idx = tp.idx_path(world["index"])
     row = tp.session_pack_row(world["index"], "bbbb2222")
     idx.write_bytes(idx.read_bytes().replace(row["sha256"].encode(), b"0" * 64))
+    # with its loose copy the session is made again and the row dropped
+    (world["transcripts"] / "bbbb2222.jsonl").unlink()
     done = run(world)
     assert done.returncode == 1, done.stdout
     assert "session bbbb2222: no whole session is at its row's place in the pack" in done.stdout

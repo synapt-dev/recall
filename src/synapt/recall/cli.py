@@ -2624,7 +2624,7 @@ def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
             Path(remote) if remote else None,
             write=write,
         )
-    except OSError as exc:
+    except (OSError, tp.PackRemoteUnreadable) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
@@ -2652,6 +2652,9 @@ def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
         elif seg and not _SH_LINE:
             print(said + f"a whole copy is at {seg}, a gzip file of the session; no command to get it "
                   f"back is printed, as none has been run on Windows")
+        elif seg and not tp._file_name_ok(row["session_id"]):
+            print(said + f"a whole copy is at {seg}; its session name {row['session_id']!r} is not one a file "
+                  f"can have, so no command to get it back is printed")
         elif seg:
             # a name in this folder that is not there yet; the subshell's
             # noclobber refuses if one appears before the line is run
