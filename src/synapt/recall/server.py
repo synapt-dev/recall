@@ -3157,10 +3157,30 @@ def recall_contradict(
                 except ValueError as exc:
                     return f"Error: {exc} Contradiction #{contradiction_id} stays pending."
 
+            written = _written_fact(index._db, pending_row)
+            if resolution == "confirmed" and written == "retracted":
+                keep = "to keep the old fact" if pending_row["old_node_id"] else "to close it"
+                return (
+                    f"Contradiction #{contradiction_id} was not confirmed: its new fact was "
+                    f"retracted after a confirm stopped. Dismiss it {keep}. Nothing changed."
+                )
+
             if resolution != "confirmed":
+                # A confirm that stopped after its write leaves the entry pending
+                # with the new fact already standing; "dismissed, old node
+                # retained" would then be false, so look for the fact first.
+                # A fact retracted since is gone again, so the dismiss goes through.
+                if written == "written":
+                    return (
+                        f"Contradiction #{contradiction_id} was not dismissed: its change is "
+                        "already written. Confirm it again to finish, then use correct or "
+                        "retract to undo it. Nothing changed."
+                    )
                 ok = index._db.resolve_contradiction(contradiction_id, resolution)
                 if not ok:
                     return f"Contradiction #{contradiction_id} not found or already resolved."
+                if not pending_row["old_node_id"]:
+                    return f"Contradiction #{contradiction_id} dismissed — no fact changed."
                 return f"Contradiction #{contradiction_id} dismissed — old node retained."
 
             # The new fact is written BEFORE the entry is marked confirmed, so a
@@ -3188,9 +3208,14 @@ def recall_contradict(
                     # Free-text claim confirmed — create a new knowledge node
                     _create_knowledge_from_claim(index._db, pending_row, new_id)
             except _IndexBehind as exc:
+                behind = (
+                    "search can still show the old fact"
+                    if pending_row["old_node_id"]
+                    else "search may not find the new fact"
+                )
                 return (
                     f"Contradiction #{contradiction_id} confirmed in knowledge.jsonl, but the "
-                    f"index could not be written ({exc}), so search can still show the old fact "
+                    f"index could not be written ({exc}), so {behind} "
                     f"until the next sync. The queue still lists #{contradiction_id} as pending; "
                     "confirm it again to finish."
                 )
@@ -3403,16 +3428,56 @@ def _contradiction_node_id(pending_row) -> str:
     return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:12]
 
 
-def _create_knowledge_from_claim(db, pending_row, node_id: str | None = None) -> None:
-    """Create a new knowledge node from a confirmed free-text claim."""
-    from synapt.recall.knowledge import KnowledgeNode
+def _written_fact(db, pending_row) -> str | None:
+    """What a stopped confirm left of this entry's fact: None, "written", or "retracted".
 
+    "retracted" is a fact taken back since, while the old fact is not yet marked
+    superseded by it in either store; the entry can then still keep the old fact.
+    """
+    from synapt.recall.knowledge import _knowledge_path, read_nodes
+
+    written_id = _contradiction_node_id(pending_row)
+    in_file = {n.id: n.to_dict() for n in read_nodes(_knowledge_path())}
+    held = [r for r in (db.get_knowledge_node(written_id), in_file.get(written_id)) if r]
+    if not held:
+        return None
+    if not any(r.get("status") == "retracted" for r in held):
+        return "written"
+    old_id = pending_row["old_node_id"]
+    if old_id and any(
+        r and r.get("superseded_by") == written_id
+        for r in (db.get_knowledge_node(old_id), in_file.get(old_id))
+    ):
+        return "written"
+    return "retracted"
+
+
+def _create_knowledge_from_claim(db, pending_row, node_id: str | None = None) -> None:
+    """Create a new knowledge node from a confirmed free-text claim.
+
+    FILE FIRST, then the index, as `_apply_supersession` does: the fact once
+    lived in the index only, so losing the index and building it again lost
+    a fact the person had confirmed. A refused index raises `_IndexBehind`.
+    """
+    from synapt.recall.knowledge import KnowledgeNode, _knowledge_path, append_node, read_nodes
+
+    kn_path = _knowledge_path()
+    in_file = None
+    if node_id:
+        in_file = next((n for n in read_nodes(kn_path) if n.id == node_id), None)
+    if in_file is None:
+        content = pending_row["new_content"]
+        category = pending_row["category"] or "workflow"
+        node = KnowledgeNode.create(content, category, node_id=node_id)
+        append_node(node, kn_path)
+    else:
+        node = in_file
     if node_id and db.get_knowledge_node(node_id) is not None:
         return
-    content = pending_row["new_content"]
-    category = pending_row["category"] or "workflow"
-    node = KnowledgeNode.create(content, category, node_id=node_id)
-    db.upsert_knowledge_node(node.__dict__)
+    try:
+        db.upsert_knowledge_node(node.__dict__)
+    except sqlite3.Error as exc:
+        raise _IndexBehind(exc) from exc
 
 
 def _apply_supersession(
@@ -3590,7 +3655,9 @@ def _mark_superseded(
     kn_path = _knowledge_path()
     if not update_node(old_node["id"], updates, kn_path):
         # `update_node` returns False for a node the jsonl does not carry — a
-        # db-only node (`_create_knowledge_from_claim` produces them). Ignoring
+        # db-only node. A confirmed claim is now written to the file first, so
+        # new ones should not arise; this stays for the db-only facts older
+        # indexes already hold. Ignoring
         # that return silently left the transition in SQLite only, where the next
         # sync decides by the jsonl and cannot see the node at all. Append the
         # full record instead of returning False's version of success.
