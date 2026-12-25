@@ -4,6 +4,8 @@ import hashlib
 import json
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 from synapt.recall.core import TranscriptChunk, TranscriptIndex, parse_journal_entries
 from synapt.recall.journal import (
     JournalEntry, append_entry, synthesize_journal_stubs, _filter_project_files,
@@ -248,6 +250,21 @@ class TestFilterProjectFiles:
                  "/home/user/other-project/src/lib.py"]
         result = _filter_project_files(files, project_root="/home/user/project")
         assert result == ["src/a.py", "src/main.py"]
+
+    @pytest.mark.parametrize("root", ["C:\\work\\proj", "C:/work/proj", "c:\\work\\proj"])
+    @pytest.mark.parametrize("inside, same_drive, other_drive", [
+        ("C:\\work\\proj\\src\\a.py", "C:\\work\\other\\b.py", "D:\\work\\proj\\src\\a.py"),
+        ("C:/work/proj/src/a.py", "C:/work/other/b.py", "D:/work/proj/src/a.py"),
+        ("/c/work/proj/src/a.py", "/c/work/other/b.py", "/d/work/proj/src/a.py"),
+        ("/c:/work/proj/src/a.py", "/c:/work/other/b.py", "/d:/work/proj/src/a.py"),
+    ], ids=["backslashes", "slashes", "git-bash", "slash-drive-colon"])
+    def test_each_form_of_a_windows_path(self, root, inside, same_drive, other_drive):
+        """A file of the project is kept, whichever way its drive is written; one of another project is not."""
+        assert _filter_project_files([inside], project_root=root) == ["src/a.py"]
+        assert _filter_project_files([same_drive, other_drive], project_root=root) == []
+
+    def test_a_one_letter_folder_is_no_drive_where_there_are_none(self):
+        assert _filter_project_files(["/c/proj/a.py", "/C/proj/b.py"], project_root="/c/proj") == ["a.py"]
 
     def test_deduplicates(self):
         files = ["a.py", "b.py", "a.py"]

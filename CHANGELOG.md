@@ -9,7 +9,8 @@ All notable changes to synapt are documented here.
   journal lists the files a session changed and skips those outside the project. From
   Python 3.13 on, Windows no longer calls a path absolute when it has a leading slash and
   no drive letter, such as `/c/Users/me/x.py` from Git Bash, so such a file of another
-  project was listed. Entries already written are not changed.
+  project was listed. Entries already written are not changed. A file of the project itself
+  is now listed too when its path is written `/c/...`, `/c:/...` or with a small drive letter.
 - **A build brings back saved facts that the index lacks.** Facts are kept in
   `knowledge.jsonl` and in the index. When the index was lost, moved aside or missed a
   write, search did not find those facts, most builds did not put them back, and nothing
