@@ -9,6 +9,7 @@ import pytest
 
 from evaluation.codememo import competitor_eval, eval as codememo
 from evaluation.codememo.evidence_look import LEAST, RUN, look, shared_runs
+from synapt.recall.core import TranscriptChunk, TranscriptIndex, parse_transcript
 
 
 def _w(name, count):
@@ -134,13 +135,19 @@ def audit_file(tmp_path, monkeypatch):
     return tmp_path / "audit.jsonl"
 
 
-def _run(tmp_path, monkeypatch, returned, transcript=True, question="Why did the queue move?", sessions=("session_001",)):
+def _run(tmp_path, monkeypatch, returned, transcript=True, question="Why did the queue move?", sessions=("session_001",),
+         turn=TURN, files=()):
+    """Each session is one turn, said a day after the last one; *files* are read in its answer."""
     project = tmp_path / "project"
     (project / "sessions").mkdir(parents=True)
-    for name in sessions:
-        said = {"type": "user", "sessionId": name, "uuid": f"u-{name}", "timestamp": "2026-03-20T10:00:00Z",
-                "message": {"role": "user", "content": TURN}}
-        (project / "sessions" / f"{name}.jsonl").write_text(json.dumps(said) + "\n", encoding="utf-8")
+    for day, name in enumerate(sessions, 20):
+        about = {"sessionId": name, "timestamp": f"2026-03-{day}T10:00:00Z"}
+        said = [{**about, "type": "user", "uuid": f"u-{name}", "message": {"role": "user", "content": turn}}]
+        if files:
+            said.append({**about, "type": "assistant", "uuid": f"a-{name}", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": f"t{i}", "name": "Read", "input": {"file_path": f}} for i, f in enumerate(files)]}})
+        (project / "sessions" / f"{name}.jsonl").write_text(
+            "".join(json.dumps(line) + "\n" for line in said), encoding="utf-8")
     (project / "manifest.json").write_text("{}", encoding="utf-8")
     (project / "questions.json").write_text(json.dumps([{
         "id": "q1", "question": question, "answer": "locks lost at failover", "category": 1,
@@ -175,9 +182,73 @@ def test_a_run_leaves_out_the_words_of_the_question(tmp_path, monkeypatch):
     assert summary["evidence"]["none"] == 1 and summary["j_score_overall"] == 0.0
 
 
-def test_a_run_leaves_out_words_that_two_sessions_share(tmp_path, monkeypatch):
-    summary, row = _run(tmp_path, monkeypatch, TURN, sessions=("session_001", "session_002"))
+@pytest.mark.parametrize("turn", [TURN, "Move the job queue to Postgres before the release."], ids=["long", "under twelve words"])
+def test_a_run_leaves_out_words_that_two_sessions_share(tmp_path, monkeypatch, turn):
+    summary, row = _run(tmp_path, monkeypatch, turn, sessions=("session_001", "session_002"), turn=turn)
     assert (summary["evidence"]["same_words_elsewhere"], summary["evidence"]["short"]) == (1, 0) and row["retrieval_recall"] is None
+
+
+def test_a_short_turn_is_left_out_of_a_run_and_costs_no_point(tmp_path, monkeypatch):
+    """Its stored text ends in date words that recall never returns: they used to make it long, and unseen."""
+    summary, row = _run(tmp_path, monkeypatch, HEADER + "User: Yes, do that.", turn="Yes, do that.")
+    assert (summary["evidence"]["short"], summary["evidence"]["none"]) == (1, 0)
+    assert row["retrieval_recall"] is None and summary["j_score_overall"] == 100.0
+
+
+def test_the_names_of_tools_and_files_are_no_words_of_the_turn():
+    chunk = TranscriptChunk(id="s:t4", session_id="session_001", timestamp="2026-03-20T10:00:00Z", turn_index=4,
+                            user_text="Yes, do that.", assistant_text="Done.", tool_content="lost 3 rows", tools_used=["Read", "Edit"],
+                            files_touched=["src/queue/locks.py", "src/queue/worker.py"])
+    assert "locks" in chunk.text and "March" in chunk.text, "the case: the search text holds them"
+    assert codememo._said(chunk) == "Yes, do that.\nDone.\nlost 3 rows"
+
+
+def test_a_turn_with_files_finds_its_own_words_in_our_layout(tmp_path, monkeypatch):
+    """Through the loader: what a tool read is part of the turn, the list of files is not."""
+    files = [f"/repo/src/queue/part{i}.py" for i in range(8)]
+    _run(tmp_path, monkeypatch, TURN, files=files)
+    _, stored, said = codememo._build_chunk_maps(tmp_path / "project" / "sessions")
+    (turn,) = said["session_001"]
+    assert "March" in stored["session_001"][turn] and "March" not in said["session_001"][turn]
+    assert said["session_001"][turn].startswith(TURN)
+
+
+def test_a_later_part_of_a_long_turn_is_seen_without_what_its_tools_returned(tmp_path):
+    """Recall stores a long turn in parts, and prints what the tools gave only with the first one."""
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    about = {"sessionId": "session_001", "timestamp": "2026-03-20T10:00:00Z"}
+    lines = [{**about, "type": "user", "uuid": "u", "message": {"role": "user", "content": "Mend it"}}]
+    for i, words in enumerate(["Running make now.", "Locks expired overnight.", "All green again."]):
+        use = {"type": "tool_use", "id": f"t{i}", "name": "Bash", "input": {"command": "make"}}
+        lines.append({**about, "type": "assistant", "uuid": f"a{i}",
+                      "message": {"role": "assistant", "content": [{"type": "text", "text": words}, use]}})
+        lines.append({**about, "type": "user", "uuid": f"r{i}", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": f"t{i}", "content": _w(f"out{i}x", 150)}]}})
+    path = sessions / "session_001.jsonl"
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+
+    _, stored, said = codememo._build_chunk_maps(sessions)
+    (turn,) = [t for t, text in said["session_001"].items() if "Locks expired" in text]
+    returned = TranscriptIndex(parse_transcript(path)).lookup("Locks expired overnight", max_chunks=1)
+    assert turn > 0 and "out1x0" in stored["session_001"][turn], "the case: a later part, stored with what its tool gave"
+    assert "Locks expired overnight." in returned and "out1x0" not in returned, "the case: recall gives the part without it"
+    assert look(said["session_001"][turn], returned) == "whole"
+
+
+def test_the_file_names_still_help_to_find_the_better_turn():
+    ev = [{"session_id": "session_001", "turn_index": 9, "description": "locks.py worker.py"}]
+    looks = codememo.look_for_evidence(
+        TURN, ev, {"session_001": [""] * 9 + [OTHER]}, {"session_001": {9: 4}},
+        {"session_001": {4: OTHER, 7: f"{TURN}\nlocks.py worker.py"}}, said_map={"session_001": {4: OTHER, 7: TURN}})
+    assert looks == [{"look": "whole", "raw_only": False}]
+
+
+def test_direct_turn_same_words_elsewhere_and_aligned_turn_none_gives_none():
+    """The aligned turn is taken only when it fits the evidence clearly better, so its absence counts."""
+    ev = [{"session_id": "session_001", "turn_index": 9, "description": OTHER}]
+    looks = _seen(TURN, evidence=ev, chunks={4: TURN, 7: OTHER}, shared=shared_runs([TURN, TURN]))
+    assert looks == [{"look": "none", "raw_only": False}]
 
 
 def test_a_system_that_rewrites_gets_no_zero(tmp_path, monkeypatch):
