@@ -916,10 +916,8 @@ LOAD_BUSY_TIMEOUT_S = 2.0
 QUARANTINE_LOCK_STALE_S = 60.0
 
 
-def _schema_reads_alone(db_path: Path) -> bool:
-    """Whether SQLite reads db_path's main file on its own: read-only and immutable, so nothing beside it is opened
-    or written (a plain mode=ro open creates a -shm). It reads the main file only, not the WAL: a store whose main
-    file reads is never named as the unreadable one."""
+def _main_file_reads(db_path: Path) -> bool:
+    """Whether the main file reads by itself: read-only and immutable, so nothing beside it is opened or written."""
     try:
         conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
     except sqlite3.Error:
@@ -931,6 +929,42 @@ def _schema_reads_alone(db_path: Path) -> bool:
         return False
     finally:
         conn.close()
+
+
+def _schema_reads_alone(db_path: Path) -> bool:
+    """Whether SQLite reads the store at db_path: the main file by itself, or else together with its -wal.
+
+    False is the only answer that lets a load move the store aside, so it is given for damage and for nothing else.
+    While the -wal is copied into the main file, by another process or by one that was stopped, the main file alone is
+    malformed and the store is whole. The second look is read-only (mode=ro): it does not copy the -wal back and does
+    not remove it. It may create the -shm file. It checks the whole store, so it takes longer on a large one.
+    """
+    if _main_file_reads(db_path):
+        return True
+    try:
+        log_size = db_path.with_name(f"{db_path.name}-wal").stat().st_size
+    except FileNotFoundError:
+        log_size = 0
+    if not log_size:
+        # No log to read with. A copy by another process may have ended since the look above, so look once more.
+        return _main_file_reads(db_path)
+    conn = None
+    try:
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0)
+        # The schema alone is not enough here: with a log that was cut short it can read while other pages do not, or a
+        # table while its index lacks a row, and the plain open that follows a True would then remove the log.
+        # In SQLite 3.44 the check of a full-text table wants to write, and on this read-only connection it says so in a
+        # row of its own. That is no damage, and it may stand before a row that is, so every row is read.
+        rows = [row[0] for row in conn.execute("PRAGMA integrity_check")]
+        return all(row == "ok" or row.endswith("attempt to write a readonly database") for row in rows)
+    except sqlite3.OperationalError:
+        # A lock, no room, or a folder where the -shm cannot be made: no sign of damage. The caller's own open names it.
+        return True
+    except sqlite3.DatabaseError:
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _busy_seconds(deadline: float | None, default: float) -> float:
