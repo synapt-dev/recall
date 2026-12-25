@@ -418,6 +418,21 @@ CREATE TABLE IF NOT EXISTS access_move_stats (
 );"""
 
 _ACCESS_TABLES = ("access_log", "access_stats", "access_log_archive")
+
+# Two parts of one archive day meet on a second roll-up or a move: the counts
+# add, the average is weighted by count, and the query lists join. A list
+# that is not JSON counts as no list, so it never stops a store from opening.
+_ARCHIVE_DAY_JOIN = (
+    "ON CONFLICT(item_type, item_id, date) DO UPDATE SET "
+    "avg_score = (avg_score * access_count + excluded.avg_score * "
+    "excluded.access_count) / MAX(1, access_count + excluded.access_count), "
+    "access_count = access_count + excluded.access_count, "
+    "queries = (SELECT JSON_GROUP_ARRAY(DISTINCT value) FROM ("
+    "SELECT value FROM JSON_EACH(CASE WHEN JSON_VALID(access_log_archive.queries) "
+    "THEN access_log_archive.queries ELSE '[]' END) UNION ALL "
+    "SELECT value FROM JSON_EACH(CASE WHEN JSON_VALID(excluded.queries) "
+    "THEN excluded.queries ELSE '[]' END)))"
+)
 _STATS_COUNTS = ("access_count", "explicit_count", "weighted_count")
 _TIER_RANK = {"raw": 0, "clustered": 1, "summarized": 2, "promoted": 3, "knowledge": 4}
 
@@ -489,11 +504,16 @@ def _access_conn(index_path: Path | str, *, locked: bool = False) -> sqlite3.Con
                 if not path.exists():
                     _create_access_db(path)
     conn = sqlite3.connect(str(path), timeout=5.0)
-    conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.row_factory = sqlite3.Row
-    conn.executescript(_ACCESS_SCHEMA_SQL)
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(_ACCESS_SCHEMA_SQL)
+    except BaseException:
+        # A damaged file raises here. Windows does not rename a folder while a file in it is open.
+        conn.close()
+        raise
     return conn
 
 
@@ -911,10 +931,8 @@ LOAD_BUSY_TIMEOUT_S = 2.0
 QUARANTINE_LOCK_STALE_S = 60.0
 
 
-def _schema_reads_alone(db_path: Path) -> bool:
-    """Whether SQLite reads db_path's main file on its own: read-only and immutable, so nothing beside it is opened
-    or written (a plain mode=ro open creates a -shm). It reads the main file only, not the WAL: a store whose main
-    file reads is never named as the unreadable one."""
+def _main_file_reads(db_path: Path) -> bool:
+    """Whether the main file reads by itself: read-only and immutable, so nothing beside it is opened or written."""
     try:
         conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
     except sqlite3.Error:
@@ -926,6 +944,42 @@ def _schema_reads_alone(db_path: Path) -> bool:
         return False
     finally:
         conn.close()
+
+
+def _schema_reads_alone(db_path: Path) -> bool:
+    """Whether SQLite reads the store at db_path: the main file by itself, or else together with its -wal.
+
+    False is the only answer that lets a load move the store aside, so it is given for damage and for nothing else.
+    While the -wal is copied into the main file, by another process or by one that was stopped, the main file alone is
+    malformed and the store is whole. The second look is read-only (mode=ro): it does not copy the -wal back and does
+    not remove it. It may create the -shm file. It checks the whole store, so it takes longer on a large one.
+    """
+    if _main_file_reads(db_path):
+        return True
+    try:
+        log_size = db_path.with_name(f"{db_path.name}-wal").stat().st_size
+    except FileNotFoundError:
+        log_size = 0
+    if not log_size:
+        # No log to read with. A copy by another process may have ended since the look above, so look once more.
+        return _main_file_reads(db_path)
+    conn = None
+    try:
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0)
+        # The schema alone is not enough here: with a log that was cut short it can read while other pages do not, or a
+        # table while its index lacks a row, and the plain open that follows a True would then remove the log.
+        # In SQLite 3.44 the check of a full-text table wants to write, and on this read-only connection it says so in a
+        # row of its own. That is no damage, and it may stand before a row that is, so every row is read.
+        rows = [row[0] for row in conn.execute("PRAGMA integrity_check")]
+        return all(row == "ok" or row.endswith("attempt to write a readonly database") for row in rows)
+    except sqlite3.OperationalError:
+        # A lock, no room, or a folder where the -shm cannot be made: no sign of damage. The caller's own open names it.
+        return True
+    except sqlite3.DatabaseError:
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _busy_seconds(deadline: float | None, default: float) -> float:
@@ -1164,11 +1218,7 @@ class RecallDB:
         for r in archive:
             acc.execute(
                 "INSERT INTO access_log_archive (item_type, item_id, date, access_count, "
-                "avg_score, queries) VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(item_type, item_id, date) DO UPDATE SET "
-                "avg_score = (avg_score * access_count + excluded.avg_score * "
-                "excluded.access_count) / MAX(1, access_count + excluded.access_count), "
-                "access_count = access_count + excluded.access_count",
+                "avg_score, queries) VALUES (?, ?, ?, ?, ?, ?) " + _ARCHIVE_DAY_JOIN,
                 (r["item_type"], r["item_id"], r["date"], r["access_count"],
                  r["avg_score"], r["queries"]),
             )
@@ -5304,23 +5354,23 @@ class RecallDB:
         if count == 0:
             return 0
 
-        # Roll up into daily aggregates
-        self._access.execute(
-            "INSERT OR REPLACE INTO access_log_archive "
-            "(item_type, item_id, date, access_count, avg_score, queries) "
-            "SELECT item_type, item_id, DATE(created_at), COUNT(*), "
-            "       AVG(score), JSON_GROUP_ARRAY(DISTINCT query) "
-            "FROM access_log "
-            "WHERE DATE(created_at) < ? "
-            "GROUP BY item_type, item_id, DATE(created_at)",
-            (cutoff,),
-        )
-        # Delete compacted entries
-        self._access.execute(
-            "DELETE FROM access_log WHERE DATE(created_at) < ?",
-            (cutoff,),
-        )
-        self._access.commit()
+        # Roll up into daily aggregates, added to any earlier roll-up of the
+        # same day, and delete the rolled-up entries in the same transaction
+        with self._access:
+            self._access.execute(
+                "INSERT INTO access_log_archive "
+                "(item_type, item_id, date, access_count, avg_score, queries) "
+                "SELECT item_type, item_id, DATE(created_at), COUNT(*), "
+                "       AVG(score), JSON_GROUP_ARRAY(DISTINCT query) "
+                "FROM access_log "
+                "WHERE DATE(created_at) < ? "
+                "GROUP BY item_type, item_id, DATE(created_at) " + _ARCHIVE_DAY_JOIN,
+                (cutoff,),
+            )
+            self._access.execute(
+                "DELETE FROM access_log WHERE DATE(created_at) < ?",
+                (cutoff,),
+            )
         return count
 
     def decay_distribution(self) -> dict[str, int]:

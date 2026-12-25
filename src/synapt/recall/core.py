@@ -5314,11 +5314,22 @@ class TranscriptIndex:
             )
             # One bound for the whole load: the schema wait and every shard's open share it.
             t_end = time.monotonic() + LOAD_BUSY_TIMEOUT_S
+
+            def store_reads() -> bool:
+                # The look reads a store with a half-copied log whole, which can take longer than the wait. It waits
+                # for nobody, so its time does not count against the bound.
+                nonlocal t_end
+                began = time.monotonic()
+                try:
+                    return _schema_reads_alone(db_path)
+                finally:
+                    t_end += time.monotonic() - began
+
             # A second pass opens the store another load put in place while this one waited on the quarantine lock.
             for _attempt in range(2):
                 db = None
                 try:
-                    if db_path.exists() and _schema_reads_alone(db_path):
+                    if db_path.exists() and store_reads():
                         # Only a main file that reads gets a plain connection: closing one on a damaged file drops its -wal.
                         wait_for_store(db_path, deadline=t_end)
                     elif db_path.exists() and not is_sharded(directory):
@@ -5355,7 +5366,7 @@ class TranscriptIndex:
                         st = os.stat(db_path)
                     except FileNotFoundError:
                         break
-                    if _schema_reads_alone(db_path):
+                    if store_reads():
                         # recall.db itself reads, so the error came from beside it; moving it aside would be wrong.
                         raise
                     if quarantine_recall_db(db_path, (st.st_dev, st.st_ino), exc) or not db_path.exists():
@@ -5823,7 +5834,8 @@ def _is_initialized_store(recall_dir: Path) -> bool:
 
 BEFORE_IMPORT_PREFIX = "recall.before-import-"
 INCOMING_PREFIX = "recall.incoming-"
-INDEX_BEFORE_PREFIX = "index.before-merge-"
+INDEX_BEFORE_PREFIX = "index.before-import-"
+_INDEX_BEFORE_PREFIX_0_31 = "index.before-merge-"  # what 0.31 called it while a merge ran
 INDEX_INCOMING_PREFIX = "index.incoming-"
 
 
@@ -5873,14 +5885,19 @@ def _repair_stopped_import(store: Path) -> None:
           f"What the import had copied is at {incoming[stamp]}. You can delete it.", file=sys.stderr)
 
 
+def _earlier_indexes(store: Path) -> dict[str, Path]:
+    """The earlier indexes that merges left in *store*, under this version's name and the one of 0.31, by stamp."""
+    return _by_stamp(store, _INDEX_BEFORE_PREFIX_0_31) | _by_stamp(store, INDEX_BEFORE_PREFIX)
+
+
 def repair_stopped_merge(store: Path) -> None:
     """Put the earlier index back when a merge stopped between its two renames, and remove what a stop left behind.
 
     Call it with the build lock of *store* held. An earlier index and an incoming copy with one stamp say that the
-    second rename never came. An earlier index alone is left from a finished swap.
+    second rename never came. An earlier index alone is kept from a finished merge: it is never removed here.
     """
     index = store / "index"
-    before, incoming = _by_stamp(store, INDEX_BEFORE_PREFIX), _by_stamp(store, INDEX_INCOMING_PREFIX)
+    before, incoming = _earlier_indexes(store), _by_stamp(store, INDEX_INCOMING_PREFIX)
     for stamp in sorted(before.keys() & incoming.keys()):
         made = ""
         if index.exists():  # a program made a new one in the gap; keep it, out of the way
@@ -5890,15 +5907,14 @@ def repair_stopped_merge(store: Path) -> None:
         before.pop(stamp).rename(index)
         print(f"synapt: an import stopped before it finished. Your earlier index is back at {index}.{made} "
               "Run the same import again to finish it.", file=sys.stderr)
-    # A copy that never came into place is not needed: the same import makes it again. An earlier index goes only when
-    # there is one in use.
-    for left in (*incoming.values(), *(before.values() if index.exists() else ())):
+    # A copy that never came into place is not needed: the same import makes it again.
+    for left in incoming.values():
         shutil.rmtree(left, ignore_errors=True)
 
 
 def _repair_missing_index(store: Path) -> None:
     """Repair a stopped merge in *store*, whose index is missing. Does nothing while a merge or a build still runs."""
-    if not _by_stamp(store, INDEX_BEFORE_PREFIX):
+    if not _earlier_indexes(store):
         return
     from synapt.recall.cli import _acquire_build_lock, _release_build_lock
 

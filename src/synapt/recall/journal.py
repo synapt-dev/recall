@@ -35,6 +35,18 @@ def _norm(p: str) -> str:
     return p.replace("\\", "/")
 
 
+_DRIVE = re.compile(r"/?([A-Za-z]):(?=/)|/([A-Za-z])(?=/)")
+
+
+def _norm_drive(p: str) -> str:
+    """Write the drive of a normalised Windows path one way: ``c:/x``, ``/c/x`` and ``/c:/x`` become ``C:/x``.
+
+    ``/c/x`` is Git Bash's form. Only for a project that is itself on a drive letter: elsewhere ``/c/x`` is
+    an ordinary folder.
+    """
+    return _DRIVE.sub(lambda m: (m[1] or m[2]).upper() + ":", p, count=1) if _DRIVE.match(p) else p
+
+
 # --- Field collapse ----------------------------------------------------
 #
 # When a tool-call parameter's closing tag is dropped, the emitter consumes
@@ -194,6 +206,9 @@ def _filter_project_files(
         project_root = str(Path.cwd())
     # Normalise to forward slashes for cross-platform prefix matching
     prefix = _norm(project_root).rstrip("/") + "/"
+    on_drive = re.match(r"[A-Za-z]:/", prefix) is not None
+    if on_drive:
+        prefix = _norm_drive(prefix)
 
     result: set[str] = set()
     for fp in files:
@@ -203,8 +218,12 @@ def _filter_project_files(
         # Skip known noise paths
         if any(seg in norm_fp for seg in _NOISE_PATH_SEGMENTS):
             continue
-        # Relative paths are already project-scoped (no leading / or drive letter)
-        if not os.path.isabs(fp):
+        # Relative paths are already project-scoped (no leading / or drive letter).
+        # From Python 3.13 on, isabs on Windows is False for "/c/Users/me/x.py",
+        # which has no drive letter, so the leading slash is asked for as well.
+        if on_drive:
+            norm_fp = _norm_drive(norm_fp)
+        if not (os.path.isabs(fp) or norm_fp.startswith("/") or (on_drive and norm_fp[1:3] == ":/")):
             result.add(fp)
             continue
         # Absolute paths: keep only if under project root
@@ -386,13 +405,51 @@ def append_entry(
             )
     path = path or _journal_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    from synapt.recall._filelock import lock_exclusive
-    with open(path, "a", encoding="utf-8") as f:
-        lock_exclusive(f)
-        f.write(json.dumps(entry.to_dict()) + "\n")
-        f.flush()
+    from synapt.recall._filelock import write_line
+    with _open_locked(path, "a+") as f:
+        write_line(f, json.dumps(entry.to_dict()))
         # lock released on close
     return path
+
+
+_LOOKS = 5
+
+
+def _open_locked(path: Path, mode: str):
+    """Open *path* and hold an exclusive lock on the file that is at *path* now.
+
+    compact_journal renames a new file over the journal while it holds the
+    lock on the old one.  A caller that was waiting for that lock wakes on a
+    file no longer at *path*; whatever it writes there, or renames from it, is
+    lost.  So after the lock comes a second look, and a stale file is closed
+    and *path* opened again.
+
+    The looks are bounded by ``_LOOKS``: some network and FUSE mounts give a
+    new inode number at every stat, and a save that never returns is worse
+    than the rare lost entry.  The last open is kept without a look, as before
+    the looks existed, so a journal that vanished each time ends in the file
+    that open made.  Where compaction does not rename (``_RENAME_OVER_OPEN``
+    False) there is nothing to look for and the first open is kept.
+    """
+    from synapt.recall._filelock import lock_exclusive
+    for look in range(_LOOKS):
+        f = open(path, mode, encoding="utf-8")
+        try:
+            lock_exclusive(f)
+            if not _RENAME_OVER_OPEN or look == _LOOKS - 1:
+                return f
+            held, now = os.fstat(f.fileno()), os.stat(path)
+        except FileNotFoundError:
+            f.close()
+            if not mode.startswith("a"):
+                raise
+            continue
+        except BaseException:
+            f.close()
+            raise
+        if (held.st_dev, held.st_ino) == (now.st_dev, now.st_ino):
+            return f
+        f.close()
 
 
 def read_latest(path: Path | None = None, meaningful: bool = False) -> JournalEntry | None:
@@ -575,17 +632,31 @@ def _compact_for_storage(entries: list[JournalEntry]) -> list[JournalEntry]:
     return kept
 
 
+# Windows opens a file without the right to rename over it, and compact_journal
+# holds the journal open while it renames, so there the rename is refused every
+# time and compaction keeps the in-place rewrite.
+_RENAME_OVER_OPEN = os.name != "nt"
+
+
 def compact_journal(path: Path | None = None) -> int:
     """Physically dedup and sort journal.jsonl.
 
     Reads all entries, removes exact duplicate rows and auto entries (see
     :func:`_compact_for_storage`; every manual entry is kept, so a session's
-    checkpoints all survive), sorts chronologically, and rewrites the file
-    in-place.
+    checkpoints all survive), sorts chronologically, and writes the result to
+    a second name that is renamed over the journal, so a stop leaves the old
+    file or the new one, never half of one.  If the rename is refused the
+    journal is left as it was and 0 is returned.  A second file left by a
+    stopped tidy is taken away by the next one, under the lock, even when
+    that one has nothing to remove.
 
-    Uses an exclusive flock on the journal file itself (not a temp file)
-    so concurrent append_entry calls block for the entire read-dedup-rewrite
-    cycle and cannot sneak in entries that would be silently dropped.
+    On Windows the journal is still rewritten in place (see
+    ``_RENAME_OVER_OPEN``), so a stop there can still cut it short.
+
+    Holds an exclusive lock on the journal file itself for the whole
+    read-dedup-rename cycle, so concurrent append_entry calls block and
+    cannot sneak in entries that would be silently dropped; see
+    :func:`_open_locked` for the waiters that wake on the renamed-over file.
 
     Note: entries with session_id="" are removed only when they are an exact
     copy of an earlier row; they are never collapsed by session.
@@ -595,12 +666,23 @@ def compact_journal(path: Path | None = None) -> int:
     path = path or _journal_path()
     if not path.exists():
         return 0
-    # Open in "r+" (read-write, no truncate) so we can hold LOCK_EX on the
-    # exact file descriptor we will rewrite.  All concurrent append_entry
-    # callers flock the same path and will block until we close this fd.
-    from synapt.recall._filelock import lock_exclusive
-    with open(path, "r+", encoding="utf-8") as f:
-        lock_exclusive(f)
+    # All concurrent append_entry callers flock the same path and will block
+    # until we close this fd, which is after the rename.
+    try:
+        f = _open_locked(path, "r+")
+    except FileNotFoundError:
+        return 0
+    with f:
+        # A tidy stopped between writing the second file and renaming it
+        # leaves a whole copy of the journal there; take it away now, under
+        # the lock, so it is never the file of a tidy still holding it.  On
+        # Windows no tidy writes one, but one carried over is taken too.
+        real = Path(os.path.realpath(path))
+        half = real.with_name(f".{real.name}.tmp")
+        try:
+            half.unlink(missing_ok=True)
+        except OSError:
+            pass
         # Check for empty file AFTER acquiring the lock.  stat() before open()
         # is a TOCTOU race: a concurrent append_entry could write between the
         # stat() and the flock(), causing us to miss newly written entries.
@@ -625,11 +707,21 @@ def compact_journal(path: Path | None = None) -> int:
         if removed == 0:
             return 0
         deduped.sort(key=lambda e: _timestamp_order(e.timestamp))
-        f.seek(0)
-        f.truncate(0)  # explicit arg: truncate to zero bytes regardless of buffer position
-        for entry in deduped:
-            f.write(json.dumps(entry.to_dict()) + "\n")
-        f.flush()
+        text = "".join(json.dumps(entry.to_dict()) + "\n" for entry in deduped)
+        if not _RENAME_OVER_OPEN:
+            f.seek(0)
+            f.truncate(0)  # explicit arg: truncate to zero bytes regardless of buffer position
+            f.write(text)
+            f.flush()
+            return removed
+        # The lock on f is the lock _replace_text asks for: every compaction
+        # holds it on the file at path, so the second name has one writer.
+        from synapt.recall.archive import _replace_text
+        try:
+            _replace_text(path, text)
+        except OSError:
+            half.unlink(missing_ok=True)
+            return 0
     return removed
 
 
