@@ -52,6 +52,12 @@ except ModuleNotFoundError:
     ALL_CATEGORIES = _schema_module.ALL_CATEGORIES
 
 try:
+    from evaluation.codememo.evidence_look import ELSEWHERE, NONE, PART, SHORT, WHOLE, look, shared_runs
+except ModuleNotFoundError:  # run by file path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from evidence_look import ELSEWHERE, NONE, PART, SHORT, WHOLE, look, shared_runs
+
+try:
     from evaluation.judge_label import count_unread, read_label
 except ModuleNotFoundError:
     # Run by file path, as the README shows: evaluation/ is not on sys.path.
@@ -669,18 +675,20 @@ def _is_negative_evidence_question(question: str, gold_answer: str) -> bool:
 def _apply_recall_gate(
     *,
     j_score: int,
-    recall_at_k: float,
+    recall_at_k: float | None,
     question: str,
     gold_answer: str,
 ) -> int:
     """Cap judged wins that were produced with zero retrieved evidence.
+
+    ``None`` means that the evidence could not be looked for; the judge's mark stands.
 
     Exception: questions that explicitly test negative evidence ("never",
     "not implemented", etc.) are allowed to pass without retrieved support.
     """
     if j_score != 1:
         return j_score
-    if recall_at_k > 0.0:
+    if recall_at_k is None or recall_at_k > 0.0:
         return j_score
     if _is_negative_evidence_question(question, gold_answer):
         return j_score
@@ -690,25 +698,6 @@ def _apply_recall_gate(
 # ---------------------------------------------------------------------------
 # Retrieval recall (evidence-based)
 # ---------------------------------------------------------------------------
-
-def _parse_retrieved_turns(retrieved_text: str) -> set[tuple[str, int]]:
-    """Extract (session_prefix, turn_index) pairs from formatted retrieval output.
-
-    The lookup() format includes headers like:
-        --- [2026-03-10 12:00 session session_001] turn 42 ---
-
-    Returns set of (session_id_prefix, turn_index) tuples.
-    """
-    turn_pattern = re.compile(
-        r"session\s+(\S+)\]\s+turn\s+(\d+)(?:,\s+[^\n-][^\n]*)?\s+---"
-    )
-    retrieved_turns: set[tuple[str, int]] = set()
-    for m in turn_pattern.finditer(retrieved_text):
-        sid_prefix = m.group(1)
-        turn_idx = int(m.group(2))
-        retrieved_turns.add((sid_prefix, turn_idx))
-    return retrieved_turns
-
 
 _ALIGN_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]+")
 
@@ -782,91 +771,73 @@ def _align_evidence_chunk_turn(
     return direct_turn_index
 
 
-def compute_retrieval_recall(
+def look_for_evidence(
     retrieved_text: str,
     evidence: list[dict],
     session_texts: dict[str, list[str]],
     chunk_line_map: dict[str, dict[int, int]] | None = None,
     chunk_text_map: dict[str, dict[int, str]] | None = None,
-) -> float:
-    """Check how many evidence chunks were retrieved.
+    question: str = "",
+    shared: set | None = None,
+) -> list[dict]:
+    """For each piece of evidence, how much of its turn stands in *retrieved_text*.
 
-    Parses the retrieval output headers to find which (session, turn) pairs
-    were returned, then checks if each evidence entry's chunk is among them.
-
-    Args:
-        retrieved_text: The formatted context returned by the SUT.
-        evidence: List of evidence dicts with session_id, turn_index, etc.
-        session_texts: Map from session_id to list of turn texts (indexed by
-            turn_index — raw JSONL line numbers). Used as fallback.
-        chunk_line_map: Optional map from session_id to {raw_line_num: chunk_turn_index}.
-            When provided, maps evidence raw line numbers to chunk turn indices
-            for precise header-based matching.
-
-    Returns:
-        Fraction of evidence turns found in the retrieved text (0.0 to 1.0).
+    A turn is looked for as recall stores it, as the better aligned turn of the same
+    session, and as the raw transcript line; the best answer counts. Where something is
+    stored, the raw line can only show that the turn was seen: words that the build cut
+    cannot come back, so their absence says nothing. ``raw_only`` is True when the raw
+    line alone has the words, so what the build cut stays visible.
+    *shared* holds the runs of words that stand in more than one turn of the project.
     """
-    if not evidence:
-        return 0.0
-
-    # Parse retrieved turn headers
-    retrieved_turns = _parse_retrieved_turns(retrieved_text)
-
-    found = 0
+    best = (WHOLE, PART, NONE, ELSEWHERE, SHORT)
+    looks = []
     for ev in evidence:
-        sid = ev.get("session_id", "")
-        tidx = ev.get("turn_index", -1)
+        sid, tidx = ev.get("session_id", ""), ev.get("turn_index", -1)
+        lines = session_texts.get(sid, [])
+        raw = lines[tidx].strip() if 0 <= tidx < len(lines) else ""
+        stored = (chunk_text_map or {}).get(sid, {})
+        direct = (chunk_line_map or {}).get(sid, {}).get(tidx)
+        aligned = _align_evidence_chunk_turn(ev, raw, direct, stored)
 
-        raw_turn_text = ""
-        turns = session_texts.get(sid, [])
-        if 0 <= tidx < len(turns):
-            raw_turn_text = turns[tidx].strip()
+        def seen(text: str) -> str:
+            return look(text, retrieved_text, shared=shared or (), question=question)
 
-        # Tier 1: header-based matching with chunk mapping + evidence alignment
-        if chunk_line_map and sid in chunk_line_map:
-            chunk_tidx = chunk_line_map[sid].get(tidx)
-            if chunk_text_map and sid in chunk_text_map:
-                chunk_tidx = _align_evidence_chunk_turn(
-                    ev,
-                    raw_turn_text,
-                    chunk_tidx,
-                    chunk_text_map[sid],
-                )
-            if chunk_tidx is not None:
-                # Match against session prefix (session IDs may be truncated
-                # to 8 chars in the header)
-                for ret_prefix, ret_tidx in retrieved_turns:
-                    if sid.startswith(ret_prefix) and ret_tidx == chunk_tidx:
-                        found += 1
-                        break
-                continue
+        kept = [seen(stored[turn]) for turn in {direct, aligned} if stored.get(turn)]
+        line = seen(raw)
+        looks.append({
+            "look": min(kept + [line] if line != NONE or not kept else kept, key=best.index),
+            "raw_only": line in (WHOLE, PART) and not {WHOLE, PART} & set(kept),
+        })
+    return looks
 
-        # Tier 2: direct header matching (if turn_index is already a chunk index)
-        for ret_prefix, ret_tidx in retrieved_turns:
-            if sid.startswith(ret_prefix) and ret_tidx == tidx:
-                found += 1
-                break
-        else:
-            # Tier 3: raw-line text fallback
-            if raw_turn_text and raw_turn_text[:80] in retrieved_text:
-                found += 1
-            elif chunk_text_map and sid in chunk_text_map:
-                aligned_turn = _align_evidence_chunk_turn(
-                    ev,
-                    raw_turn_text,
-                    chunk_line_map.get(sid, {}).get(tidx) if chunk_line_map else None,
-                    chunk_text_map[sid],
-                )
-                if aligned_turn is not None:
-                    aligned_text = chunk_text_map[sid].get(aligned_turn, "").strip()
-                    if aligned_text and aligned_text[:80] in retrieved_text:
-                        found += 1
-            elif raw_turn_text:
-                text = raw_turn_text
-                if text and text[:80] in retrieved_text:
-                    found += 1
 
-    return found / len(evidence)
+def recall_of(looks: list[dict]) -> float | None:
+    """The share of evidence turns seen whole or in part; None when no turn could tell."""
+    told = [one["look"] for one in looks if one["look"] not in (SHORT, ELSEWHERE)]
+    if not told:
+        return None if looks else 0.0
+    return sum(one in (WHOLE, PART) for one in told) / len(told)
+
+
+def compute_retrieval_recall(*args, **kwargs) -> float | None:
+    """The share of evidence turns whose words stand in the retrieved text."""
+    return recall_of(look_for_evidence(*args, **kwargs))
+
+
+def _evidence_counts(rows: list[dict], returns_transcript: bool = True) -> dict:
+    """What stands beside the average: how the evidence was seen, and what could not be told."""
+    if not returns_transcript:
+        return {"measured": False, "why": "this system rewrites what it stores"}
+    looks = [one for row in rows for one in row.get("evidence_looks") or ()]
+    return {
+        "measured": True,
+        **{name: sum(one["look"] == name for one in looks) for name in (WHOLE, PART, NONE, SHORT, ELSEWHERE)},
+        "raw_only": sum(one["raw_only"] for one in looks),
+        "not_seen_notes_present": sum(
+            row.get("retrieval_recall") == 0 and "--- [knowledge" in row.get("context", "") for row in rows),
+        "right_but_not_seen": sum(
+            row.get("raw_j_score") == 1 and row.get("retrieval_recall") == 0 for row in rows),
+    }
 
 
 def _build_chunk_maps(
@@ -989,6 +960,17 @@ def discover_projects(project_filter: str | None = None) -> list[Path]:
 # Repeat-run helpers
 # ---------------------------------------------------------------------------
 
+def _settings_of(sut, model: str, max_chunks: int, retrieval_only: bool) -> dict:
+    """What decides a row's answer and marks, kept in the row so that a resumed run can compare it.
+
+    An adapter keeps its settings in public attributes and its working state in private ones.
+    """
+    own = {name: value for name, value in vars(sut).items()
+           if not name.startswith("_") and (value is None or isinstance(value, (str, int, float)))}
+    return {"system": type(sut).__name__, **own, "max_chunks": max_chunks,
+            "model": None if retrieval_only else model}
+
+
 def _result_key(result: dict) -> str:
     """Stable checkpoint key across repeat runs and projects."""
     run = int(result.get("run", 1) or 1)
@@ -1037,8 +1019,9 @@ def _build_run_summary(
 
     for cat in sorted(ALL_CATEGORIES):
         if category_recall[cat]:
-            avg = sum(category_recall[cat]) / len(category_recall[cat])
-            summary[f"recall@{max_chunks}_{CATEGORY_NAMES[cat]}"] = round(avg * 100, 2)
+            told = [share for share in category_recall[cat] if share is not None]
+            if told:
+                summary[f"recall@{max_chunks}_{CATEGORY_NAMES[cat]}"] = round(sum(told) / len(told) * 100, 2)
             summary[f"n_{CATEGORY_NAMES[cat]}"] = len(category_recall[cat])
 
     if not retrieval_only and category_scores:
@@ -1114,16 +1097,21 @@ def run_evaluation(
     all_results: list[dict] = []
 
     # Resume from checkpoint if available
+    made_with = _settings_of(sut, model, max_chunks, retrieval_only)
     checkpoint_dir = output_path if output_path else Path("evaluation/codememo/results")
     checkpoint_path = checkpoint_dir / "codememo_checkpoint.json"
-    completed_ids: set[str] = set()
+    completed: dict[str, dict] = {}
     if checkpoint_path.exists():
         with open(checkpoint_path) as f:
             checkpoint_data = json.load(f)
         all_results = checkpoint_data
-        for r in all_results:
-            completed_ids.add(_result_key(r))
-        print(f"  Resumed from checkpoint: {len(completed_ids)} completed question-runs")
+        if any(r.get("made_with") != made_with for r in all_results):
+            raise SystemExit(
+                f"{checkpoint_path} holds rows made with other settings than this run's. "
+                "Move it away, or choose another output folder, and start again."
+            )
+        completed = {_result_key(r): r for r in all_results}
+        print(f"  Resumed from checkpoint: {len(completed)} completed question-runs")
 
     project_infos: list[dict] = []
     total_chunks = 0
@@ -1179,13 +1167,17 @@ def run_evaluation(
             "session_texts": session_texts,
             "chunk_line_map": chunk_line_map,
             "chunk_text_map": chunk_text_map,
+            "shared": shared_runs(t for turns in chunk_text_map.values() for t in turns.values()),
         })
 
     # ---------------------------------------------------------------------------
     # Aggregate scores
     # ---------------------------------------------------------------------------
     run_summaries: list[dict] = []
+    asked: list[dict] = []  # the rows of this start's questions; the checkpoint can hold other projects too
     total_questions_all = 0
+    # Said by the adapter, before a run: False for a system that rewrites what it stores.
+    returns_transcript = getattr(sut, "returns_transcript", True)
 
     # Resolve enrichment model for provenance
     enrich_model_name = ""
@@ -1232,7 +1224,19 @@ def run_evaluation(
                     continue
 
                 key = f"{run}:{project_id}:{qid}"
-                if key in completed_ids:
+                if key in completed:
+                    # An earlier start answered it: it counts in the averages like the rest.
+                    row = completed[key]
+                    asked.append(row)
+                    category_recall[category].append(row["retrieval_recall"])
+                    total_retrieve_time += row["retrieve_time_ms"] / 1000
+                    if not retrieval_only:
+                        category_scores[category].append(row["j_score"])
+                        category_f1[category].append(row["f1"])
+                        total_generate_time += row["generate_time_ms"] / 1000
+                        total_judge_time += row["judge_time_ms"] / 1000
+                    total_questions += 1
+                    total_questions_all += 1
                     continue
 
                 t0 = time.time()
@@ -1240,13 +1244,16 @@ def run_evaluation(
                 retrieve_time = time.time() - t0
                 total_retrieve_time += retrieve_time
 
-                recall_at_k = compute_retrieval_recall(
+                looks = look_for_evidence(
                     context,
                     evidence,
                     session_texts,
                     chunk_line_map=chunk_line_map,
                     chunk_text_map=chunk_text_map,
-                )
+                    question=question,
+                    shared=info["shared"],
+                ) if returns_transcript else None
+                recall_at_k = recall_of(looks) if returns_transcript else None
                 category_recall[category].append(recall_at_k)
 
                 result_entry = {
@@ -1261,6 +1268,8 @@ def run_evaluation(
                     "context_length": len(context),
                     "retrieve_time_ms": round(retrieve_time * 1000, 1),
                     "retrieval_recall": recall_at_k,
+                    "evidence_looks": looks,
+                    "made_with": made_with,
                 }
 
                 if not retrieval_only and client:
@@ -1291,13 +1300,14 @@ def run_evaluation(
                         "raw_j_score": raw_j_score,
                         "judge_label": label,
                         "judge_reply": judge_text,
-                        "f1": round(f1, 4),
+                        "f1": f1,
                         "generate_time_ms": round(generate_time * 1000, 1),
                         "judge_time_ms": round(judge_time * 1000, 1),
                     })
 
                 all_results.append(result_entry)
-                completed_ids.add(key)
+                asked.append(result_entry)
+                completed[key] = result_entry
                 total_questions += 1
                 total_questions_all += 1
 
@@ -1339,6 +1349,8 @@ def run_evaluation(
             question_count=total_questions,
             enrich_model_name=enrich_model_name,
         ))
+        run_summaries[-1]["evidence"] = _evidence_counts(
+            [row for row in asked if row.get("run") == run], returns_transcript)
 
     summary = dict(run_summaries[-1]) if run_summaries else {
         "benchmark": "codememo",
@@ -1368,7 +1380,7 @@ def run_evaluation(
 
     # Print summary
     if not retrieval_only:
-        summary["judge_replies_unread"] = count_unread(all_results)
+        summary["judge_replies_unread"] = count_unread(asked)
 
     print("\n" + "=" * 60)
     print("CODEMEMO BENCHMARK RESULTS")
