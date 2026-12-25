@@ -451,6 +451,13 @@ def _decay_from(last_accessed: str, half_life_days: float = 30.0) -> float:
         return 1.0
 
 
+def _inode(path: Path) -> int | None:
+    try:
+        return os.stat(path).st_ino
+    except OSError:
+        return None
+
+
 @contextlib.contextmanager
 def _access_migrate_lock(index_path: Path | str):
     """Exclusive access.migrate.lock beside the store, held for one move (fcntl on Unix, msvcrt on Windows)."""
@@ -1129,6 +1136,8 @@ class RecallDB:
 
     # This connection's data_version when it opened (None until it has); see data_version().
     data_version_at_open: int | None = None
+    # The inode of the file this connection opened (None if unknown); see _open_with_race_retry.
+    inode_at_open: int | None = None
     first_chunk_row_at_open: int | None = None
 
     def __init__(self, db_path: Path | str, deadline: float | None = None):
@@ -1436,10 +1445,16 @@ class RecallDB:
             with open(lock_path, "a+") as lock_file:
                 lock_exclusive(lock_file)
                 try:
+                    before = _inode(self._path)
                     self._conn = self._connect()
                     # Read before anything else on this connection: a commit by another connection after
                     # this point moves data_version(), so a reader that keeps this value sees it.
                     self.data_version_at_open = self.data_version()
+                    # The file this connection opened, looked at before and after the connect: if a file was
+                    # put under the name between the two, which one it holds is unknown, and None never
+                    # matches a later stat, so a reader keeping it treats the file as replaced.
+                    after = _inode(self._path)
+                    self.inode_at_open = after if before == after else None
                     self._ensure_schema()
                     self.first_chunk_row_at_open = self.first_chunk_row()
                     return

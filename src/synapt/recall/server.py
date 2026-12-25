@@ -159,7 +159,8 @@ _own_refresh_in_flight: bool = False
 # each write used to make every server reload the whole index (about 1 GB) on its next call, 183-210 s under swap;
 # a lookup of the team record minutes old is right far more often than a three-minute wait for the newest line.
 # It reloads at once only when THIS server wrote (its own save, build or journal: _note_own_write), the caller
-# asks for fresh results (recall_quick fresh=True), or a full build was published (_new_build_published).
+# asks for fresh results (recall_quick fresh=True), a full build was published (_new_build_published), or a file
+# the index holds was replaced under its name, as an import does (_index_replaced).
 RELOAD_MIN_AGE_S = 300.0
 # Every registered tool is one of these two, and a test holds the lists equal to what register_tools registers,
 # so a new tool cannot be added without deciding whether it writes the index.
@@ -239,12 +240,18 @@ def _own_write(index_dir: Path):
     global _cached_mtime, _cached_token
     before = _index_cache_stamp(index_dir)
     matched = _cache_matches(index_dir)
+    held = _cached_token
     try:
         yield
     finally:
         if matched:
-            _cached_mtime = _index_cache_stamp(index_dir)
-            _cached_token = _cache_token(_cached_index)
+            token = _cache_token(_cached_index)
+            # The token asks the NAME for the inode. A file an import put there while we wrote, or a name that is
+            # gone just now, is not the file the index holds: the old token stays, and _index_replaced sees the
+            # other file at the next call. An index with no connection has no token and goes by the stamp alone.
+            if not held or (token and _token_files(token) == _token_files(held)):
+                _cached_mtime = _index_cache_stamp(index_dir)
+                _cached_token = token
         elif index_dir == _cached_dir and before == _cached_mtime:
             _cached_mtime = _index_cache_stamp(index_dir)
 
@@ -278,13 +285,19 @@ def _cache_token(index: TranscriptIndex | None, *, at_open: bool = False):
         if version is None:
             return None
         try:
-            inode = os.stat(db.path).st_ino
+            # At open, the file the connection opened: a file put under the name during a long load is not it.
+            inode = db.inode_at_open if at_open else os.stat(db.path).st_ino
         except OSError:
             return None
         parts.append((str(db.path), inode, version))
     from synapt.recall.generations import read_current_generation
 
     return read_current_generation(Path(dbs[0].path).parent), tuple(parts)
+
+
+def _token_files(token) -> list:  # noqa: ANN001
+    """The files a cache token names, each as (path, inode), without their data_version."""
+    return [(path, inode) for path, inode, _version in token[1]]
 
 
 def _unheld(stamp, index: TranscriptIndex | None):  # noqa: ANN001, ANN201
@@ -330,6 +343,36 @@ def _new_build_published(index_dir: Path) -> bool:
     return None not in (first, main.first_chunk_row_at_open) and first != main.first_chunk_row_at_open
 
 
+def _index_replaced() -> bool:
+    """A file the cached index holds is now another file (an import moved the folder aside or renamed over it).
+
+    An index that only grew keeps its inode and keeps the RELOAD_MIN_AGE_S wait; a replaced one reloads at once,
+    or the server would search the old store and write into it. Two stats must agree: some network and FUSE
+    mounts give a new inode at every stat (journal._LOOKS), and there the wait holds instead of a reload per call.
+    A file that is only gone is not replaced: an import may not have put the new one there yet, and a load now
+    would make an empty database in its place. But a split or a merge of shards takes the old name away for
+    good, so a main file (recall.db, index.db) the index does not hold, standing in the folder, reloads too.
+    """
+    if not _cached_token:
+        return False
+    held = [Path(path) for path, _inode, _version in _cached_token[1]]
+    for path, inode, _version in _cached_token[1]:
+        looks = []
+        for _ in range(2):
+            try:
+                looks.append(os.stat(path).st_ino)
+            except OSError:
+                looks.append(None)
+        if looks[0] == looks[1] and looks[0] not in (None, inode):
+            return True
+        if looks[0] is None and any(
+            (held[0].parent / name) not in held and (held[0].parent / name).exists()
+            for name in ("recall.db", "index.db")
+        ):
+            return True
+    return False
+
+
 def _get_index(use_embeddings: bool = True) -> TranscriptIndex | None:
     """Load per-project index with caching. Reloads if recall.db was modified.
 
@@ -355,6 +398,7 @@ def _get_index(use_embeddings: bool = True) -> TranscriptIndex | None:
                 not _own_refresh_in_flight
                 and (
                     _new_build_published(index_dir)
+                    or _index_replaced()
                     or not _cache_matches(index_dir)
                     and (
                         _reload_requested

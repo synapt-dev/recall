@@ -33,6 +33,14 @@ All notable changes to synapt are documented here.
   it brought. Both now add the counts, weight the average score by them, and keep each
   query of the day once. A roll-up that is stopped partway leaves the log as it was.
   History already lost this way does not come back.
+- **A running assistant sees an import right away.** After `synapt recall import`, an
+  assistant that was already running kept searching the old index for up to five minutes,
+  so it could miss what was just imported, and a contradiction flagged in that time was
+  written to the old index, which the import had moved aside, and lost. Recall now notices
+  that the index it holds was replaced and opens the new one on the next call. A store
+  that only grew still waits as before, and so does one whose file is only gone for a
+  moment while an import puts the new one in place. Restarting your agent after an import is still the
+  surest way, and an assistant from before this update still needs it.
 - **A stopped journal compaction no longer loses your journal.** Compaction rewrote
   `journal.jsonl` in place, so a session-start hook or import that was killed partway
   through left the journal cut short: the handoff and every checkpoint after the stop
