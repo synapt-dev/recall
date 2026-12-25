@@ -4395,7 +4395,8 @@ def _catchup_archive_and_journal(
     A journal run per folder read each un-journaled session of the whole
     archive again for every folder, at every session start. When a copy
     fails, the folders copied before it are still journaled, and the error
-    goes on.
+    goes on. Ctrl-C or an exit during a copy stops at once, with no journal
+    run; the next catch-up journals what was copied.
     """
     from synapt.recall.archive import archive_transcripts
 
@@ -4403,6 +4404,18 @@ def _catchup_archive_and_journal(
     # Per name, the folder at which a run per folder first saw it, and the first
     # folder holding it, so the journal visits names in the order it did.
     first_seen: dict[str, tuple[int, Path]] = {}
+
+    def journal() -> None:
+        if not transcript_dirs:
+            return
+        # Journal from the archive (not source) — the archive has the full pre-/clear
+        # content, while the source may be truncated after /clear.
+        archived = {f.name for f in archive_dir.glob("*.jsonl")} if archive_dir.is_dir() else set()
+        _journal_unjournaled(project, [
+            archive_dir / name if name in archived else f  # Archive overrides source
+            for name, (_, f) in sorted(first_seen.items(), key=lambda item: (item[1][0], item[0]))
+        ])
+
     try:
         for n, transcript_dir in enumerate(transcript_dirs):
             # Archive transcripts (copies from Claude Code's dir to .synapt/recall/transcripts/)
@@ -4414,15 +4427,12 @@ def _catchup_archive_and_journal(
             if archive_dir.is_dir():
                 for f in sorted(archive_dir.glob("*.jsonl")):
                     first_seen.setdefault(f.name, (n, f))
-    finally:
-        if transcript_dirs:
-            # Journal from the archive (not source) — the archive has the full pre-/clear
-            # content, while the source may be truncated after /clear.
-            archived = {f.name for f in archive_dir.glob("*.jsonl")} if archive_dir.is_dir() else set()
-            _journal_unjournaled(project, [
-                archive_dir / name if name in archived else f  # Archive overrides source
-                for name, (_, f) in sorted(first_seen.items(), key=lambda item: (item[1][0], item[0]))
-            ])
+    except Exception:
+        # Not KeyboardInterrupt or SystemExit: those stop at once, and the next start
+        # journals what this one copied.
+        journal()
+        raise
+    journal()
 
 
 def _journal_unjournaled(project: Path, transcripts: list[Path]) -> None:

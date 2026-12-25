@@ -16,10 +16,13 @@ import argparse
 import collections
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from synapt.recall import archive
 from synapt.recall import cli
 from synapt.recall import journal
 from synapt.recall.archive import archive_transcripts
@@ -182,6 +185,64 @@ def test_a_failing_copy_still_journals_the_folders_before_it(project, tmp_path, 
         _catchup()
 
     assert ("sid-before", ["before.py"]) in _journaled()
+
+
+def _ctrl_c_at(monkeypatch, folder: Path) -> None:
+    """The copy of *folder* raises KeyboardInterrupt, as Ctrl-C there would; the others copy."""
+    real = archive.archive_transcripts
+
+    def copy(project, transcript_dir, *a, **k):
+        if transcript_dir == folder:
+            raise KeyboardInterrupt
+        return real(project, transcript_dir, *a, **k)
+
+    monkeypatch.setattr(archive, "archive_transcripts", copy)
+
+
+def test_ctrl_c_in_a_later_copy_goes_through_with_nothing_read_after_it(
+        project, tmp_path, monkeypatch, whole_reads):
+    """Ctrl-C while the third folder is copied, in the command session start spawns: it goes
+    through at once, and neither the journal nor any transcript is read after it."""
+    folders = _folders(project, tmp_path, monkeypatch, 3)
+    for i, folder in enumerate(folders):
+        _session(folder, f"s{i}", f"sid-{i}", (str(project / f"f{i}.py"),))
+    spawned = []
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **k: spawned.append(argv))
+    assert cli._spawn_session_start_catchup(project)
+    assert spawned[0][:2] == [sys.executable, "-m"]
+    monkeypatch.setattr(sys, "argv", spawned[0][2:])
+    _ctrl_c_at(monkeypatch, folders[2])
+    opened = []
+    real_ids = journal._read_all_session_ids
+    monkeypatch.setattr(journal, "_read_all_session_ids", lambda *a, **k: opened.append(a) or real_ids(*a, **k))
+
+    with pytest.raises(KeyboardInterrupt):
+        cli.main()
+
+    archived = sorted(f.name for f in project_archive_dir(project).glob("*.jsonl"))
+    assert archived == ["s0.jsonl", "s1.jsonl"]  # the two folders before it were copied
+    assert opened == []
+    assert dict(whole_reads) == {}
+    assert _journaled() == []
+
+
+def test_the_next_start_journals_what_a_stopped_one_copied(project, tmp_path, monkeypatch):
+    """Stopped by Ctrl-C after two folders were copied, the next start journals them, even
+    once their sources are gone and only the copies hold them."""
+    folders = _folders(project, tmp_path, monkeypatch, 3)
+    for i, folder in enumerate(folders):
+        _session(folder, f"s{i}", f"sid-{i}", (str(project / f"f{i}.py"),))
+    with monkeypatch.context() as stopped:
+        _ctrl_c_at(stopped, folders[2])
+        with pytest.raises(KeyboardInterrupt):
+            _catchup()
+    assert _journaled() == []
+    (folders[0] / "s0.jsonl").unlink()
+    (folders[1] / "s1.jsonl").unlink()
+
+    _catchup()
+
+    assert _journaled() == [("sid-0", ["f0.py"]), ("sid-1", ["f1.py"]), ("sid-2", ["f2.py"])]
 
 
 def test_no_transcript_folder_reads_no_journal(project, monkeypatch):
