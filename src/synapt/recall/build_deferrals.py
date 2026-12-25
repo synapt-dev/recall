@@ -82,8 +82,10 @@ def _append(data_dir: Path, row: dict) -> None:
             os.chmod(path, _FILE_MODE)
         except OSError:
             pass
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row) + "\n")
+        from synapt.recall._filelock import lock_exclusive, write_line
+        with open(path, "a+", encoding="utf-8") as fh:
+            lock_exclusive(fh)
+            write_line(fh, json.dumps(row))
         lines = path.read_text(encoding="utf-8").splitlines()
         if len(lines) > _KEEP_LINES:
             kept = lines[-_KEEP_LINES:]

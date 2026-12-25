@@ -8,10 +8,13 @@ Three operations:
 - lock_exclusive(f): Block until exclusive lock acquired on file object
 - lock_exclusive_nb(fd): Non-blocking exclusive lock on file descriptor (int)
 - unlock(f_or_fd): Release lock on file object or file descriptor
+
+And write_line(f, text): append one line to a file the caller holds locked.
 """
 
 from __future__ import annotations
 
+import os
 import sys
 
 if sys.platform == "win32":
@@ -78,3 +81,27 @@ else:
         """Release a lock on a file object or file descriptor."""
         fd = f_or_fd if isinstance(f_or_fd, int) else f_or_fd.fileno()
         fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def write_line(f, text: str) -> None:
+    """Append *text* and a newline to *f*, ending a cut last line first.
+
+    A full disk or a killed writer can leave the last line without its
+    newline; a line written straight after it would join it, and no reader
+    could parse either. So when the file's last byte is not a newline, write
+    one first.
+
+    *f* must be open "a+" and locked by the caller: "a" keeps every write at
+    the end, "+" lets the last byte be read on this same handle, under the
+    lock (a second handle could miss a writer, and on Windows may not read
+    a locked file at all).
+    """
+    f.flush()
+    fd = f.fileno()
+    end = os.lseek(fd, 0, os.SEEK_END)
+    if end:
+        os.lseek(fd, end - 1, os.SEEK_SET)
+        if os.read(fd, 1) != b"\n":
+            f.write("\n")
+    f.write(text + "\n")
+    f.flush()

@@ -386,9 +386,9 @@ def append_entry(
             )
     path = path or _journal_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _open_locked(path, "a") as f:
-        f.write(json.dumps(entry.to_dict()) + "\n")
-        f.flush()
+    from synapt.recall._filelock import write_line
+    with _open_locked(path, "a+") as f:
+        write_line(f, json.dumps(entry.to_dict()))
         # lock released on close
     return path
 
