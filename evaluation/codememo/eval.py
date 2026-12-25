@@ -78,13 +78,6 @@ HF_DATASET_ID = "laynepro/codememo-benchmark"
 _SMALL_SAMPLE_THRESHOLD = 10
 _NEAR_CEILING_J_SCORE = 95.0
 _RECALL_REASONING_GAP_THRESHOLD = 20.0
-_NEGATIVE_EVIDENCE_RE = re.compile(
-    r"\b("
-    r"never|no |none|not |did not|didn't|was not|wasn't|were not|weren't|"
-    r"not implemented|not added|not called|not used|no evidence|no such"
-    r")\b",
-    re.IGNORECASE,
-)
 
 
 def _resolve_data_dir() -> Path:
@@ -682,31 +675,25 @@ def judge_reply(
     return read_label(text), text
 
 
-def _is_negative_evidence_question(question: str, gold_answer: str) -> bool:
-    """Return True when a question explicitly tests absence/negative evidence."""
-    text = f"{question}\n{gold_answer}"
-    return bool(_NEGATIVE_EVIDENCE_RE.search(text))
-
-
 def _apply_recall_gate(
     *,
     j_score: int,
     recall_at_k: float | None,
-    question: str,
-    gold_answer: str,
+    evidence: list[dict],
 ) -> int:
     """Cap judged wins that were produced with zero retrieved evidence.
 
     ``None`` means that the evidence could not be looked for; the judge's mark stands.
 
-    Exception: questions that explicitly test negative evidence ("never",
-    "not implemented", etc.) are allowed to pass without retrieved support.
+    Exception: a question that cites no evidence turn (its right answer is that
+    it was never said) has nothing to find, so the judge's mark stands. Words
+    such as "not" or "never" in the answer do not make that kind.
     """
     if j_score != 1:
         return j_score
     if recall_at_k is None or recall_at_k > 0.0:
         return j_score
-    if _is_negative_evidence_question(question, gold_answer):
+    if not evidence:
         return j_score
     return 0
 
@@ -1269,6 +1256,12 @@ def run_evaluation(
                     category_recall[category].append(row["retrieval_recall"])
                     total_retrieve_time += row["retrieve_time_ms"] / 1000
                     if not retrieval_only:
+                        # The row may hold a point given by an older rule; today's rule asks no model.
+                        row["j_score"] = _apply_recall_gate(
+                            j_score=row["raw_j_score"],
+                            recall_at_k=row["retrieval_recall"],
+                            evidence=evidence,
+                        )
                         category_scores[category].append(row["j_score"])
                         category_f1[category].append(row["f1"])
                         total_generate_time += row["generate_time_ms"] / 1000
@@ -1329,8 +1322,7 @@ def run_evaluation(
                     j_score = _apply_recall_gate(
                         j_score=raw_j_score,
                         recall_at_k=recall_at_k,
-                        question=question,
-                        gold_answer=gold,
+                        evidence=evidence,
                     )
                     category_scores[category].append(j_score)
                     result_entry.update({
