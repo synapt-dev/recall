@@ -418,6 +418,21 @@ CREATE TABLE IF NOT EXISTS access_move_stats (
 );"""
 
 _ACCESS_TABLES = ("access_log", "access_stats", "access_log_archive")
+
+# Two parts of one archive day meet on a second roll-up or a move: the counts
+# add, the average is weighted by count, and the query lists join. A list
+# that is not JSON counts as no list, so it never stops a store from opening.
+_ARCHIVE_DAY_JOIN = (
+    "ON CONFLICT(item_type, item_id, date) DO UPDATE SET "
+    "avg_score = (avg_score * access_count + excluded.avg_score * "
+    "excluded.access_count) / MAX(1, access_count + excluded.access_count), "
+    "access_count = access_count + excluded.access_count, "
+    "queries = (SELECT JSON_GROUP_ARRAY(DISTINCT value) FROM ("
+    "SELECT value FROM JSON_EACH(CASE WHEN JSON_VALID(access_log_archive.queries) "
+    "THEN access_log_archive.queries ELSE '[]' END) UNION ALL "
+    "SELECT value FROM JSON_EACH(CASE WHEN JSON_VALID(excluded.queries) "
+    "THEN excluded.queries ELSE '[]' END)))"
+)
 _STATS_COUNTS = ("access_count", "explicit_count", "weighted_count")
 _TIER_RANK = {"raw": 0, "clustered": 1, "summarized": 2, "promoted": 3, "knowledge": 4}
 
@@ -1203,11 +1218,7 @@ class RecallDB:
         for r in archive:
             acc.execute(
                 "INSERT INTO access_log_archive (item_type, item_id, date, access_count, "
-                "avg_score, queries) VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(item_type, item_id, date) DO UPDATE SET "
-                "avg_score = (avg_score * access_count + excluded.avg_score * "
-                "excluded.access_count) / MAX(1, access_count + excluded.access_count), "
-                "access_count = access_count + excluded.access_count",
+                "avg_score, queries) VALUES (?, ?, ?, ?, ?, ?) " + _ARCHIVE_DAY_JOIN,
                 (r["item_type"], r["item_id"], r["date"], r["access_count"],
                  r["avg_score"], r["queries"]),
             )
@@ -5343,23 +5354,23 @@ class RecallDB:
         if count == 0:
             return 0
 
-        # Roll up into daily aggregates
-        self._access.execute(
-            "INSERT OR REPLACE INTO access_log_archive "
-            "(item_type, item_id, date, access_count, avg_score, queries) "
-            "SELECT item_type, item_id, DATE(created_at), COUNT(*), "
-            "       AVG(score), JSON_GROUP_ARRAY(DISTINCT query) "
-            "FROM access_log "
-            "WHERE DATE(created_at) < ? "
-            "GROUP BY item_type, item_id, DATE(created_at)",
-            (cutoff,),
-        )
-        # Delete compacted entries
-        self._access.execute(
-            "DELETE FROM access_log WHERE DATE(created_at) < ?",
-            (cutoff,),
-        )
-        self._access.commit()
+        # Roll up into daily aggregates, added to any earlier roll-up of the
+        # same day, and delete the rolled-up entries in the same transaction
+        with self._access:
+            self._access.execute(
+                "INSERT INTO access_log_archive "
+                "(item_type, item_id, date, access_count, avg_score, queries) "
+                "SELECT item_type, item_id, DATE(created_at), COUNT(*), "
+                "       AVG(score), JSON_GROUP_ARRAY(DISTINCT query) "
+                "FROM access_log "
+                "WHERE DATE(created_at) < ? "
+                "GROUP BY item_type, item_id, DATE(created_at) " + _ARCHIVE_DAY_JOIN,
+                (cutoff,),
+            )
+            self._access.execute(
+                "DELETE FROM access_log WHERE DATE(created_at) < ?",
+                (cutoff,),
+            )
         return count
 
     def decay_distribution(self) -> dict[str, int]:

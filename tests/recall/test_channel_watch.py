@@ -64,13 +64,44 @@ class Box:
         return Watcher(self, agent, argv)
 
 
+def _default_sigint() -> None:
+    # A suite run as a shell's background job inherits SIGINT ignored; the watcher
+    # must still see SIGINT the way a terminal user's Ctrl-C delivers it.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
+# Every watcher a row starts, so the _end_watchers fixture can end it by its handle.
+_STARTED: list[subprocess.Popen] = []
+
+
+def _end_all(grace: float = 2.0) -> None:
+    while _STARTED:
+        proc = _STARTED.pop()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(grace)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+@pytest.fixture(autouse=True)
+def _end_watchers():
+    """End every watcher a row started, even when the row failed before stop()."""
+    yield
+    _end_all()
+
+
 class Watcher:
     def __init__(self, box: Box, agent: str, argv: tuple[str, ...]):
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "synapt.recall.cli", "channel", "watch", *argv],
             cwd=box.project, env=_env(box.home, agent, box.store),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            preexec_fn=_default_sigint if os.name == "posix" else None,
         )
+        _STARTED.append(self.proc)
         self.out: queue.Queue[str] = queue.Queue()
         self.err: list[str] = []
         self.ready = threading.Event()
@@ -139,6 +170,30 @@ def test_post_from_another_process_shows_within_one_second(box, sig):
     w.expect("from [b]: hi", within=1.0 + 3.0)  # 1 s of watch, plus the poster's startup
     w.quiet()
     _clean_exit(w, sig)
+
+
+@POSIX_SIGNALS
+def test_watcher_ends_on_sigint_when_the_suite_ignores_it(box):
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        w = box.watch("a", "dev")
+    finally:
+        signal.signal(signal.SIGINT, old)
+    box.post("b", "hi")
+    w.expect("from [b]: hi", within=1.0 + 3.0)  # the watch loop is running
+    _clean_exit(w, signal.SIGINT)
+
+
+@POSIX_SIGNALS
+def test_a_watcher_that_will_not_stop_is_killed_by_pid(box):
+    w = box.watch("a", "dev")
+    box.post("b", "hi")
+    w.expect("from [b]: hi", within=1.0 + 3.0)  # its SIGTERM handler is set by now
+    pid = w.proc.pid
+    os.kill(pid, signal.SIGSTOP)  # a stopped process holds a handled SIGTERM until killed
+    _end_all(grace=0.5)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
 
 
 def test_post_appears_within_one_second_of_landing(box):

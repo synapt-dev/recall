@@ -19,6 +19,14 @@ All notable changes to synapt are documented here.
   says in one line when there are any. The clean-up at the end of `synapt recall
   consolidate` follows the same rule; the check consolidate makes on each new fact is
   unchanged.
+- **Old search history keeps every search of a day.** Searches older than 90 days are
+  rolled up into one line per result per day. When a day was rolled up a second time
+  (a search of that day recorded late, as an older version can), the second roll-up
+  replaced the first: the count fell to the late searches alone and the earlier queries
+  were gone. Moving history out of an older store kept the count but dropped the queries
+  it brought. Both now add the counts, weight the average score by them, and keep each
+  query of the day once. A roll-up that is stopped partway leaves the log as it was.
+  History already lost this way does not come back.
 - **A stopped journal compaction no longer loses your journal.** Compaction rewrote
   `journal.jsonl` in place, so a session-start hook or import that was killed partway
   through left the journal cut short: the handoff and every checkpoint after the stop
