@@ -233,6 +233,10 @@ All notable changes to synapt are documented here.
   save that landed between their read and their replace was dropped without a word. Now
   each holds the lock a save takes, on the file itself, from its read to its replace, and
   a save that waited writes to the new file.
+- **A line cut inside a letter no longer hides every correction.** Corrections and messages
+  from another workspace are saved with their letters as written; a save cut short inside a
+  letter of more than one byte made the whole file unreadable, new saves too. Now that line
+  alone is skipped, as other damaged lines are, and the bytes on disk are left as they were.
 - **A build brings back saved facts that the index lacks.** Facts are kept in
   `knowledge.jsonl` and in the index. When the index was lost, moved aside or missed a
   write, search did not find those facts, most builds did not put them back, and nothing
