@@ -68,6 +68,8 @@ class QueryFreshnessResult:
     cut_short: bool = False
     reason: str = ""
     packed_segments: int = 0
+    # A rewrite was met and none of the new text is written yet: the old rows still answer search.
+    earlier_text_answers: bool = False
 
 
 def _source_key(source: CallerTranscript) -> str:
@@ -150,6 +152,43 @@ def _prefix_digest(path: Path, end: int):  # noqa: ANN201
             digest.update(block)
             remaining -= len(block)
     return digest
+
+
+def _replace_with_nothing(
+    db, source: CallerTranscript, key: str, *,  # noqa: ANN001
+    size: int,
+    mtime_ns: int,
+    now: datetime,
+    suppresses_base: bool,
+    retire_other_generations: bool,
+) -> None:
+    """A rewritten source with no first slice to give: its old rows go, and a cursor at byte 0 comes, in one write.
+
+    Run under the build lock. An empty file, a lone record with no line end, a record too big for the cap or a
+    malformed one would otherwise keep the text the file no longer holds searchable for good.
+    """
+    stamp = now.astimezone(timezone.utc).isoformat()
+    db.replace_query_tail(
+        source_key=key,
+        session_id=source.session_id,
+        rewind_offset=0,
+        chunks=[],
+        cursor={
+            "transcript_path": str(source.path),
+            "observed_complete_offset": 0,
+            "rewind_offset": 0,
+            "rewind_turn_index": 0,
+            "source_size": size,
+            "source_mtime_ns": mtime_ns,
+            "observed_prefix_sha256": hashlib.sha256().hexdigest(),
+            "suppresses_base": suppresses_base,
+            "turn_numbers_proven": True,
+            "latest_projected_timestamp": "",
+            "last_attempt_at": stamp,
+            "last_success_at": stamp,
+        },
+        retire_other_generations=retire_other_generations,
+    )
 
 
 def _parse_slice(
@@ -440,8 +479,10 @@ def refresh_current_session(
             and prior_session_cursor["source_key"] != key
         )
         if source_replaced:
-            db.clear_query_tail_session(source.session_id)
+            # Nothing is cleared here: the first write below replaces every old row of the session in the same
+            # transaction as its cursor, so a stop before it keeps the older text searchable.
             cursor = None
+            prefix_digest = None
             observed = 0
             rewind = 0
             rewind_turn = 0
@@ -474,33 +515,18 @@ def refresh_current_session(
                 index_changed = True
         # A step that goes on from an unproven cursor keeps it unproven; only a read from byte 0 proves the numbers.
         numbers_proven = not observed or bool(starting_extent.get("turn_numbers_proven"))
-        if (
-            live_size == 0
-            and base_requires_suppression
-            and not suppresses_base
+        if live_size == 0 and (
+            (base_requires_suppression and not suppresses_base) or source_replaced
         ):
-            stamp = now.astimezone(timezone.utc).isoformat()
-            db.replace_query_tail(
-                source_key=key,
-                session_id=source.session_id,
-                rewind_offset=0,
-                chunks=[],
-                cursor={
-                    "transcript_path": str(source.path),
-                    "observed_complete_offset": 0,
-                    "rewind_offset": 0,
-                    "rewind_turn_index": 0,
-                    "source_size": 0,
-                    "source_mtime_ns": source_stat.st_mtime_ns,
-                    "observed_prefix_sha256": prefix_digest.hexdigest(),
-                    "suppresses_base": True,
-                    "turn_numbers_proven": True,
-                    "latest_projected_timestamp": "",
-                    "last_attempt_at": stamp,
-                    "last_success_at": stamp,
-                },
+            _replace_with_nothing(
+                db, source, key,
+                size=0,
+                mtime_ns=source_stat.st_mtime_ns,
+                now=now,
+                suppresses_base=base_requires_suppression,
+                retire_other_generations=source_replaced,
             )
-            suppresses_base = True
+            suppresses_base = base_requires_suppression
             index_changed = True
 
         if observed >= live_size:
@@ -564,20 +590,45 @@ def refresh_current_session(
                 observed + allowance,
                 hard_end,
             )
+            # The first write after a replacement also takes away every older generation of this session.
+            replaces_old = source_replaced and not indexed_bytes
             if end <= observed:
                 reason = (
                     "record_exceeds_byte_cap"
                     if hard_end < live_size
                     else "incomplete_record"
                 )
+                if replaces_old:
+                    _replace_with_nothing(
+                        db, source, key,
+                        size=live_size,
+                        mtime_ns=source_stat.st_mtime_ns,
+                        now=now,
+                        suppresses_base=False,
+                        retire_other_generations=True,
+                    )
+                    index_changed = True
                 break
 
-            chunks = _parse_slice(
-                source,
-                start=rewind,
-                end=end,
-                turn_index=rewind_turn,
-            )
+            try:
+                chunks = _parse_slice(
+                    source,
+                    start=rewind,
+                    end=end,
+                    turn_index=rewind_turn,
+                )
+            except ValueError:
+                if replaces_old:
+                    _replace_with_nothing(
+                        db, source, key,
+                        size=live_size,
+                        mtime_ns=source_stat.st_mtime_ns,
+                        now=now,
+                        suppresses_base=False,
+                        retire_other_generations=True,
+                    )
+                    index_changed = True
+                raise
             names.settle(chunks)
             next_rewind = chunks[-1].byte_offset if chunks else end
             next_turn = _first_part_turn(chunks, next_rewind, rewind_turn)
@@ -611,6 +662,7 @@ def refresh_current_session(
                     "last_attempt_at": stamp,
                     "last_success_at": stamp,
                 },
+                retire_other_generations=replaces_old,
             )
             indexed_bytes += end - observed
             indexed_chunks += len(chunks)
@@ -761,11 +813,15 @@ def index_oversize_source(
         observed = int(starting_extent.get("observed_complete_offset", 0))
         rewind = int(starting_extent.get("rewind_offset", 0))
         rewind_turn = int(starting_extent.get("rewind_turn_index", 0))
-        if cursor is not None and not cursor_proven:
+        rewritten = cursor is not None and not cursor_proven
+        if rewritten:
             # Source was rewritten under us: the offset this cursor claims
             # no longer describes this file's bytes. Restart at zero rather
-            # than resume against content that has moved.
-            db.clear_query_tail(key)
+            # than resume against content that has moved. Nothing is cleared
+            # here: the first write under the lock, from rewind 0, replaces
+            # every old row of this key in one transaction with its cursor,
+            # so a call stopped before it keeps the older text searchable.
+            prefix_digest = None
             observed = 0
             rewind = 0
             rewind_turn = 0
@@ -773,6 +829,46 @@ def index_oversize_source(
 
         if prefix_digest is None and not observed:
             prefix_digest = hashlib.sha256()
+
+        if rewritten and live_size == 0:
+            # Cut to nothing: no slice will ever come, so the old rows go now, under the lock.
+            lock_fd = _acquire_build_lock(index_dir.parent, timeout=0)
+            if lock_fd is None:
+                return QueryFreshnessResult(
+                    state=QueryFreshnessState.BUSY,
+                    session_id=source.session_id,
+                    source_path=source.path,
+                    source_key=key,
+                    observed_complete_offset=0,
+                    live_bytes=live_size,
+                    remaining_bytes=0,
+                    wall_seconds=time.monotonic() - started,
+                    cut_short=True,
+                    reason="build_lock",
+                    earlier_text_answers=True,
+                )
+            try:
+                _replace_with_nothing(
+                    db, source, key,
+                    size=0,
+                    mtime_ns=source_stat.st_mtime_ns,
+                    now=now,
+                    suppresses_base=False,
+                    retire_other_generations=False,
+                )
+            finally:
+                _release_build_lock(lock_fd)
+            return QueryFreshnessResult(
+                state=QueryFreshnessState.REFRESHED,
+                session_id=source.session_id,
+                source_path=source.path,
+                source_key=key,
+                observed_complete_offset=0,
+                live_bytes=live_size,
+                index_changed=True,
+                remaining_bytes=0,
+                wall_seconds=time.monotonic() - started,
+            )
 
         index_changed = False
         healed = None
@@ -869,16 +965,40 @@ def index_oversize_source(
                             if hard_end < live_size
                             else "incomplete_record"
                         )
+                        if rewritten:
+                            # The new bytes give no first slice: the old rows still go, under this lock.
+                            _replace_with_nothing(
+                                db, source, key,
+                                size=live_size,
+                                mtime_ns=source_stat.st_mtime_ns,
+                                now=now,
+                                suppresses_base=False,
+                                retire_other_generations=False,
+                            )
+                            index_changed = True
                     else:
                         reason = "byte_cap"
                     break
 
-                chunks = _parse_slice(
-                    source,
-                    start=rewind,
-                    end=end,
-                    turn_index=rewind_turn,
-                )
+                try:
+                    chunks = _parse_slice(
+                        source,
+                        start=rewind,
+                        end=end,
+                        turn_index=rewind_turn,
+                    )
+                except ValueError:
+                    if rewritten and indexed_bytes == 0:
+                        _replace_with_nothing(
+                            db, source, key,
+                            size=live_size,
+                            mtime_ns=source_stat.st_mtime_ns,
+                            now=now,
+                            suppresses_base=False,
+                            retire_other_generations=False,
+                        )
+                        index_changed = True
+                    raise
                 names.settle(chunks)
                 next_rewind = chunks[-1].byte_offset if chunks else end
                 next_turn = _first_part_turn(chunks, next_rewind, rewind_turn)
@@ -953,6 +1073,7 @@ def index_oversize_source(
                 wall_seconds=time.monotonic() - started,
                 cut_short=True,
                 reason=reason,
+                earlier_text_answers=rewritten,
             )
         return QueryFreshnessResult(
             state=(
@@ -1164,4 +1285,9 @@ def format_query_freshness(
         parts.append(f"packed={result.packed_segments} segments")
     if result.reason:
         parts.append(f"reason={result.reason}")
+    if result.earlier_text_answers:
+        parts.append(
+            "(the file was rewritten: indexed_through=0 of the new text, "
+            "and search still answers from the earlier text)"
+        )
     return " ".join(parts)

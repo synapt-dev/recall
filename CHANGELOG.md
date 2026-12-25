@@ -16,6 +16,17 @@ All notable changes to synapt are documented here.
   split, which is what the usual build makes, is read as before: about 22 seconds at
   30,000 chunks (320 MB) with the cache empty, before and after. A much larger store was
   not measured.
+- **A transcript written over again stays searchable until its new text is in.** When a
+  large transcript or the current session's file was rewritten, its old rows were taken
+  out of search first and the new text was read after. If another build held the lock,
+  the time ran out or the process was stopped in between, search found nothing of that
+  session until a later catch-up. Now the old rows stay until the first part of the new
+  text replaces them, in one write; until then search answers from the older text. A
+  rewritten file that gives nothing to read (empty, one line with no end, a line too big
+  or a broken first line) still loses its old rows, by a write of its own. When a large
+  transcript's catch-up meets a rewrite but finds the lock held, its freshness line now
+  says that none of the new text is indexed yet and that search still answers from the
+  earlier text.
 - **A search keeps its answer when the source results cannot be counted.** When a search
   matched a memory file (such as a Claude Code `memory/` folder), it needed tiktoken and its
   o200k file to cut that part to size. Without tiktoken (a plain `pip install synapt`), or
