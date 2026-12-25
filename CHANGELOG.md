@@ -50,6 +50,17 @@ All notable changes to synapt are documented here.
   Each of these writes now takes the file's lock, ends a cut line first, then adds its
   own line. A damaged line in the transcript pack index now stops with the file and line
   named; the packed sessions are not touched.
+- **One damaged line in the saved facts no longer stops saving.** A line of
+  `knowledge.jsonl` that was not UTF-8 made every save, list, update, compact and merge
+  import fail; a line that was not a fact was deleted the next time the file was
+  compacted or merged. Now such a line is passed over, recall warns once how many lines
+  it could not read, and every rewrite of the file keeps them as they were. Importing the
+  same archive twice adds its unreadable lines once.
+- **A fact saved while the saved facts are tidied is no longer lost.** Compact, the dedup
+  pass and a merge import rewrote `knowledge.jsonl` under a lock on another file, so a
+  save that landed between their read and their replace was dropped without a word. Now
+  each holds the lock a save takes, on the file itself, from its read to its replace, and
+  a save that waited writes to the new file.
 - **A build brings back saved facts that the index lacks.** Facts are kept in
   `knowledge.jsonl` and in the index. When the index was lost, moved aside or missed a
   write, search did not find those facts, most builds did not put them back, and nothing
