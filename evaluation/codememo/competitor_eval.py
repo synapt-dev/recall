@@ -201,6 +201,7 @@ class Mem0SUT:
         self.embedding_model = embedding_model
         self.embedding_dims = embedding_dims
         self.infer = infer
+        self.returns_transcript = not infer  # with infer it stores rewritten facts: there is no turn to look for
         self._memory = None
         self._user_id = "codememo_eval"
         self._work_dir: Path | None = None
@@ -341,6 +342,8 @@ class MemobaseSUT:
         MEMOBASE_URL: Server URL (default: http://localhost:8019)
         MEMOBASE_API_KEY: API key / access token for the server
     """
+
+    returns_transcript = False  # it stores rewritten facts: there is no turn to look for
 
     def __init__(self):
         self._client = None

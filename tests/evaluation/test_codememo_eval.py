@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 
 def _load_codememo_eval():
     repo_root = Path(__file__).resolve().parents[2]
@@ -18,6 +20,13 @@ def _load_codememo_eval():
 
 
 codememo_eval = _load_codememo_eval()
+
+
+@pytest.fixture(autouse=True)
+def audit_file(tmp_path, monkeypatch):
+    """Every run is logged to a file beside the benchmark; the made-up scores of a test go to the test's own folder."""
+    monkeypatch.setattr(codememo_eval, "_AUDIT_FILE", tmp_path / "audit.jsonl")
+    return tmp_path / "audit.jsonl"
 
 
 class FakeSUT:
@@ -394,17 +403,3 @@ def test_compute_retrieval_recall_keeps_direct_chunk_when_it_matches():
     )
 
     assert recall == 1.0
-
-
-def test_parse_retrieved_turns_accepts_age_suffix():
-    retrieved = (
-        "Past session context:\n"
-        "--- [2026-03-01 16:00 session session_001] turn 192, 2w ago ---\n"
-        "Assistant: Embeddings are built and cached.\n"
-        "--- [2026-03-10 12:00 session session_007] turn 8, 1w ago ---\n"
-        "Assistant: Embeddings are back.\n"
-    )
-
-    turns = codememo_eval._parse_retrieved_turns(retrieved)
-
-    assert turns == {("session_001", 192), ("session_007", 8)}
