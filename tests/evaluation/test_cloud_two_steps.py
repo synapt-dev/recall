@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -202,6 +202,7 @@ def cloud(tmp_path, monkeypatch):
     spec.loader.exec_module(script)
     monkeypatch.setattr(script, "RESULTS_DIR", str(tmp_path / "results"))
     monkeypatch.setattr(script, "CODE_DIR", str(REPO), raising=False)
+    monkeypatch.setattr(script, "LOCOMO_DATA", tmp_path / "evaluation" / "dataset" / "locomo10.json", raising=False)
     state.script, state.popen = script, real_popen
     yield state
     for name in set(os.environ) - set(before):
@@ -499,3 +500,300 @@ def test_sessions_that_were_not_enriched_are_counted(cloud, tmp_path, capsys):
     assert enriched_work.write_mark(tmp_path, {"demo": tmp_path / "part"}, "m")
     enriched_work.say_what_was_made(tmp_path)
     assert "demo: 1 of 3 sessions enriched, 1 notes" in capsys.readouterr().out
+
+
+ONE_STEP = {"codememo": "cm_full", "locomo": "lm_full"}
+
+
+def _one_step(cloud, bench: str) -> dict:
+    env = {"SYNAPT_CODE_REF": os.environ["SYNAPT_CODE_REF"]}
+    return cloud.script.run_ablation(ONE_STEP[bench], "one step", env, [], bench)
+
+
+@contextmanager
+def _judge_named(cloud, bench: str, model: str):
+    """A copy of the settings file in the test's own folder names another judge; the repository's is not written."""
+    from evaluation import enriched_work
+
+    settings = json.loads(enriched_work.SETTINGS.read_text())
+    settings[bench]["judge_model"] = model
+    copy = cloud.root / "settings" / "eval_config.json"
+    copy.parent.mkdir()
+    copy.write_text(json.dumps(settings))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(enriched_work, "SETTINGS", copy)
+        yield
+
+
+# 16
+@BOTH
+def test_a_run_in_one_step_of_another_code_version_is_judged_anew(cloud, bench, monkeypatch):
+    assert _one_step(cloud, bench)["j_score_overall"] == 100.0
+    monkeypatch.setenv("SYNAPT_CODE_REF", "v2")
+    cloud.mark = "WRONG"
+    cloud.calls.clear()
+    assert _one_step(cloud, bench)["j_score_overall"] == 0.0
+    assert len(_asked(cloud, "judge")) == 2  # one answer, one mark
+
+
+# 17
+@BOTH
+def test_a_run_in_one_step_with_another_judge_is_judged_anew(cloud, bench):
+    _one_step(cloud, bench)
+    cloud.calls.clear()
+    with _judge_named(cloud, bench, "stand-in-judge-b"):
+        _one_step(cloud, bench)
+    assert len(_asked(cloud, "judge")) == 2
+    judged = cloud.root / "results" / ONE_STEP[bench] / "judged"
+    assert any("stand-in-judge-b" in folder.name for folder in judged.iterdir())
+
+
+# 18
+@BOTH
+def test_a_score_in_the_old_place_is_kept_and_not_given_back(cloud, bench, capsys):
+    old = cloud.root / "results" / ONE_STEP[bench] / f"{bench}_summary.json"
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps({"questions_evaluated": 2, "j_score_overall": 100.0}))
+    before = old.read_bytes()
+    cloud.mark = "WRONG"
+    assert _one_step(cloud, bench)["j_score_overall"] == 0.0
+    assert old.read_bytes() == before
+    assert f"OLD LAYOUT kept, not reused: {old} (J=100.0)" in capsys.readouterr().out
+
+
+# 19
+@BOTH
+def test_the_judge_named_in_the_settings_is_the_one_asked(cloud, bench, monkeypatch):
+    openai, asked = sys.modules["openai"], []
+    make = openai.OpenAI
+
+    def logging_client(*args, **kwargs):
+        client = make()
+        create = client.chat.completions.create
+
+        def logged(**kw):
+            asked.append(("judge" if "label" in kw["messages"][-1]["content"] else "answer", kw.get("model")))
+            return create(**kw)
+        client.chat.completions.create = logged
+        return client
+
+    monkeypatch.setattr(openai, "OpenAI", logging_client)
+    with _judge_named(cloud, bench, "stand-in-judge-b"):
+        result = _one_step(cloud, bench)
+    assert {model for kind, model in asked if kind == "judge"} == {"stand-in-judge-b"}
+    if bench == "locomo":  # the answers stay with the model of the published method
+        assert {model for kind, model in asked if kind == "answer"} == {"gpt-4o-mini"}
+        assert result["judge_model"] == "stand-in-judge-b"
+
+
+# 20
+def test_the_judge_named_in_the_settings_is_asked_in_a_batch(cloud):
+    from evaluation import locomo_eval
+
+    with _judge_named(cloud, "locomo", "stand-in-judge-b"):
+        judge = locomo_eval._build_batch_request("judge_0", "prompt", max_tokens=100)
+        answer = locomo_eval._build_batch_request("gen_0", "prompt", max_tokens=100)
+    assert judge["body"]["model"] == "stand-in-judge-b"
+    assert answer["body"]["model"] == "gpt-4o-mini"
+
+
+def _stopped_batch(tmp_path: Path, state: dict) -> Path:
+    """The folder of a batch run that stopped after its answers came back."""
+    out = tmp_path / "batch"
+    out.mkdir()
+    (out / "batch_retrieval.json").write_text(json.dumps([{
+        "idx": 0, "conv_idx": 0, "question": "What is the retry limit?", "gold_answer": "seven", "category": 1,
+        "category_name": "one", "context_length": 9, "retrieval_recall": 1.0,
+    }]))
+    answers = {"generate_batch_ids": ["g"], "generate_answers": {"gen_0": "seven"}}
+    (out / "batch_state.json").write_text(json.dumps({**answers, **state}))
+    return out
+
+
+# 20b
+@pytest.mark.parametrize("kept", ["stand-in-judge-a", None])
+def test_a_resumed_batch_names_the_judge_that_was_asked(cloud, tmp_path, capsys, kept):
+    from evaluation import locomo_eval
+
+    state = {"judge_batch_ids": ["j"], "judge_results": {"judge_0": '{"label": "CORRECT"}'}}
+    if kept:  # a state file from before the name was kept has none; that judge was always gpt-4o-mini
+        state["judge_model"] = kept
+    out = _stopped_batch(tmp_path, state)
+    with _judge_named(cloud, "locomo", "stand-in-judge-b"):
+        summary = locomo_eval.run_batch_evaluation(cloud.root / "unused.json", output_path=out)
+    asked = kept or "gpt-4o-mini"
+    assert summary["judge_model"] == asked and summary["j_score_overall"] == 100.0
+    assert f"Reusing the judging batch of {asked}; eval_config.json now names stand-in-judge-b." in capsys.readouterr().out
+
+
+# 20c
+def test_a_judging_batch_keeps_the_name_of_its_judge(cloud, tmp_path, monkeypatch):
+    from evaluation import locomo_eval
+
+    out = _stopped_batch(tmp_path, {})
+    monkeypatch.setattr(locomo_eval, "_submit_batch_sharded", lambda *args: ["j"])
+    monkeypatch.setattr(locomo_eval, "_poll_batch_sharded", lambda *args: [SimpleNamespace(status="failed")])
+    with _judge_named(cloud, "locomo", "stand-in-judge-b"):
+        assert locomo_eval.run_batch_evaluation(cloud.root / "unused.json", output_path=out) == {}
+    state = json.loads((out / "batch_state.json").read_text())
+    assert (state["judge_batch_ids"], state["judge_model"]) == (["j"], "stand-in-judge-b")
+
+
+# 21
+@pytest.mark.parametrize("left_by", ["no mark", "another code version", "this run"])
+def test_a_part_that_is_removed_is_named(cloud, tmp_path, capsys, left_by):
+    from evaluation import enriched_work
+
+    part = tmp_path / "conv_00"
+    part.mkdir()
+    (part / "notes.jsonl").write_text("{}\n")
+    if left_by != "no mark":
+        ref = "abc1234" if left_by == "this run" else "v0"
+        (part / enriched_work.PART_MARK).write_text(json.dumps({"enrich_model": "m", "code_ref": ref}))
+    enriched_work.clear_unfinished_part(part, "m")
+    out = capsys.readouterr().out
+    if left_by == "this run":
+        assert part.exists() and "Removed" not in out
+    else:
+        assert not part.exists()
+        said = [line for line in out.splitlines() if line.startswith(f"Removed {part}: ")]
+        assert len(said) == 1
+        line = said[0]
+        assert "not finished by m at abc1234" in line
+        assert ("its mark: none" in line) if left_by == "no mark" else ('"v0"' in line)
+
+
+# 22
+def test_a_tree_with_a_file_git_does_not_know_is_refused_before_anything_is_paid(cloud, tmp_path, monkeypatch):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    git = ["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (tree / "a.txt").write_text("a\n")
+    subprocess.run([*git, "add", "a.txt"], check=True)
+    subprocess.run([*git, "commit", "-qm", "a"], check=True)
+    (tree / "new.txt").write_text("not added\n")
+    monkeypatch.setattr(cloud.script, "REPO_ROOT", tree)
+    with pytest.raises(SystemExit, match="commit first"):
+        cloud.script.main("cm_full")
+    assert not cloud.calls
+    (tree / "new.txt").unlink()
+    cloud.script.main("cm_full")  # the same tree, clean, runs
+    assert _asked(cloud, "judge")
+
+
+# 24
+def test_without_git_the_run_is_refused_before_anything_is_paid(cloud, tmp_path, monkeypatch):
+    nowhere = tmp_path / "no-programs"
+    nowhere.mkdir()
+    monkeypatch.setenv("PATH", str(nowhere))
+    with pytest.raises(SystemExit, match="unknown: commit first"):
+        cloud.script.main("cm_full")
+    assert not cloud.calls
+    assert not (cloud.root / "results").exists()
+
+
+# 24b
+def test_a_tree_whose_state_git_cannot_tell_is_refused_before_anything_is_paid(cloud, tmp_path, monkeypatch):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    git = ["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "a"], check=True)
+    (tree / ".git" / "index").write_bytes(b"not an index")  # rev-parse still answers; status fails
+    monkeypatch.setattr(cloud.script, "REPO_ROOT", tree)
+    with pytest.raises(SystemExit, match="unknown: commit first"):
+        cloud.script.main("cm_full")
+    assert not cloud.calls
+
+
+# 23
+@BOTH
+def test_a_run_in_one_step_on_changed_data_is_judged_anew(cloud, bench):
+    _one_step(cloud, bench)
+    data, old, new = {"codememo": ("data/project_demo/manifest.json", "demo", "demp"),
+                      "locomo": ("evaluation/dataset/locomo10.json", '"Bo"', '"Bu"')}[bench]
+    path = cloud.root / data
+    text = path.read_text()
+    assert text.count(old) == 1
+    path.write_text(text.replace(old, new))  # one byte
+    cloud.calls.clear()
+    _one_step(cloud, bench)
+    assert len(_asked(cloud, "judge")) == 2
+
+
+OUTSIDE = '''
+import importlib.util, sys
+from pathlib import Path
+from types import ModuleType
+
+repo, call, bench = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != repo]
+try:
+    import evaluation
+    sys.exit("evaluation is importable before the call")
+except ModuleNotFoundError:
+    pass
+
+
+class Anything:
+    def __getattr__(self, name):
+        return self
+
+    def __call__(self, *args, **kwargs):
+        return args[0] if len(args) == 1 and callable(args[0]) and not kwargs else self
+
+
+modal = ModuleType("modal")
+modal.App = modal.Image = modal.Secret = modal.Volume = Anything()
+sys.modules["modal"] = modal
+spec = importlib.util.spec_from_file_location("outside_modal_eval", repo / "scripts" / "modal_eval.py")
+script = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(script)
+script.CODE_DIR = str(repo)
+script.LOCOMO_DATA = repo / "evaluation" / "dataset" / "locomo10.json"
+script._run_child = lambda cmd, on_line=None: 0
+
+
+class Stop(Exception):
+    pass
+
+
+def stop(name, enrich_model):
+    raise Stop(enrich_model)
+
+
+script._judged_dir = stop
+sys.modules["huggingface_hub"] = None  # the benchmark's data is never fetched from the network
+if call == "judge_model":
+    print(script._judge_model(bench))
+elif call == "check_judge":
+    script.check_judge(bench)
+    print("checked")
+else:
+    try:
+        script.run_ablation("x", "x", {}, [], bench)
+    except Stop as reached:
+        print(reached)
+print(sys.path.count(str(repo)))
+'''
+
+
+# 25
+@BOTH
+@pytest.mark.parametrize("call", ["judge_model", "check_judge", "run_ablation"])
+def test_the_cloud_functions_find_the_benchmarks_from_outside_the_repository(tmp_path, bench, call):
+    child = tmp_path / "child.py"
+    child.write_text(OUTSIDE)
+    done = subprocess.run([sys.executable, "-I", str(child), str(REPO), call, bench],
+                          cwd=tmp_path, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-2000:]
+    said, on_path = done.stdout.split()
+    from evaluation import enriched_work
+
+    judge = enriched_work.judge_named(bench)
+    assert said == {"judge_model": judge, "check_judge": "checked"}.get(call, said)
+    assert call != "run_ablation" or said.startswith(f"{judge}-data-")
+    if (call, bench) == ("run_ablation", "codememo") and not (REPO / "evaluation" / "codememo" / "data").exists():
+        assert said == f"{judge}-data-none"
+    assert on_path == "1"

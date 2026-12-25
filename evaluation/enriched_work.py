@@ -13,6 +13,12 @@ from pathlib import Path
 
 MARK = "finished.json"  # all parts of a run
 PART_MARK = "part-finished.json"  # one part, for a benchmark that keeps finished parts when a run dies
+SETTINGS = Path(__file__).parent / "eval_config.json"  # the one place every reader finds the judges
+
+
+def judge_named(benchmark: str) -> str:
+    """The judge the settings file names for this benchmark."""
+    return json.loads(SETTINGS.read_text())[benchmark]["judge_model"]
 
 
 def code_ref() -> str:
@@ -48,6 +54,8 @@ def clear_unfinished_part(part_dir: Path, enrich_model: str) -> None:
     if mark.is_file() and json.loads(mark.read_text(encoding="utf-8")) == _made_by(enrich_model):
         return
     if Path(part_dir).exists():
+        found = mark.read_text(encoding="utf-8").strip() if mark.is_file() else "none"
+        print(f"Removed {part_dir}: not finished by {enrich_model} at {code_ref()} (its mark: {found})")
         shutil.rmtree(part_dir)
 
 

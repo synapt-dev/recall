@@ -953,6 +953,7 @@ def _schema_reads_alone(db_path: Path) -> bool:
     While the -wal is copied into the main file, by another process or by one that was stopped, the main file alone is
     malformed and the store is whole. The second look is read-only (mode=ro): it does not copy the -wal back and does
     not remove it. It may create the -shm file. It checks the whole store, so it takes longer on a large one.
+    True therefore also means that the store could not be checked; it never means the store was checked healthy.
     """
     if _main_file_reads(db_path):
         return True
@@ -971,15 +972,28 @@ def _schema_reads_alone(db_path: Path) -> bool:
         # In SQLite 3.44 the check of a full-text table wants to write, and on this read-only connection it says so in a
         # row of its own. That is no damage, and it may stand before a row that is, so every row is read.
         rows = [row[0] for row in conn.execute("PRAGMA integrity_check")]
-        return all(row == "ok" or row.endswith("attempt to write a readonly database") for row in rows)
+        return all(_no_sign_of_damage(row) for row in rows)
     except sqlite3.OperationalError:
         # A lock, no room, or a folder where the -shm cannot be made: no sign of damage. The caller's own open names it.
         return True
-    except sqlite3.DatabaseError:
-        return False
+    except sqlite3.DatabaseError as exc:
+        # The same words may come as an error instead of a row ("unable to validate ...: database is locked").
+        return _no_sign_of_damage(str(exc))
     finally:
         if conn is not None:
             conn.close()
+
+
+def _no_sign_of_damage(text: str) -> bool:
+    """Whether one answer of the check shows no damage: "ok", or a check that could not be made (never "healthy").
+
+    SQLite says "unable to validate ...: <reason>" when it could not check a full-text table. The reason may be a lock,
+    no memory, or a read-only connection; only a reason that names damage (malformed, corrupt) counts as damage.
+    """
+    if text == "ok" or text.endswith("attempt to write a readonly database"):
+        return True
+    lowered = text.lower()
+    return lowered.startswith("unable to validate") and "malformed" not in lowered and "corrupt" not in lowered
 
 
 def _busy_seconds(deadline: float | None, default: float) -> float:

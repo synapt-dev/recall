@@ -18,6 +18,7 @@ Usage:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -92,6 +93,7 @@ if LOCOMO_DATASET.exists():
 
 RESULTS_DIR = "/results"
 CODE_DIR = "/root/synapt"
+LOCOMO_DATA = Path(CODE_DIR) / "evaluation" / "dataset" / "locomo10.json"
 ENRICH_MODEL = "mistralai/Ministral-8B-Instruct-2410"
 
 # ---------------------------------------------------------------------------
@@ -133,6 +135,35 @@ def _finished_result(output_dir: Path, benchmark: str) -> dict | None:
         return None
     result = json.loads(path.read_text())
     return result if result.get("questions_evaluated", 0) > 0 and SCORE in result else None
+
+
+def _code_on_path() -> None:
+    """The benchmarks are not part of the installed package: their copy is at CODE_DIR."""
+    if CODE_DIR not in sys.path:
+        sys.path.insert(0, CODE_DIR)
+
+
+def _judge_model(benchmark: str) -> str:
+    """The judge named in eval_config.json for this benchmark."""
+    _code_on_path()
+    from evaluation.enriched_work import judge_named
+
+    return judge_named(benchmark)
+
+
+def _data_hash(benchmark: str) -> str:
+    """A short hash of the data a benchmark reads: of its file, or of each file's name and hash in its folder."""
+    if benchmark == "locomo":
+        path = LOCOMO_DATA
+    else:
+        _code_on_path()
+        from evaluation.codememo.eval import _get_data_dir
+        path = _get_data_dir()
+    if path.is_file():
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    files = [f"{p.relative_to(path).as_posix()} {hashlib.sha256(p.read_bytes()).hexdigest()}\n"
+             for p in sorted(path.rglob("*")) if p.is_file()]
+    return hashlib.sha256("".join(files).encode()).hexdigest()[:12] if files else "none"
 
 
 def _run_child(cmd: list[str], on_line=lambda: None) -> int:
@@ -192,7 +223,7 @@ def run_enrich(name: str, benchmark: str, env_overrides: dict,
     """Enrich on the GPU and keep the finished notes on the volume. Raises if they are not finished."""
     os.environ.update(env_overrides)
     volume.reload()
-    sys.path.insert(0, CODE_DIR)  # the benchmarks are not part of the installed package
+    _code_on_path()
     from evaluation.enriched_work import say_what_was_made, why_unusable
 
     work_dir = _work_dir(name, enrich_model)
@@ -244,7 +275,15 @@ def run_ablation(
     os.environ.update(env_overrides)
     volume.reload()
 
-    output_dir = _judged_dir(name, ENRICH_MODEL) if use_work_dir else Path(RESULTS_DIR) / name
+    if use_work_dir:
+        output_dir = _judged_dir(name, ENRICH_MODEL)
+    else:
+        # Another judge, code version or data gets a folder of its own: a summary found there was made by this one
+        output_dir = _judged_dir(name, f"{_judge_model(benchmark)}-data-{_data_hash(benchmark)}")
+        old = _finished_result(Path(RESULTS_DIR) / name, benchmark)
+        if old:
+            print(f"OLD LAYOUT kept, not reused: {Path(RESULTS_DIR) / name / f'{benchmark}_summary.json'} "
+                  f"(J={old[SCORE]})")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if benchmark == "locomo":
@@ -294,8 +333,7 @@ def run_ablation(
 )
 def check_judge(benchmark: str) -> None:
     """One small call to the judge before a GPU is paid for. Raises if it does not answer."""
-    settings = json.loads((Path(CODE_DIR) / "evaluation" / "eval_config.json").read_text())
-    model = settings[benchmark]["judge_model"]
+    model = _judge_model(benchmark)
     if _run_child([sys.executable, "-m", "evaluation.enriched_work", "--check-judge", model]):
         raise RuntimeError(f"The judge {model} does not answer; nothing was enriched")
 
@@ -406,21 +444,23 @@ def main(config: str = "", ref: str = ""):
                 Empty = run all.
         ref: Git commit SHA for provenance. Auto-detected if not set.
     """
-    # Auto-detect commit SHA from local repo
-    if not ref:
-        try:
-            ref = subprocess.run(
-                ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],
-                capture_output=True, text=True, timeout=5,
-            ).stdout.strip()
-            dirty = subprocess.run(
-                ["git", "-C", str(REPO_ROOT), "diff", "--quiet"],
-                capture_output=True, timeout=5,
-            ).returncode
-            if dirty:
-                ref += "-dirty"
-        except Exception:
-            ref = "unknown"
+    # Results are kept by code version, so a run must name a committed one: two different uncommitted
+    # edits would share a folder, and the second would be given the score of the first.
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=5, check=True,
+        ).stdout.strip()
+        changes = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "status", "--porcelain"],
+            capture_output=True, text=True, timeout=5, check=True,
+        ).stdout.strip()
+    except Exception:
+        head, changes = "", ""
+    if not head or changes:
+        raise SystemExit(f"Code version {'with uncommitted changes' if head else 'unknown'}: commit first, "
+                         "so the scores name the code they were made with. Nothing was run.")
+    ref = ref or head
 
     print(f"Code ref: {ref}")
 

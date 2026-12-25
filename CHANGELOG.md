@@ -33,6 +33,10 @@ All notable changes to synapt are documented here.
   it brought. Both now add the counts, weight the average score by them, and keep each
   query of the day once. A roll-up that is stopped partway leaves the log as it was.
   History already lost this way does not come back.
+- **A store SQLite could not check is no longer moved aside as damaged.** When the check of a
+  full-text table said "unable to validate ...: database is locked" (or out of memory), as a row
+  or as an error, a load took the whole store for damaged and moved it aside. Now only a reason
+  that names damage (malformed, corrupt) counts; a store that could not be checked stays where it is.
 - **A stopped journal compaction no longer loses your journal.** Compaction rewrote
   `journal.jsonl` in place, so a session-start hook or import that was killed partway
   through left the journal cut short: the handoff and every checkpoint after the stop
@@ -50,6 +54,14 @@ All notable changes to synapt are documented here.
   Each of these writes now takes the file's lock, ends a cut line first, then adds its
   own line. A damaged line in the transcript pack index now stops with the file and line
   named; the packed sessions are not touched.
+- **A downloaded embedding or reranker model can load without asking Hugging Face again.**
+  Recall meant to skip the network once a model was cached, but the switch it set was read
+  too late, so every load still checked the hub and, with no network, waited for it. A model
+  now loads from the cache when the cache holds its config files, its tokenizer config, a
+  weight file and a vocabulary file, and the hub's cache records which other files the repo
+  lacks. sentence-transformers 6.3.0 asks for those files, so the records are there; with an
+  older one, such as 5.2.3, they are not and the load is as before. A cache that lacks any of
+  these loads the old way, which downloads what is missing.
 - **A build brings back saved facts that the index lacks.** Facts are kept in
   `knowledge.jsonl` and in the index. When the index was lost, moved aside or missed a
   write, search did not find those facts, most builds did not put them back, and nothing
@@ -119,6 +131,13 @@ All notable changes to synapt are documented here.
   resolved afterwards. When both sides have the same one, yours wins, and the archive's
   fills only what yours leaves empty.
 - A saved fact that is in the archive's file of facts but not in its index comes along in a merge.
+
+### Tests
+
+- **The four source rows that count real o200k tokens skip on a machine that cannot
+  fetch tiktoken's o200k_base file,** and say so, instead of failing every run there.
+  They ask tiktoken once per run and stop waiting after 20 seconds. Any other error
+  still fails them, and in CI (`CI=true`) the missing file fails them too.
 
 ## [0.31.0] - 2026-12-24
 
