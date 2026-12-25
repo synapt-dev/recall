@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from synapt.recall import archive
+from synapt.recall import archive, storage
 from synapt.recall.archive import _load_index_state, export_recall_archive, import_notes, import_recall_archive
 from synapt.recall.core import project_data_dir, project_index_dir, repair_stopped_merge
 from synapt.recall.sharding import split_monolithic_db
@@ -110,6 +110,14 @@ def history(root):
             conn.execute("SELECT COUNT(*) FROM access_log").fetchone()[0]
 
 
+def closed_with_its_wal(db, index):
+    """Close the store and leave the last rows in the -wal, as a program that was killed does."""
+    left = {name: (index / name).read_bytes() for name in ("access.db", "access.db-wal")}
+    db.close()
+    for name, data in left.items():
+        (index / name).write_bytes(data)
+
+
 SEARCHED = [("chunk", "sess-local:t0"), ("chunk", "sess-local:t0"), ("knowledge", "know-local")]
 
 
@@ -126,6 +134,8 @@ def test_the_search_history_stays_in_use_and_still_fits(two, where):
         db._conn.commit()
     if where == "in the -wal":
         assert (project_index_dir(root) / "access.db-wal").stat().st_size, "the case: rows that are not in the file yet"
+        if os.name == "nt":  # an open store stops the import there: see the row for that below
+            closed_with_its_wal(db, project_index_dir(root))
     else:
         db.close()
     import_recall_archive(root, packed, mode="merge")
@@ -134,6 +144,30 @@ def test_the_search_history_stays_in_use_and_still_fits(two, where):
     assert "know-local" in facts(root)
     if where == "in the -wal":
         db.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to rename a folder with an open file in it")
+def test_on_windows_a_store_that_another_program_has_open_stops_the_import_and_changes_nothing(two):
+    root, packed = two
+    db = record(root, *SEARCHED)
+    with pytest.raises(PermissionError):
+        import_recall_archive(root, packed, mode="merge")
+    assert [p.name for p in project_data_dir(root).iterdir() if p.name.startswith("index")] == ["index"]
+    db.close()
+    assert history(root)[1] == 3 and "know-local" in facts(root)
+    import_recall_archive(root, packed, mode="merge")
+    assert history(root)[1] == 3, "closed, the same import goes through"
+
+
+def test_a_search_history_that_does_not_open_is_not_left_open(tmp_path, monkeypatch):
+    (tmp_path / "access.db").write_bytes(b"damaged!" * 512)
+    opened, connect = [], sqlite3.connect
+    monkeypatch.setattr(storage.sqlite3, "connect", lambda *a, **kw: opened.append(connect(*a, **kw)) or opened[-1])
+    with pytest.raises(sqlite3.DatabaseError):
+        storage._access_conn(tmp_path / "recall.db")
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute("SELECT 1")
 
 
 @pytest.mark.parametrize("where", ("the first page", "a page further in"))
