@@ -795,15 +795,20 @@ def look_for_evidence(
     chunk_text_map: dict[str, dict[int, str]] | None = None,
     question: str = "",
     shared: set | None = None,
+    said_map: dict[str, dict[int, str]] | None = None,
 ) -> list[dict]:
     """For each piece of evidence, how much of its turn stands in *retrieved_text*.
 
     A turn is looked for as recall stores it, as the better aligned turn of the same
-    session, and as the raw transcript line; the best answer counts. Where something is
+    session, and as the raw transcript line; the best answer counts, and "none" goes before
+    "elsewhere" and "short": the aligned turn is taken only when it fits the evidence clearly
+    better, so its absence counts though the direct turn cannot tell. Where something is
     stored, the raw line can only show that the turn was seen: words that the build cut
     cannot come back, so their absence says nothing. ``raw_only`` is True when the raw
     line alone has the words, so what the build cut stays visible.
     *shared* holds the runs of words that stand in more than one turn of the project.
+    *said_map* holds the words of each turn that recall can give back (see ``_said``); without
+    it the text of *chunk_text_map* is looked for, which else only finds the aligned turn.
     """
     best = (WHOLE, PART, NONE, ELSEWHERE, SHORT)
     looks = []
@@ -812,13 +817,14 @@ def look_for_evidence(
         lines = session_texts.get(sid, [])
         raw = lines[tidx].strip() if 0 <= tidx < len(lines) else ""
         stored = (chunk_text_map or {}).get(sid, {})
+        said = stored if said_map is None else said_map.get(sid, {})
         direct = (chunk_line_map or {}).get(sid, {}).get(tidx)
         aligned = _align_evidence_chunk_turn(ev, raw, direct, stored)
 
         def seen(text: str) -> str:
             return look(text, retrieved_text, shared=shared or (), question=question)
 
-        kept = [seen(stored[turn]) for turn in {direct, aligned} if stored.get(turn)]
+        kept = [seen(said.get(turn, "")) for turn in {direct, aligned} if stored.get(turn)]
         line = seen(raw)
         looks.append({
             "look": min(kept + [line] if line != NONE or not kept else kept, key=best.index),
@@ -856,9 +862,21 @@ def _evidence_counts(rows: list[dict], returns_transcript: bool = True) -> dict:
     }
 
 
+def _said(chunk) -> str:
+    """The words of a turn that recall can give back.
+
+    Its search text ends in tool names, files and date words. Recall returns no date words, and the look
+    leaves out the line of files, so with them a turn of two words would count as long, and as not seen.
+    A long turn is stored in parts, and recall returns what the tools gave only with the first one; the
+    test for a later part is the one that recall makes when it prints it.
+    """
+    tools = "" if chunk.user_text.startswith("(context:") else chunk.tool_content
+    return "\n".join(part for part in (chunk.user_text, chunk.assistant_text, tools) if part)
+
+
 def _build_chunk_maps(
     session_dir: Path,
-) -> tuple[dict[str, dict[int, int]], dict[str, dict[int, str]]]:
+) -> tuple[dict[str, dict[int, int]], dict[str, dict[int, str]], dict[str, dict[int, str]]]:
     """Build raw-line and parsed-chunk maps for retrieval-recall alignment.
 
     For each session, parses the transcript into chunks and builds a
@@ -869,11 +887,13 @@ def _build_chunk_maps(
         Tuple of:
         - session_id -> {raw_line_number: chunk_turn_index}
         - session_id -> {chunk_turn_index: chunk_text}
+        - session_id -> {chunk_turn_index: the words recall can give back}
     """
     from synapt.recall.core import parse_transcript
 
     line_map_result: dict[str, dict[int, int]] = {}
     chunk_text_result: dict[str, dict[int, str]] = {}
+    said_result: dict[str, dict[int, str]] = {}
     for sp in sorted(session_dir.glob("*.jsonl")):
         sid = sp.stem
         chunks = parse_transcript(sp)
@@ -881,6 +901,7 @@ def _build_chunk_maps(
             continue
 
         chunk_text_result[sid] = {c.turn_index: c.text for c in chunks}
+        said_result[sid] = {c.turn_index: _said(c) for c in chunks}
 
         # Build line → byte offset map
         line_map: dict[int, int] = {}
@@ -910,7 +931,7 @@ def _build_chunk_maps(
 
         line_map_result[sid] = raw_to_chunk
 
-    return line_map_result, chunk_text_result
+    return line_map_result, chunk_text_result, said_result
 
 
 def load_session_texts(session_dir: Path) -> dict[str, list[str]]:
@@ -1162,7 +1183,7 @@ def run_evaluation(
         session_texts = load_session_texts(session_dir)
 
         # Build chunk maps for precise retrieval recall
-        chunk_line_map, chunk_text_map = _build_chunk_maps(session_dir)
+        chunk_line_map, chunk_text_map, said_map = _build_chunk_maps(session_dir)
 
         # Ingest sessions into SUT
         print(f"  Ingesting {len(session_paths)} sessions...")
@@ -1183,7 +1204,8 @@ def run_evaluation(
             "session_texts": session_texts,
             "chunk_line_map": chunk_line_map,
             "chunk_text_map": chunk_text_map,
-            "shared": shared_runs(t for turns in chunk_text_map.values() for t in turns.values()),
+            "said_map": said_map,
+            "shared": shared_runs(t for turns in said_map.values() for t in turns.values()),
         })
 
     # ---------------------------------------------------------------------------
@@ -1268,6 +1290,7 @@ def run_evaluation(
                     chunk_text_map=chunk_text_map,
                     question=question,
                     shared=info["shared"],
+                    said_map=info["said_map"],
                 ) if returns_transcript else None
                 recall_at_k = recall_of(looks) if returns_transcript else None
                 category_recall[category].append(recall_at_k)
