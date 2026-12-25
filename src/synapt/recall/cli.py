@@ -1910,6 +1910,7 @@ def _archive_and_build_locked(
     try:
         from synapt.recall.knowledge import (
             dedup_knowledge_nodes, compact_knowledge, _knowledge_path,
+            format_dedup_pairs, hidden_by_merge,
         )
         # Always compact first — removes same-ID duplicates from append-only JSONL
         kn_path = _knowledge_path(project_dir)
@@ -1919,10 +1920,27 @@ def _archive_and_build_locked(
             if compacted:
                 print(f"  Knowledge compact: removed {compacted} stale version(s)")
         # Then merge semantically similar nodes (different IDs, same content)
+        merged_pairs: list = []
+        lookalikes: list = []
         with phase("knowledge: dedup"):
-            merged = dedup_knowledge_nodes(threshold=0.7, project_dir=project_dir)
+            merged = dedup_knowledge_nodes(
+                threshold=0.7, project_dir=project_dir,
+                merged_pairs=merged_pairs, lookalikes=lookalikes,
+            )
+        if merged or lookalikes:
+            _print_facts_on_any_terminal()
         if merged:
-            print(f"  Knowledge dedup: merged {merged} duplicate(s)")
+            print(f"  Knowledge dedup: merged {merged} fact(s) saying the same words")
+            for line in format_dedup_pairs(merged_pairs, "same as"):
+                print(f"    {line}")
+        if lookalikes:
+            print(f"  Knowledge dedup: {len(lookalikes)} look-alike pair(s) left in place")
+            for line in format_dedup_pairs(lookalikes, "looks like"):
+                print(f"    {line}")
+        hidden = hidden_by_merge(project_dir)
+        if hidden:
+            print(f"  Knowledge: {len(hidden)} fact(s) hidden by an older merge although "
+                  f"the words differ; see 'synapt recall hidden'")
     except Exception as exc:
         logger.debug("Knowledge dedup failed: %s", exc)
     _index_saved_facts(db, project_dir)
@@ -2701,6 +2719,32 @@ def _onnx_model_available(model_name: str) -> bool:
         return OnnxClient.is_available(model_name)
     except Exception:
         return False
+
+
+def cmd_hidden(args: argparse.Namespace) -> None:
+    """List facts an older dedup hid although their words differ, or bring ONE back.
+
+    Exit 0: listed, or the fact is back. 4: --restore named an id that is not in the list.
+    """
+    from synapt.recall.knowledge import hidden_by_merge, restore_hidden
+
+    if args.restore:
+        if not restore_hidden(args.restore):
+            print(f"Not in the list of hidden facts: {args.restore}", file=sys.stderr)
+            sys.exit(4)
+        print(f"Brought back {args.restore}; search shows it again.")
+        return
+    hidden = hidden_by_merge()
+    _print_facts_on_any_terminal()
+    if not hidden:
+        print("No facts hidden by a merge whose words differ.")
+        return
+    for node, hider, standing in hidden:
+        print(f"{node.id}  {node.content}")
+        print(f"    hidden by {hider.id}  {hider.content}")
+        if standing.id != hider.id:
+            print(f"    which stands under {standing.id}  {standing.content}")
+    print(f"{len(hidden)} fact(s). Bring one back: synapt recall hidden --restore <id>")
 
 
 def cmd_redact(args: argparse.Namespace) -> None:
@@ -4823,6 +4867,13 @@ def _dev_loop_activation_prompt(project: Path) -> str | None:
     )
 
 
+def _print_facts_on_any_terminal() -> None:
+    """Print a letter the terminal cannot show as its escape, such as \\u2192 for an arrow, and do not stop on it."""
+    reconfigure = getattr(sys.stdout, "reconfigure", None)  # a stream that a caller put there may have none
+    if reconfigure is not None:
+        reconfigure(errors="backslashreplace")
+
+
 def _write_stdout_as_utf8() -> None:
     """Make stdout UTF-8, which the context for an agent is written, counted and read in.
 
@@ -6469,6 +6520,18 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     )
     redact_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
 
+    hidden_parser = subparsers.add_parser(
+        "hidden",
+        help="List saved facts an earlier build hid although their words differ",
+        description="List the saved facts an earlier build hid because another fact looked like them, although "
+                    "their words differ. Each is shown with its id and the fact that hid it. Nothing is changed "
+                    "unless you give --restore.",
+    )
+    hidden_parser.add_argument(
+        "--restore", metavar="ID", default=None,
+        help="Bring back the one listed fact with this id; nothing else changes",
+    )
+
     # Sessions
     sessions_parser = subparsers.add_parser("sessions", help="List recent sessions with summaries")
     sessions_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
@@ -6818,6 +6881,8 @@ def main():
         cmd_stats(args)
     elif args.command == "redact":
         cmd_redact(args)
+    elif args.command == "hidden":
+        cmd_hidden(args)
     elif args.command == "sessions":
         cmd_sessions(args)
     elif args.command == "resume":

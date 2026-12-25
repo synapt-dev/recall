@@ -1332,6 +1332,47 @@ def _extract_keywords(text: str) -> set[str]:
     return {w for w in words if len(w) > 2 and w not in _STOPWORDS}
 
 
+# Only these come off a word, and only from its end: they close a sentence or a
+# clause. Quote marks come off either end, except one that follows a digit in a
+# word that does not begin with one: 5' and 5" are feet and inches. So "C++",
+# "-1", ".env" and "0.30" keep every character. A word that is nothing but
+# marks (a separator, an empty pair of quotes) is kept as written.
+_SAME_FACT_END = ".,;:!?"
+_SAME_FACT_QUOTES = "\"'`‘’“”"
+# Dropped only as written in small letters, so "Team A" keeps its A.
+_SAME_FACT_FILLER = frozenset({"the", "a", "an"})
+
+
+def _same_fact_words(text: str) -> list[str]:
+    words: list[str] = []
+    for raw in text.split():
+        # Asked of the word as written, so a quoted "a" is a letter, not filler.
+        if raw.rstrip(_SAME_FACT_END) in _SAME_FACT_FILLER:
+            continue
+        word = raw.lstrip(_SAME_FACT_QUOTES)
+        quoted = word != raw
+        while word and word[-1] in _SAME_FACT_END + _SAME_FACT_QUOTES:
+            if word[-1] in _SAME_FACT_QUOTES and not quoted and word[-2:-1].isdigit():
+                break
+            word = word[:-1]
+        words.append((word or raw).lower())
+    return words
+
+
+def _same_fact(a: str, b: str) -> bool:
+    """True only when both texts say the same words in the same order.
+
+    The one test by which dedup_knowledge_nodes may hide a saved fact. Case, end-of-clause
+    punctuation, quote marks and a small-letter "the"/"a"/"an" do not count;
+    every other difference does ("client 14"/"client 27", "on"/"off",
+    "Alice reports to Robert"/"Robert reports to Alice"). An empty side is
+    never the same fact.
+    """
+    wa = _same_fact_words(a)
+    wb = _same_fact_words(b)
+    return bool(wa) and wa == wb
+
+
 # Cached embedding provider for inline dedup (loaded once per process).
 _inline_emb_provider = None
 _inline_emb_loaded = False
@@ -4666,10 +4707,10 @@ def consolidate(
             else:
                 _save_failed_groups(project_dir, still_failed)
 
-            # Post-consolidation dedup — merges near-duplicates that the
-            # inline Jaccard check missed (e.g. semantic duplicates with
-            # different wording, or nodes created within the same batch).
-            # Uses content-type-aware thresholds.
+            # Post-consolidation dedup — merges facts that say the same words
+            # and that the inline check missed (e.g. nodes created within the
+            # same batch). Look-alikes stay; content-type-aware thresholds
+            # only decide which pairs are compared.
             _jt, _ct = _get_dedup_thresholds(content_profile)
             merged = dedup_knowledge_nodes(
                 threshold=_jt, project_dir=project_dir,
