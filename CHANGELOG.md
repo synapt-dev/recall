@@ -5,6 +5,15 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **On Windows with Python 3.11, an import that stops at a saved fact the index cannot hold
+  gives the real error.** It said that a file was being used by another process, since the
+  index it was building was still open when its folder was cleared away. The import still
+  stops there, and the saved facts stay as they were.
+- **The catch-up a session start sets off reads each waiting transcript once, not once
+  for each transcript folder.** On a project with several folders it ran far longer than
+  needed: each folder's journal run read every session not yet in the journal again, so
+  with four folders such a session was read whole four times at every start. Now every
+  folder is copied first and the journal runs once over all of them.
 - **On Windows with Python 3.13, the journal leaves other projects' files out again.** The
   journal lists the files a session changed and skips those outside the project. From
   Python 3.13 on, Windows no longer calls a path absolute when it has a leading slash and
@@ -25,6 +34,19 @@ All notable changes to synapt are documented here.
   says in one line when there are any. The clean-up at the end of `synapt recall
   consolidate` follows the same rule; the check consolidate makes on each new fact is
   unchanged.
+- **Turn numbers stay right while a long session is indexed live.** A long reply is
+  stored in several parts, each with a turn number of its own. When the live refresh
+  read such a turn again, it counted from its last part, so every turn after it got a
+  number too high, and more so with each long reply. A turn number shown during the
+  session could then open another turn, or none, after the next full build. The refresh
+  now counts from the turn's first part. A session indexed live by an older version is
+  read again from its start the next time it is refreshed, if the transcript is no longer
+  than 2 MiB and that refresh still has time left when it begins; the read is kept even
+  when it runs past the refresh's time limit. Nothing is cleared first, and search finds
+  what it found before at every step. A longer one goes on from where it was and keeps its
+  numbers until the next full build mends them, and a transcript too long for the full
+  build as well keeps them. A turn number shown before the upgrade may name another turn
+  after it.
 - **Old search history keeps every search of a day.** Searches older than 90 days are
   rolled up into one line per result per day. When a day was rolled up a second time
   (a search of that day recorded late, as an older version can), the second roll-up
@@ -37,6 +59,45 @@ All notable changes to synapt are documented here.
   full-text table said "unable to validate ...: database is locked" (or out of memory), as a row
   or as an error, a load took the whole store for damaged and moved it aside. Now only a reason
   that names damage (malformed, corrupt) counts; a store that could not be checked stays where it is.
+- **A running assistant sees an import right away.** After `synapt recall import`, an
+  assistant that was already running kept searching the old index for up to five minutes,
+  so it could miss what was just imported, and a contradiction flagged in that time was
+  written to the old index, which the import had moved aside, and lost. Recall now notices
+  that the index it holds was replaced and opens the new one on the next call. A store
+  that only grew still waits as before, and so does one whose file is only gone for a
+  moment while an import puts the new one in place. Restarting your agent after an import is still the
+  surest way, and an assistant from before this update still needs it.
+- **`synapt recall pack repair` mends a damaged transcript pack index.** Without `--write` it
+  only reads and reports. With `--write` it holds the index lock for the whole run, sets
+  the old index aside under a new name it prints, and renames a new index over it. A lost
+  row is made again only when whole, its session named by the loose transcript with the
+  same sha256 or by a remote the person names. While one packed session has no name,
+  nothing changes. It never writes the pack, deletes a transcript or touches a remote.
+  Seal and fetch now append to the index that is at its path once they hold the lock.
+  The repair reads the whole pack, going on past a session that was cut short, so a row
+  after it is made again too; a missing or empty pack index is said, and `--write` makes
+  every row again. A damaged line beside a session cut short stops the run with nothing
+  changed, and a refused run leaves no new file in the folder. A seal running beside a
+  repair leaves one row for its session. When a whole row has no whole session of its
+  sha256 at its place in the pack (the pack cut before or inside it, missing, empty, or
+  bytes that hash to another sha256, or a raw or compressed length that is not the one
+  there), and its session is not made again in the same run, the repair names that
+  session, says where a whole copy is (its loose transcript, or the remote with a quoted
+  `gunzip -c` line that never writes over a file, for a session name a file can have) or
+  which folders and remote were looked at, names a loose file of
+  that session's name with another sha256 and whether its start holds the session, and
+  exits 1. `synapt recall pack --verify` says such a session in one line,
+  `UNREADABLE`, checks the rest and exits 1; `synapt recall pack fetch` refuses a damaged
+  segment in its own words where it stopped with a traceback. On Python 3.10 and 3.11
+  every pack verb now takes its options before, after or between its words: an option
+  before the remote, as in `synapt recall pack repair --write REMOTE`, left the remote
+  "unrecognized", and the same held for `synapt recall pack push` and `synapt recall pack fetch`.
+- **A damaged transcript pack index now says so in one line.** When a line of the pack
+  index could not be read, or lacked one of its five fields (session, sha256, offset and
+  the two lengths, each of its own type, the offset below 2**63), `synapt recall pack`, `synapt recall pack --verify`, `synapt recall pack push` and
+  `synapt recall pack fetch` stopped with a Python traceback. They now print the one sentence
+  that names the line and the file and points to `synapt recall pack repair`, and exit with
+  code 1. Nothing in the pack folder is changed.
 - **A stopped journal compaction no longer loses your journal.** Compaction rewrote
   `journal.jsonl` in place, so a session-start hook or import that was killed partway
   through left the journal cut short: the handoff and every checkpoint after the stop
@@ -62,6 +123,17 @@ All notable changes to synapt are documented here.
   lacks. sentence-transformers 6.3.0 asks for those files, so the records are there; with an
   older one, such as 5.2.3, they are not and the load is as before. A cache that lacks any of
   these loads the old way, which downloads what is missing.
+- **One damaged line in the saved facts no longer stops saving.** A line of
+  `knowledge.jsonl` that was not UTF-8 made every save, list, update, compact and merge
+  import fail; a line that was not a fact was deleted the next time the file was
+  compacted or merged. Now such a line is passed over, recall warns once how many lines
+  it could not read, and every rewrite of the file keeps them as they were. Importing the
+  same archive twice adds its unreadable lines once.
+- **A fact saved while the saved facts are tidied is no longer lost.** Compact, the dedup
+  pass and a merge import rewrote `knowledge.jsonl` under a lock on another file, so a
+  save that landed between their read and their replace was dropped without a word. Now
+  each holds the lock a save takes, on the file itself, from its read to its replace, and
+  a save that waited writes to the new file.
 - **A build brings back saved facts that the index lacks.** Facts are kept in
   `knowledge.jsonl` and in the index. When the index was lost, moved aside or missed a
   write, search did not find those facts, most builds did not put them back, and nothing
@@ -131,6 +203,20 @@ All notable changes to synapt are documented here.
   resolved afterwards. When both sides have the same one, yours wins, and the archive's
   fills only what yours leaves empty.
 - A saved fact that is in the archive's file of facts but not in its index comes along in a merge.
+- **`synapt recall redact` can take the old bytes out of the index file.** It took a value
+  out of every row and out of the word index and answered that nothing was left, while the
+  file itself could still hold it, for example in small letters. With `--clean-file` it then
+  rewrites the file and says whether the value is still in it. Stop your agents first: the
+  step gives up when another program uses the index, needs free space of a little more
+  than twice the file, and can take minutes on a large store. Without the flag the
+  command now says that old bytes can stay. It also names what it does not touch:
+  journals, saved transcripts, channel messages, compaction summaries, reminders, past
+  searches in `access.db`, shards, the `recall.db` that `synapt recall split` keeps (it
+  says not to delete that file when recall still reads your transcripts from it), a folder
+  left by a split that was stopped, any earlier store or index kept from an import, and
+  any store that a load set aside as damaged.
+- `synapt recall redact` says so when another program holds the index, where it ended in a
+  traceback.
 
 ### Tests
 

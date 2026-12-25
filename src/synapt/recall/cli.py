@@ -2493,6 +2493,18 @@ def cmd_benchmark(args: argparse.Namespace) -> None:
 
 
 def cmd_pack(args: argparse.Namespace) -> None:
+    """Run one pack verb. A damaged idx line stops every verb; the person
+    gets the sentence and a non-zero exit, never a traceback."""
+    from synapt.recall import transcript_pack as tp
+
+    try:
+        _cmd_pack(args)
+    except tp.PackIndexDamaged as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _cmd_pack(args: argparse.Namespace) -> None:
     """Seal every CLOSED transcript session of the current project into a
     content-addressed pack + idx under the index. Loose bytes are never
     truncated or deleted -- a pack is an additional, verifiable receipt."""
@@ -2505,6 +2517,9 @@ def cmd_pack(args: argparse.Namespace) -> None:
     # remote directory -- neither needs a project transcript directory, so
     # this must run before that resolution too.
     verb = getattr(args, "verb", None)
+    if verb == "repair":
+        _cmd_pack_repair(args, index_dir)
+        return
     if verb in ("push", "fetch"):
         from synapt.recall import transcript_pack_origin as tpo
 
@@ -2550,7 +2565,9 @@ def cmd_pack(args: argparse.Namespace) -> None:
             print(f"verify {session_id[:8]} LENGTH_MISMATCH", file=sys.stderr)
         for session_id in result.boundary_violation:
             print(f"verify {session_id[:8]} BOUNDARY_VIOLATION", file=sys.stderr)
-        print(f"Verified {len(result.ok)} OK, {len(result.sha_mismatch) + len(result.length_mismatch) + len(result.boundary_violation)} failed.")
+        for session_id, why in result.unreadable:
+            print(f"verify {session_id[:8]} UNREADABLE: {why}", file=sys.stderr)
+        print(f"Verified {len(result.ok)} OK, {len(result.sha_mismatch) + len(result.length_mismatch) + len(result.boundary_violation) + len(result.unreadable)} failed.")
         if not result.all_ok:
             sys.exit(1)
         return
@@ -2584,6 +2601,123 @@ def cmd_pack(args: argparse.Namespace) -> None:
         for r in failed:
             print(f"seal {r.session_id[:8]} verify=FAILED", file=sys.stderr)
         sys.exit(1)
+
+
+# the gunzip line repair prints is for sh; on Windows it names the file alone
+_SH_LINE = os.name != "nt"
+
+
+def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
+    """Say what a damaged pack idx needs; with --write, mend it. Exit 0 only
+    when the idx has nothing left to mend."""
+    import datetime
+
+    from synapt.recall import transcript_pack as tp
+    from synapt.recall.core import project_transcript_dir
+
+    write = getattr(args, "write", False)
+    remote = getattr(args, "remote", None)
+    try:
+        result = tp.repair_idx(
+            index_dir,
+            [project_transcript_dir(Path.cwd())],
+            Path(remote) if remote else None,
+            write=write,
+        )
+    except (OSError, tp.PackRemoteUnreadable) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if result.no_index:
+        print(f"There is no pack index (the file is {result.no_index}); every packed session is without a row.")
+    for number, line in result.damaged_lines:
+        print(f"line {number}: damaged ({len(line)} bytes)")
+    for row, where in result.remade:
+        print(f"session {row['session_id']}: row lost, made again whole from {where}")
+    for member in result.nameless:
+        when = (
+            datetime.datetime.fromtimestamp(member["mtime"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+            if member["mtime"] else "date unknown"
+        )
+        print(f"packed session with no name: sealed {when}, {member['raw_length']} bytes, sha256 {member['sha256']}")
+        if getattr(args, "show_text", False):
+            print(f"  first words: {member['head'][:120].decode('utf-8', 'replace')!r}")
+    for begin, end in result.unaccounted:
+        print(f"bytes {begin} to {end} of the pack hold a session that was cut short; they are left as they are")
+    for row, loose, seg, looked, same_name in result.unreadable:
+        said = (f"session {row['session_id']}: no whole session is at its row's place in the pack "
+                f"(cut, past its end, or bytes that hash to another sha256), so it cannot be read from the pack; ")
+        if loose:
+            print(said + f"a whole copy is the loose transcript {loose}, which is read as it is")
+        elif seg and not _SH_LINE:
+            print(said + f"a whole copy is at {seg}, a gzip file of the session; no command to get it "
+                  f"back is printed, as none has been run on Windows")
+        elif seg and not tp._file_name_ok(row["session_id"]):
+            print(said + f"a whole copy is at {seg}; its session name {row['session_id']!r} is not one a file "
+                  f"can have, so no command to get it back is printed")
+        elif seg:
+            # a name in this folder that is not there yet; the subshell's
+            # noclobber refuses if one appears before the line is run
+            target = f"{row['session_id']}.jsonl"
+            n = 1
+            while os.path.lexists(target):
+                n += 1
+                target = f"{row['session_id']}.restored-{n}.jsonl"
+            print(said + f"a whole copy is at {seg}; get it back with: "
+                  f"(set -C; gunzip -c -- {shlex.quote(str(seg))} > {shlex.quote(target)})")
+        else:
+            where = ", ".join(str(d) for d in looked) or "no folder"
+            there = (f"and none at the remote {remote}" if remote
+                     else "no remote was named, and a remote may hold it")
+            print(said + f"no loose transcript with its sha256 in {where}; {there}")
+        for path, holds in (s for s in same_name if str(s[0]) != loose):
+            if holds:
+                print(f"  {path} has another sha256; its first {row['raw_length']} bytes hash to the row, "
+                      f"so it holds the session")
+            else:
+                print(f"  {path} has another sha256 and its first {row['raw_length']} bytes do not hash to the row")
+
+    def _unreadable_exit():
+        # rc 1: a session the index names cannot be read, so the pack is not
+        # whole, and a script reading rc 0 would take it for whole
+        if result.unreadable:
+            print(f"Not mended: {len(result.unreadable)} session(s) cannot be read from the pack; "
+                  f"repair never writes the pack.", file=sys.stderr)
+            sys.exit(1)
+
+    if result.damaged_lines and result.unaccounted:
+        print(
+            "Stopped: a damaged line may be the row of a session in those bytes, so nothing was changed.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if result.stopped:
+        print(
+            f"Stopped: {len(result.nameless)} packed session(s) have no name, so nothing was changed. "
+            f"Put the transcript with that sha256 back in its folder, or name the remote that holds it: "
+            f"synapt recall pack repair <remote>",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not result.to_mend:
+        _unreadable_exit()
+        print("Nothing to mend.")
+        return
+    if not write:
+        from synapt.recall import journal
+
+        then = ("run again with --write to do it." if journal._RENAME_OVER_OPEN
+                else "--write cannot mend it on Windows yet; nothing was changed.")
+        print(
+            f"Would make {len(result.remade)} row(s) again and drop {len(result.damaged_lines)} damaged line(s); "
+            f"{then}"
+        )
+        sys.exit(1)
+    if result.set_aside:
+        print(f"Set the pack index as it was aside at {result.set_aside}")
+    print(f"Made {len(result.remade)} row(s) again and dropped {len(result.damaged_lines)} damaged line(s).")
+    _unreadable_exit()
 
 
 def resolve_model_states() -> list[tuple[str, str, str]]:
@@ -2751,11 +2885,14 @@ def cmd_redact(args: argparse.Namespace) -> None:
     """Remove one value from every row of a knowledge node, in the jsonl and the index.
 
     Exit 0: the value is gone from every place checked. 3: counts above 0 remain (printed, never
-    the value). 4: the node id has no row. 5: the value is empty. 6: the value sits in a structural
-    field (an id, status, date, category, session id); nothing was written. Counts only, never the value.
+    the value), or --clean-file could not clean the index file. 4: the node id has no row. 5: the value
+    is empty. 6: the value sits in a structural field (an id, status, date, category, session id);
+    nothing was written. Counts only, never the value.
     """
     from synapt.recall import redact as _redact
-    from synapt.recall.sharding import live_store_path
+    from synapt.recall.core import BEFORE_IMPORT_PREFIX
+    from synapt.recall.sharded_db import ShardedRecallDB
+    from synapt.recall.sharding import is_sharded, list_shards, live_store_path
 
     raw = sys.stdin.read() if args.value_file == "-" else Path(args.value_file).read_text(encoding="utf-8")
     value = raw[:-1] if raw.endswith("\n") else raw
@@ -2773,6 +2910,10 @@ def cmd_redact(args: argparse.Namespace) -> None:
     except _redact.NodeNotFound:
         print(f"redact: no row for node {args.id} in {jsonl}; nothing was written", file=sys.stderr)
         sys.exit(4)
+    except sqlite3.OperationalError:
+        print("redact: NOT DONE: another program is using the index, or it could not be written. knowledge.jsonl may "
+              "already be rewritten, the index is not. Stop your agents and run this again", file=sys.stderr)
+        sys.exit(3)
     print(
         f"redact: rewrote {res.rows_rewritten} row(s) of {args.id}; left in knowledge.jsonl: {res.jsonl_left}, "
         f"in the index tables: {res.db_left}, in knowledge_fts: {res.fts_left}, in the masked backup "
@@ -2782,9 +2923,68 @@ def cmd_redact(args: argparse.Namespace) -> None:
         f"redact: NOT touched by this command: transcript chunks still holding the value: {res.chunks_left} "
         "(-1 = not measured); other stores and their backups were not opened."
     )
+    print("redact: also not touched: journals, saved transcripts, channel messages, compaction summaries and reminders. "
+          "If the value is in a journal or a transcript, a later build can bring it back into the index.")
+    if db.exists():
+        print(
+            "redact: also not touched: access.db, which keeps what you searched for. If you searched for this value, "
+            "it is still there."
+        )
+        if is_sharded(index_dir):
+            whole = index_dir / "recall.db"
+            # The same question an open asks: with no shard at all, recall reads the transcripts from recall.db.
+            has_shards = bool(list_shards(ShardedRecallDB._data_shard_dir(index_dir)))
+            if has_shards:
+                print("redact: this store keeps its transcripts in other files (shards), which were not opened; "
+                      "the transcript count above does not cover them.")
+            if whole.exists() and not has_shards:
+                print(f"redact: also not touched: {whole}. It can still hold the value. Do NOT delete it: this store has "
+                      "no other transcript files, and recall still reads your transcripts from it. The transcript count "
+                      "above does not cover it.")
+            elif whole.exists():
+                print(f"redact: also not touched: {whole}, the index file from before this store was split. It can still "
+                      "hold the value. Delete it, and any file beside it whose name begins with recall.db, when you no "
+                      "longer need it.")
+    for kept in sorted(p for p in index_dir.glob(".split_tmp_*") if p.is_dir()):
+        print(f"redact: also not touched: {kept}, left by a split that was stopped. It can still hold the value. Delete "
+              "it when no split is running.")
+    store = index_dir.parent
+    for kept in sorted(p for p in (*store.parent.glob(BEFORE_IMPORT_PREFIX + "*"), *store.glob("index.*")) if p.is_dir()):
+        print(f"redact: also not touched: {kept}, kept from an import. It can still hold the value. Delete it when you "
+              "no longer need it.")
+    for kept in sorted(p for p in index_dir.glob("*.corrupt-*") if p.is_file()):
+        print(f"redact: also not touched: {kept}, set aside by an earlier load as damaged. It can still hold the value, "
+              "and facts that are nowhere else. Delete it when you no longer need them.")
+    file_clean = True
+    if db.exists() and not args.clean_file:
+        print("redact: old bytes of the value can still be in the index file. To clear them, stop your agents and "
+              "run the same command with --clean-file.")
+    elif db.exists():
+        file_clean = _clean_store_file(db, value)
     if not res.clean:
         print("redact: the value is still held (counts above); other rows or copies carry it", file=sys.stderr)
+    if not (res.clean and file_clean):
         sys.exit(3)
+
+
+def _clean_store_file(db: Path, value: str) -> bool:
+    """The --clean-file step of ``recall redact``: rewrite the index file and say what is left. True = clean."""
+    from synapt.recall import redact as _redact
+
+    print(f"redact: rewriting {db}; on a large store this can take minutes, and other programs wait for it", flush=True)
+    done = _redact.clean_store_file(db, value)
+    for table, count in done.rows_left.items():
+        print(f"redact: {table}: {count} row(s) still hold the value; this command does not change them", file=sys.stderr)
+    if done.reason:
+        print(f"redact: index file NOT CLEAN: {done.reason}. What was redacted above stays redacted", file=sys.stderr)
+    elif not done.clean:
+        print(f"redact: index file NOT CLEAN: the value is in {done.bytes_left} place(s) of it", file=sys.stderr)
+    else:
+        print("redact: index file rewritten; no copy of the value was found in it. Old copies in the free space of "
+              "the disk are not reached.")
+    if not done.reason and done.word_left:
+        print(f"redact: the longest word of the value is in {done.word_left} place(s) of the file; other text may use it too")
+    return done.clean
 
 
 def cmd_stats(args: argparse.Namespace) -> None:
@@ -4379,7 +4579,7 @@ def _install_global_hooks(executable: str | None = None) -> int:
 
 
 def _catchup_archive_and_journal(
-    project: Path, transcript_dir: Path, budget: CopyBudget | None = None,
+    project: Path, *transcript_dirs: Path, budget: CopyBudget | None = None,
 ) -> None:
     """Ensure all transcripts are archived and journaled.
 
@@ -4390,8 +4590,53 @@ def _catchup_archive_and_journal(
     This is separate from _archive_and_build's synthesize_journal_stubs
     because it uses auto_extract_entry (which reads the actual transcript
     file for richer extraction) rather than synthesizing from index chunks.
+
+    Every folder is copied first, and the journal runs once over all of them.
+    A journal run per folder read each un-journaled session of the whole
+    archive again for every folder, at every session start. When a copy
+    fails, the folders copied before it are still journaled, and the error
+    goes on. Ctrl-C or an exit during a copy stops at once, with no journal
+    run; the next catch-up journals what was copied.
     """
     from synapt.recall.archive import archive_transcripts
+
+    archive_dir = project_archive_dir(project)
+    # Per name, the folder at which a run per folder first saw it, and the first
+    # folder holding it, so the journal visits names in the order it did.
+    first_seen: dict[str, tuple[int, Path]] = {}
+
+    def journal() -> None:
+        if not transcript_dirs:
+            return
+        # Journal from the archive (not source) — the archive has the full pre-/clear
+        # content, while the source may be truncated after /clear.
+        archived = {f.name for f in archive_dir.glob("*.jsonl")} if archive_dir.is_dir() else set()
+        _journal_unjournaled(project, [
+            archive_dir / name if name in archived else f  # Archive overrides source
+            for name, (_, f) in sorted(first_seen.items(), key=lambda item: (item[1][0], item[0]))
+        ])
+
+    try:
+        for n, transcript_dir in enumerate(transcript_dirs):
+            # Archive transcripts (copies from Claude Code's dir to .synapt/recall/transcripts/)
+            copied = archive_transcripts(project, transcript_dir, **({"budget": budget} if budget else {}))
+            if copied:
+                print(f"  Catch-up: archived {len(copied)} transcript(s)", file=sys.stderr)
+            for f in sorted(transcript_dir.glob("*.jsonl")):
+                first_seen.setdefault(f.name, (n, f))
+            if archive_dir.is_dir():
+                for f in sorted(archive_dir.glob("*.jsonl")):
+                    first_seen.setdefault(f.name, (n, f))
+    except Exception:
+        # Not KeyboardInterrupt or SystemExit: those stop at once, and the next start
+        # journals what this one copied.
+        journal()
+        raise
+    journal()
+
+
+def _journal_unjournaled(project: Path, transcripts: list[Path]) -> None:
+    """Write a journal entry for each of *transcripts* whose session has none, in the order given."""
     from synapt.recall.journal import (
         _journal_path,
         _read_all_session_ids,
@@ -4399,14 +4644,6 @@ def _catchup_archive_and_journal(
         auto_extract_entry,
     )
 
-    # Archive transcripts (copies from Claude Code's dir to .synapt/recall/transcripts/)
-    copied = archive_transcripts(project, transcript_dir, **({"budget": budget} if budget else {}))
-    if copied:
-        print(f"  Catch-up: archived {len(copied)} transcript(s)", file=sys.stderr)
-
-    # Journal from the archive (not source) — the archive has the full pre-/clear
-    # content, while the source may be truncated after /clear.
-    archive_dir = project_archive_dir(project)
     # Ambient (None): auto-journal writes must land in the SAME session-consistent
     # store the wake reads and the manual `recall journal` verb writes. Writing to
     # the cwd store here while readers resolve ambiently would split auto- and
@@ -4415,15 +4652,7 @@ def _catchup_archive_and_journal(
     existing_ids = _read_all_session_ids(journal_path)
     journaled = 0
 
-    # Prefer archive files; fall back to source for anything not yet archived
-    journal_files: dict[str, Path] = {}
-    for f in sorted(transcript_dir.glob("*.jsonl")):
-        journal_files[f.name] = f
-    if archive_dir.is_dir():
-        for f in sorted(archive_dir.glob("*.jsonl")):
-            journal_files[f.name] = f  # Archive overrides source
-
-    for src_file in sorted(journal_files.values(), key=lambda p: p.name):
+    for src_file in transcripts:
         # Extract session_id from this transcript
         session_id = extract_session_id(src_file)
         if not session_id or session_id in existing_ids:
@@ -5350,7 +5579,7 @@ def _precompact_journal_write(project: Path) -> None:
 
     # Ambient (None): the PreCompact auto-journal write lands in the same
     # session-consistent store the wake reads (dual-use wake fix; see
-    # _catchup_archive_and_journal for the split-store rationale).
+    # _journal_unjournaled for the split-store rationale).
     journal_file = _journal_path()
     if session_id in _read_all_session_ids(journal_file):
         logger.debug("PreCompact journal skip — session %s already journaled", session_id[:8])
@@ -6298,8 +6527,8 @@ def cmd_catchup(args: argparse.Namespace) -> None:
         dirs = project_transcript_dirs(project)
         # Session start runs this with --no-build. Run by hand without it, everything is done.
         budget = CopyBudget() if getattr(args, "no_build", False) else None
-        for transcript_dir in dirs:
-            _catchup_archive_and_journal(project, transcript_dir, *([budget] if budget else []))
+        if dirs:
+            _catchup_archive_and_journal(project, *dirs, budget=budget)
         if budget:
             _say_what_waits(budget)
         removed = compact_journal()
@@ -6376,6 +6605,29 @@ class _FullRebuild(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         namespace.full = True
         namespace.incremental = False
+
+
+class _AnyOrderParser(argparse.ArgumentParser):
+    """A parser whose options may come before, after or between its positionals.
+
+    ``pack`` has two optional positionals, the verb and the remote. Python 3.10 and
+    3.11 bind both at the first positional they meet, so in ``pack repair --write
+    REMOTE`` the remote was left over as "unrecognized arguments" (3.12 and later take
+    it). Intermixed parsing reads the options first and the positionals after, on
+    every version; help, usage and the refusal of an unknown argument stay argparse's.
+    """
+
+    _intermixed = False
+
+    def parse_known_args(self, args=None, namespace=None):
+        # On 3.10 and 3.11, parse_known_intermixed_args calls back in here.
+        if self._intermixed:
+            return super().parse_known_args(args, namespace)
+        self._intermixed = True
+        try:
+            return self.parse_known_intermixed_args(args, namespace)
+        finally:
+            self._intermixed = False
 
 
 def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
@@ -6490,19 +6742,29 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
 
     # Pack
     pack_parser = subparsers.add_parser(
-        "pack", help="Seal closed transcript sessions into a content-addressed pack + idx"
+        "pack", help="Seal closed transcript sessions into a content-addressed pack + pack index"
     )
+    pack_parser.__class__ = _AnyOrderParser
     pack_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
     pack_parser.add_argument(
         "--verify", action="store_true", help="Re-verify every existing packed segment instead of sealing"
     )
     pack_parser.add_argument(
-        "verb", nargs="?", default=None, choices=["push", "fetch"],
-        help="push to or fetch from a directory remote instead of sealing/verifying",
+        "verb", nargs="?", default=None, choices=["push", "fetch", "repair"],
+        help="push to or fetch from a directory remote instead of sealing/verifying; "
+        "repair says what a damaged pack index needs (changes nothing without --write)",
     )
     pack_parser.add_argument(
         "remote", nargs="?", default=None,
-        help="directory remote path, required with push/fetch",
+        help="directory remote path, required with push/fetch; with repair, a remote whose list may hold a session the pack cannot give back",
+    )
+    pack_parser.add_argument(
+        "--write", action="store_true",
+        help="with repair: set the pack index aside, then write the mended pack index; never touches the pack, a transcript or a remote",
+    )
+    pack_parser.add_argument(
+        "--show-text", action="store_true",
+        help="with repair: show the first words of a packed session that has no name",
     )
 
     # Stats
@@ -6519,6 +6781,12 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
         help="File holding the value to remove ('-' reads stdin); never pass the value as an argument",
     )
     redact_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
+    redact_parser.add_argument(
+        "--clean-file", action="store_true",
+        help="Then rewrite the index file, so that old bytes of the value leave it. Stop your agents first; it needs "
+             "free space of a little more than twice the file. Exit 3 means that rows still hold the value or that the file is "
+             "not clean",
+    )
 
     hidden_parser = subparsers.add_parser(
         "hidden",

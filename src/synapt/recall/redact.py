@@ -30,13 +30,22 @@ Scope, stated so the result is not read as more than it is: it reaches the one
 store it is pointed at. It does not reach copies of that store (backups, other
 gripspaces) or the session transcripts the value may also appear in; those are
 for the caller to name.
+
+Old bytes, stated: replacing a value in a row and rebuilding the word index does not take the old
+bytes out of the index FILE. SQLite keeps freed pages, and the word index holds words in small
+letters. ``clean_store_file`` is the separate step that rewrites the file and empties its log. It
+does not reach the free space of the disk itself.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import sqlite3
-from dataclasses import dataclass
+import sys
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 
 MARKER = "[redacted]"
@@ -217,7 +226,7 @@ def _rows_holding(con: sqlite3.Connection, table: str, value: str) -> int:
     if not cols:
         return 0
     n = 0
-    for row in con.execute(f"SELECT {','.join(cols)} FROM {table}"):
+    for row in con.execute(f"SELECT {','.join(_quoted(c) for c in cols)} FROM {table}"):
         if any(_cell_holds(c, value) for c in row):
             n += 1
     return n
@@ -399,3 +408,165 @@ def redact_node_value(node_id: str, value: str, jsonl_path: Path, db_path: Path 
     jsonl_left, db_left, fts_left = count_left(jsonl_path, db_path, value)
     return RedactResult(rows, jsonl_left, db_left, fts_left, bdir, count_backup_left(bdir, value),
                         count_chunks(db_path, value))
+
+
+# --- the store's file: old bytes ---
+
+CLEAN_WAIT_S = 5          # how long the file step waits for another program before it says NOT CLEAN
+_READ_BLOCK = 8 << 20
+
+HELD = "another program is using the index; stop your agents and run this again"
+NO_ROOM = "there is not enough free disk space to rewrite the index file"
+ACCESS_ROWS = "the index still holds access records that belong in access.db; run a recall search, then this again"
+FAILED = "the index file could not be rewritten"
+
+
+@dataclass
+class FileCleanResult:
+    """What ``clean_store_file`` did. Counts and table names only, never the value."""
+
+    reason: str = ""                                          # why the file was not rewritten; empty = it was
+    rows_left: dict[str, int] = field(default_factory=dict)   # table -> rows that still hold the value
+    bytes_left: int = -1      # places in the file and its log that hold the value; -1 = not looked at
+    word_left: int = -1       # places that hold its longest word, which other text may also use
+
+    @property
+    def clean(self) -> bool:
+        return not self.reason and not self.rows_left and self.bytes_left == 0
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _tables(con: sqlite3.Connection) -> tuple[list[str], list[str]]:
+    """(ordinary tables, word indexes). The tables a word index keeps for itself are in neither list."""
+    rows = con.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite~_%' ESCAPE '~'")
+    found = [(n, (q or "").upper()) for n, q in rows]
+    virtual = [n for n, q in found if q.startswith("CREATE VIRTUAL TABLE")]
+    own = {f"{v}_{part}" for v in virtual for part in ("data", "idx", "content", "docsize", "config")}
+    return ([n for n, _ in found if n not in virtual and n not in own],
+            [n for n, q in found if n in virtual and "USING FTS5" in q])
+
+
+def _sqlite_temp_dir() -> Path:
+    """The folder SQLite puts VACUUM's temporary file in."""
+    if sys.platform == "win32":
+        return Path(tempfile.gettempdir())
+    for d in (os.environ.get("SQLITE_TMPDIR"), os.environ.get("TMPDIR"), "/var/tmp", "/usr/tmp", "/tmp"):
+        if d and os.path.isdir(d) and os.access(d, os.W_OK | os.X_OK):
+            return Path(d)
+    return Path(".")
+
+
+def _log_path(db_path: Path) -> Path:
+    return db_path.with_name(db_path.name + "-wal")
+
+
+def _size_with_log(db_path: Path) -> int:
+    log = _log_path(db_path)
+    return db_path.stat().st_size + (log.stat().st_size if log.exists() else 0)
+
+
+def _room_for_one_copy(size: int) -> int:
+    """Bytes to ask for each of the two copies. The margin (an eighth, and 16 MiB) is a choice: runs on Linux
+    used 2.01 times a store of 1 GB and 2.16 times one of 30 MB, both copies together."""
+    return size + size // 8 + (16 << 20)
+
+
+def _has_room(db_path: Path) -> bool:
+    """VACUUM writes the whole file twice: to a temporary file, and to the log beside the store."""
+    need = _room_for_one_copy(_size_with_log(db_path))
+    temp = _sqlite_temp_dir()
+    here = shutil.disk_usage(db_path.parent).free
+    if os.stat(temp).st_dev == os.stat(db_path.parent).st_dev:
+        return here >= 2 * need
+    return here >= need and shutil.disk_usage(temp).free >= need
+
+
+def _places_in(path: Path, needles: set[bytes]) -> int:
+    """How often the needles stand in the bytes of ``path``, one that crosses two blocks included."""
+    if not needles or not path.exists():
+        return 0
+    n, tail, keep = 0, b"", max(map(len, needles)) - 1
+    with path.open("rb") as f:
+        while block := f.read(_READ_BLOCK):
+            buf = tail + block
+            for x in needles:
+                # A needle that ends inside the tail was counted with the block before.
+                n += buf.count(x) - tail.count(x)
+            tail = buf[-keep:] if keep else b""
+    return n
+
+
+def _bytes_left(db_path: Path, value: str) -> tuple[int, int]:
+    """(places holding the value, places holding only its longest word), in the file and its log.
+
+    0 is not proof: the word index stores words that begin alike in a shortened form, and a long value
+    can lie across two pages.
+    """
+    forms = {f.encode("utf-8", "surrogatepass") for v in (value, value.lower()) for f in _forms(v)}
+    word = max(re.findall(r"\w+", value.lower()), key=len, default="")
+    words = {word.encode("utf-8", "surrogatepass")} - forms if word else set()
+    files = (db_path, _log_path(db_path))
+    return sum(_places_in(p, forms) for p in files), sum(_places_in(p, words) for p in files)
+
+
+def _why(exc: Exception) -> str:
+    text = str(exc).lower()
+    if "locked" in text or "busy" in text:
+        return HELD
+    return NO_ROOM if "full" in text else FAILED
+
+
+def _rewrite(con: sqlite3.Connection, indexes: list[str]) -> bool:
+    """Rebuild the word indexes, rewrite the file, empty the log. False: the log could not be emptied."""
+    from synapt.recall.sharded_db import _wal_checkpoint_complete
+
+    # The rebuild comes first: old words are live pages of the index until then, and VACUUM keeps live pages.
+    con.execute("BEGIN IMMEDIATE")
+    for name in indexes:
+        con.execute(f"INSERT INTO {_quoted(name)}({_quoted(name)}) VALUES('rebuild')")
+    con.execute("COMMIT")
+    con.execute("VACUUM")
+    return _wal_checkpoint_complete(con)
+
+
+def clean_store_file(db_path: Path, value: str) -> FileCleanResult:
+    """Take old bytes of ``value`` out of the index file. Run it after the redact, with no agent on the store.
+
+    It rewrites the whole file, so it needs room and others wait for it. Before anything is written it
+    asks for the write lock; when another program has it, the file is left as it was. A row that still
+    holds the value is counted and named by table, not changed.
+    """
+    from synapt.recall.sharded_db import _wal_checkpoint_complete
+    from synapt.recall.storage import _ACCESS_TABLES, RecallDB
+
+    if not value:
+        raise EmptyValue()
+    res = FileCleanResult()
+    con = sqlite3.connect(str(db_path), timeout=CLEAN_WAIT_S, isolation_level=None)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("ROLLBACK")
+        # Opening the store finishes a move of access rows to access.db that was stopped halfway. That move
+        # remembers row numbers, and VACUUM may give new ones to a table without an integer primary key.
+        RecallDB(db_path).close()
+        tables, indexes = _tables(con)
+        if any(con.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone() for t in _ACCESS_TABLES if t in tables):
+            res.reason = ACCESS_ROWS
+            return res
+        res.rows_left = {t: n for t in tables if (n := _rows_holding(con, _quoted(t), value))}
+        if not _has_room(db_path):
+            res.reason = NO_ROOM
+        elif not _wal_checkpoint_complete(con) or not _rewrite(con, indexes):
+            res.reason = HELD
+    except (sqlite3.Error, OSError) as exc:
+        if con.in_transaction:
+            con.execute("ROLLBACK")
+        res.reason = _why(exc)
+    finally:
+        con.close()
+    if not res.reason:
+        res.bytes_left, res.word_left = _bytes_left(db_path, value)
+    return res

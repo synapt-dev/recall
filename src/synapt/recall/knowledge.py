@@ -7,15 +7,20 @@ Nodes are also indexed in SQLite for FTS5 search.
 
 from __future__ import annotations
 
+import io
 import json
+import logging
 import math
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
 from synapt.recall.core import project_data_dir
 from synapt.recall._llm_util import truncate_at_word as _tw
+
+logger = logging.getLogger(__name__)
 
 
 VALID_CATEGORIES = frozenset({
@@ -172,17 +177,19 @@ def _max_revision_for_id(node_id: str, path: Path) -> int | None:
     if not path.exists():
         return None
     best: int | None = None
-    with open(path, encoding="utf-8") as fh:
+    needle = node_id.encode("utf-8", "surrogatepass")
+    # Bytes, so a line that is no UTF-8 is passed over like any other line that cannot be read, and stops no save.
+    with open(path, "rb") as fh:
         for line in fh:
             line = line.strip()
             # cheap pre-filter before parsing: most lines are other ids
-            if not line or node_id not in line:
+            if not line or needle not in line:
                 continue
             try:
-                record = json.loads(line)
-            except ValueError:
+                record = json.loads(line.decode("utf-8-sig"))
+            except (ValueError, RecursionError):
                 continue
-            if record.get("id") != node_id:
+            if not isinstance(record, dict) or record.get("id") != node_id:
                 continue
             revision = record.get("revision", 0)
             revision = revision if isinstance(revision, int) else 0
@@ -234,9 +241,9 @@ def append_node(node: KnowledgeNode, path: Path | None = None) -> Path:
     record = node.to_dict()
     record["revision"] = _next_revision(prior)
     _scrub_record(record)
-    from synapt.recall._filelock import lock_exclusive, write_line
-    with open(path, "a+", encoding="utf-8") as f:
-        lock_exclusive(f)
+    from synapt.recall._filelock import write_line
+    from synapt.recall.journal import _open_locked
+    with _open_locked(path, "a+") as f:  # a save that waited for a rewrite writes to the new file
         write_line(f, json.dumps(record))
     return path
 
@@ -332,22 +339,13 @@ def _newest_records(path: Path) -> tuple[list[KnowledgeNode], int]:
     A fact whose newest record is damaged, or cannot be told, is left out whole: an older line of it may show a
     state that it no longer has.
     """
-    nodes, damaged, unsure = [], 0, set()
-    with open(path, "rb") as f:
-        for line in f:
-            if not line.strip():
-                continue
-            try:
-                node = KnowledgeNode.from_dict(json.loads(line))
-            except (AttributeError, TypeError, ValueError):
-                damaged += 1
-                continue
-            if not isinstance(node.id, str) or not node.id:
-                damaged += 1
-            elif type(node.revision) is not int:
-                unsure.add(node.id)
-            else:
-                nodes.append(node)
+    facts, unreadable = _scan(path)
+    nodes, damaged, unsure = [], len(unreadable), set()
+    for node in facts:
+        if type(node.revision) is not int:
+            unsure.add(node.id)
+        else:
+            nodes.append(node)
     newest = [n for n in _dedup_nodes(nodes) if n.id not in unsure]
     usable = [n for n in newest if _can_be_indexed(n)]
     return usable, damaged + len(unsure) + len(newest) - len(usable)
@@ -394,19 +392,111 @@ def index_saved_facts(db, path: Path) -> tuple[int, int]:
     return len(changed), damaged
 
 
-def _read_all_nodes(path: Path) -> list[KnowledgeNode]:
-    """Read every node from a knowledge JSONL file."""
-    nodes = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
+_warned: set[tuple[str, int]] = set()
+
+
+def _scan(path: Path) -> tuple[list[KnowledgeNode], list[bytes]]:
+    """Every fact in the file at *path*, and every other line that is not blank, as its bytes without the newline.
+
+    A line is cut at b"\\n" only, so a "\\r" in a line stays in it. A line that is no UTF-8, no JSON, or JSON that is no
+    fact with a word for an id cannot be read. It stops nothing: it is said once, and a rewrite of the file keeps it.
+    The line is decoded as strict UTF-8 first (a byte order mark at its start is let through): json.loads of bytes
+    would also take half a character pair written raw, or a line in UTF-16, and the index cannot hold the first.
+    """
+    nodes, unreadable, first = [], [], 0
+    with open(path, "rb") as f:
+        for number, raw in enumerate(f, 1):
+            line = raw[:-1] if raw.endswith(b"\n") else raw
+            if not line.strip():
                 continue
             try:
-                nodes.append(KnowledgeNode.from_dict(json.loads(line)))
-            except (json.JSONDecodeError, TypeError):
-                continue
-    return nodes
+                node = KnowledgeNode.from_dict(json.loads(line.decode("utf-8-sig")))
+            except (AttributeError, TypeError, ValueError, RecursionError):
+                node = None
+            if node is None or not isinstance(node.id, str) or not node.id:
+                unreadable.append(line)
+                first = first or number
+            else:
+                nodes.append(node)
+    if unreadable and (str(path), len(unreadable)) not in _warned:
+        _warned.add((str(path), len(unreadable)))
+        logger.warning("%s: %d line(s) could not be read (first at line %d); they are kept as they are",
+                       path, len(unreadable), first)
+    return nodes, unreadable
+
+
+def unreadable_lines(path: Path) -> list[bytes]:
+    """The lines of the knowledge file at *path* that hold no fact, as their bytes; a rewrite of the file keeps them."""
+    return _scan(path)[1] if path.exists() else []
+
+
+def _write_kept(f, nodes: list[KnowledgeNode], kept: list[bytes]) -> None:
+    """Write *nodes* as JSON lines, then each line of *kept* as it was, to the file *f* opened in bytes."""
+    for node in nodes:
+        f.write(json.dumps(node.to_dict()).encode("utf-8") + b"\n")
+    for line in kept:
+        f.write(line + b"\n")
+
+
+@contextmanager
+def _store_locked(path: Path, create: bool = False):
+    """Hold the lock a save takes, on the file at *path*, for a whole read and rewrite; yield its handle in bytes.
+
+    A save locks knowledge.jsonl itself. A rewrite that locked any other file did not stop a save landing between
+    its read and its replace, and the replace dropped that fact without a word. So every rewrite reads after this
+    lock and replaces with :func:`_replace_store` before leaving. The open and the second look are journal's
+    ``_open_locked``: a save that waited wakes on a file no longer at *path*, and opens the new one.
+
+    Yields None when there is no file and *create* is False. The lock is not taken twice in one process: a flock on a
+    second handle of the same file waits on the first, so nothing called inside may save to *path*.
+
+    The handle is opened to write: on NFS, Linux turns a flock into a byte-range lock, and an exclusive one needs a
+    handle open for writing. Only where the rewrite is a rename, and the user may not write the file, is it opened to
+    read, which a local disk's flock allows: that file is still read, and still replaced through its folder, as
+    before the lock.
+    """
+    from synapt.recall.journal import _RENAME_OVER_OPEN, _open_locked
+
+    try:
+        f = _open_locked(path, "a+b" if create else "r+b")
+    except FileNotFoundError:
+        if create:
+            raise
+        yield None
+        return
+    except PermissionError as refused:
+        if not _RENAME_OVER_OPEN:
+            raise
+        try:
+            f = _open_locked(path, "rb")
+        except FileNotFoundError:
+            raise refused from None  # no file to read, and none may be made: as before the lock
+    with f:
+        yield f
+
+
+def _replace_store(f, path: Path, data: bytes) -> None:
+    """Put *data* in the place of the file at *path*, whose lock *f* holds (see :func:`_store_locked`).
+
+    Windows does not rename over a file that is open, and the lock keeps it open, so there the file is rewritten in
+    place, as compact_journal does: a stop there can cut it short.
+    """
+    from synapt.recall.journal import _RENAME_OVER_OPEN
+
+    if _RENAME_OVER_OPEN:
+        from synapt.recall.archive import _replace_text
+
+        _replace_text(path, data)
+    else:
+        f.seek(0)
+        f.truncate(0)
+        f.write(data)
+        f.flush()
+
+
+def _read_all_nodes(path: Path) -> list[KnowledgeNode]:
+    """Read every node from a knowledge JSONL file."""
+    return _scan(path)[0]
 
 
 def read_nodes(
@@ -538,9 +628,9 @@ def batch_update_nodes(
     if not to_append:
         return 0
     path.parent.mkdir(parents=True, exist_ok=True)
-    from synapt.recall._filelock import lock_exclusive, write_line
-    with open(path, "a+", encoding="utf-8") as f:
-        lock_exclusive(f)
+    from synapt.recall._filelock import write_line
+    from synapt.recall.journal import _open_locked
+    with _open_locked(path, "a+") as f:
         for node in to_append:
             write_line(f, json.dumps(node.to_dict()))
     return len(to_append)
@@ -555,22 +645,18 @@ def compact_knowledge(path: Path | None = None) -> int:
     Returns the number of duplicate entries removed.
     """
     path = path or _knowledge_path()
-    if not path.exists():
-        return 0
-    raw = _read_all_nodes(path)
-    deduped = _dedup_nodes(raw)
-    removed = len(raw) - len(deduped)
-    if removed == 0:
-        return 0
-    deduped.sort(key=lambda n: n.created_at)
-    from synapt.recall._filelock import lock_exclusive
-    tmp = path.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        lock_exclusive(f)
-        for node in deduped:
-            f.write(json.dumps(node.to_dict()) + "\n")
-        f.flush()
-    tmp.replace(path)
+    with _store_locked(path) as held:
+        if held is None:
+            return 0
+        raw, unreadable = _scan(path)
+        deduped = _dedup_nodes(raw)
+        removed = len(raw) - len(deduped)
+        if removed == 0:
+            return 0
+        deduped.sort(key=lambda n: n.created_at)
+        buf = io.BytesIO()
+        _write_kept(buf, deduped, unreadable)
+        _replace_store(held, path, buf.getvalue())
     return removed
 
 
@@ -794,20 +880,20 @@ def dedup_knowledge_nodes(
             if n.id in dirty_ids:
                 n.updated_at = now
         active_by_id = {n.id: n for n in active}
-        all_file_nodes = _dedup_nodes(_read_all_nodes(kn_path))
-        final: list[KnowledgeNode] = []
-        for node in all_file_nodes:
-            # Use the mutated in-memory version if available
-            final.append(active_by_id.get(node.id, node))
-        final.sort(key=lambda n: n.created_at)
-        from synapt.recall._filelock import lock_exclusive
-        tmp = kn_path.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            lock_exclusive(f)
-            for node in final:
-                f.write(json.dumps(node.to_dict()) + "\n")
-            f.flush()
-        tmp.replace(kn_path)
+        # Read again under the save lock and hold it to the replace, so a fact saved since the read above is kept.
+        with _store_locked(kn_path) as held:
+            if held is None:
+                return 0
+            file_nodes, unreadable = _scan(kn_path)
+            all_file_nodes = _dedup_nodes(file_nodes)
+            final: list[KnowledgeNode] = []
+            for node in all_file_nodes:
+                # Use the mutated in-memory version if available
+                final.append(active_by_id.get(node.id, node))
+            final.sort(key=lambda n: n.created_at)
+            buf = io.BytesIO()
+            _write_kept(buf, final, unreadable)
+            _replace_store(held, kn_path, buf.getvalue())
         # The rewrite above changed node statuses and the survivor's sources in
         # the jsonl only. Search and quick read the DB, so without this a
         # merged duplicate stays active there (and is served beside its

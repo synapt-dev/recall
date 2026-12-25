@@ -182,7 +182,7 @@ def test_last_byte_is_read_under_the_lock(tmp_path):
 def test_damaged_pack_index_line_is_named(tmp_path):
     idx = transcript_pack.idx_path(tmp_path)
     idx.parent.mkdir(parents=True)
-    good = json.dumps({"session_id": "s1", "sha256": "a"})
+    good = json.dumps({"session_id": "s1", "sha256": "a", "pack_offset": 0, "compressed_length": 0, "raw_length": 0})
     idx.write_text(good + '\n{"session_id": "s2", "sha\n', encoding="utf-8")
 
     with pytest.raises(transcript_pack.PackIndexDamaged) as err:

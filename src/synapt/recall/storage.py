@@ -451,6 +451,13 @@ def _decay_from(last_accessed: str, half_life_days: float = 30.0) -> float:
         return 1.0
 
 
+def _inode(path: Path) -> int | None:
+    try:
+        return os.stat(path).st_ino
+    except OSError:
+        return None
+
+
 @contextlib.contextmanager
 def _access_migrate_lock(index_path: Path | str):
     """Exclusive access.migrate.lock beside the store, held for one move (fcntl on Unix, msvcrt on Windows)."""
@@ -586,7 +593,8 @@ CREATE TABLE IF NOT EXISTS query_tail_cursors (
     suppresses_base INTEGER NOT NULL DEFAULT 0,
     latest_projected_timestamp TEXT NOT NULL DEFAULT '',
     last_attempt_at TEXT NOT NULL,
-    last_success_at TEXT NOT NULL
+    last_success_at TEXT NOT NULL,
+    turn_numbers_proven INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -1143,6 +1151,8 @@ class RecallDB:
 
     # This connection's data_version when it opened (None until it has); see data_version().
     data_version_at_open: int | None = None
+    # The inode of the file this connection opened (None if unknown); see _open_with_race_retry.
+    inode_at_open: int | None = None
     first_chunk_row_at_open: int | None = None
 
     def __init__(self, db_path: Path | str, deadline: float | None = None):
@@ -1450,10 +1460,16 @@ class RecallDB:
             with open(lock_path, "a+") as lock_file:
                 lock_exclusive(lock_file)
                 try:
+                    before = _inode(self._path)
                     self._conn = self._connect()
                     # Read before anything else on this connection: a commit by another connection after
                     # this point moves data_version(), so a reader that keeps this value sees it.
                     self.data_version_at_open = self.data_version()
+                    # The file this connection opened, looked at before and after the connect: if a file was
+                    # put under the name between the two, which one it holds is unknown, and None never
+                    # matches a later stat, so a reader keeping it treats the file as replaced.
+                    after = _inode(self._path)
+                    self.inode_at_open = after if before == after else None
                     self._ensure_schema()
                     self.first_chunk_row_at_open = self.first_chunk_row()
                     return
@@ -1557,6 +1573,13 @@ class RecallDB:
             self._conn.execute(
                 "ALTER TABLE query_tail_cursors "
                 "ADD COLUMN observed_prefix_sha256 TEXT NOT NULL DEFAULT ''"
+            )
+        # 0 on every cursor written before turn numbers counted from a split turn's first part, and on any row
+        # an older release writes, since its INSERT OR REPLACE leaves the column out.
+        if "turn_numbers_proven" not in query_tail_cursor_columns:
+            self._conn.execute(
+                "ALTER TABLE query_tail_cursors "
+                "ADD COLUMN turn_numbers_proven INTEGER NOT NULL DEFAULT 0"
             )
         self._migrate_chunks_table()
         # session_overview's GROUP BY session_id aggregates timestamp,
@@ -2220,7 +2243,8 @@ class RecallDB:
         row = self._conn.execute(
             "SELECT byte_offset, byte_length, turn_index, timestamp, transcript_path "
             "FROM chunks WHERE session_id = ? AND turn_index >= 0 "
-            "AND byte_offset >= 0 ORDER BY byte_offset DESC LIMIT 1",
+            # Every part of a split turn shares its byte_offset; the start is the first part.
+            "AND byte_offset >= 0 ORDER BY byte_offset DESC, turn_index ASC LIMIT 1",
             (session_id,),
         ).fetchone()
         if row is None:
@@ -2320,7 +2344,8 @@ class RecallDB:
                 " rewind_offset, rewind_turn_index, source_size, source_mtime_ns, "
                 " observed_prefix_sha256, "
                 " suppresses_base, latest_projected_timestamp, last_attempt_at, "
-                " last_success_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " last_success_at, turn_numbers_proven) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     source_key,
                     session_id,
@@ -2335,6 +2360,7 @@ class RecallDB:
                     cursor.get("latest_projected_timestamp", ""),
                     cursor["last_attempt_at"],
                     cursor["last_success_at"],
+                    int(cursor.get("turn_numbers_proven", False)),
                 ),
             )
 
@@ -3687,46 +3713,47 @@ class RecallDB:
         REPLACE made a new row each time: every vector was lost, and the delete it does fires no trigger,
         so the words of the old text stayed in the word index.)
         """
-        cur = self._conn.cursor()
-        for node in nodes:
-            cur.execute(
-                "INSERT INTO knowledge "
-                "(id, content, category, confidence, source_sessions, "
-                " created_at, updated_at, status, superseded_by, "
-                " contradiction_note, tags, "
-                " valid_from, valid_until, version, lineage_id, "
-                " source_turns, source_offsets) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET "
-                "embedding = CASE WHEN knowledge.content IS excluded.content THEN knowledge.embedding END, "
-                "content = excluded.content, category = excluded.category, "
-                "confidence = excluded.confidence, source_sessions = excluded.source_sessions, "
-                "created_at = excluded.created_at, updated_at = excluded.updated_at, "
-                "status = excluded.status, superseded_by = excluded.superseded_by, "
-                "contradiction_note = excluded.contradiction_note, tags = excluded.tags, "
-                "valid_from = excluded.valid_from, valid_until = excluded.valid_until, "
-                "version = excluded.version, lineage_id = excluded.lineage_id, "
-                "source_turns = excluded.source_turns, source_offsets = excluded.source_offsets",
-                (
-                    node["id"],
-                    node["content"],
-                    node.get("category", ""),
-                    node.get("confidence", 0.5),
-                    json.dumps(node.get("source_sessions", [])),
-                    node.get("created_at", ""),
-                    node.get("updated_at", ""),
-                    node.get("status", "active"),
-                    node.get("superseded_by", ""),
-                    node.get("contradiction_note", ""),
-                    json.dumps(node.get("tags", [])),
-                    node.get("valid_from"),
-                    node.get("valid_until"),
-                    node.get("version", 1),
-                    node.get("lineage_id", ""),
-                    json.dumps(node.get("source_turns", [])),
-                    json.dumps(node.get("source_offsets", [])),
-                ),
-            )
+        # Python 3.11 keeps the file open after a refused write until its cursor is closed; Windows cannot delete it then.
+        with contextlib.closing(self._conn.cursor()) as cur:
+            for node in nodes:
+                cur.execute(
+                    "INSERT INTO knowledge "
+                    "(id, content, category, confidence, source_sessions, "
+                    " created_at, updated_at, status, superseded_by, "
+                    " contradiction_note, tags, "
+                    " valid_from, valid_until, version, lineage_id, "
+                    " source_turns, source_offsets) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    "embedding = CASE WHEN knowledge.content IS excluded.content THEN knowledge.embedding END, "
+                    "content = excluded.content, category = excluded.category, "
+                    "confidence = excluded.confidence, source_sessions = excluded.source_sessions, "
+                    "created_at = excluded.created_at, updated_at = excluded.updated_at, "
+                    "status = excluded.status, superseded_by = excluded.superseded_by, "
+                    "contradiction_note = excluded.contradiction_note, tags = excluded.tags, "
+                    "valid_from = excluded.valid_from, valid_until = excluded.valid_until, "
+                    "version = excluded.version, lineage_id = excluded.lineage_id, "
+                    "source_turns = excluded.source_turns, source_offsets = excluded.source_offsets",
+                    (
+                        node["id"],
+                        node["content"],
+                        node.get("category", ""),
+                        node.get("confidence", 0.5),
+                        json.dumps(node.get("source_sessions", [])),
+                        node.get("created_at", ""),
+                        node.get("updated_at", ""),
+                        node.get("status", "active"),
+                        node.get("superseded_by", ""),
+                        node.get("contradiction_note", ""),
+                        json.dumps(node.get("tags", [])),
+                        node.get("valid_from"),
+                        node.get("valid_until"),
+                        node.get("version", 1),
+                        node.get("lineage_id", ""),
+                        json.dumps(node.get("source_turns", [])),
+                        json.dumps(node.get("source_offsets", [])),
+                    ),
+                )
         self._conn.commit()
 
     @contextlib.contextmanager
