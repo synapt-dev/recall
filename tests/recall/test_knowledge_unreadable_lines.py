@@ -194,7 +194,8 @@ def _archive_with(tmp_path, a, extra):
     out, _ = export_recall_archive(a, tmp_path / "a.synapt-archive")
     ex = tmp_path / "ex"
     with tarfile.open(out) as t:
-        t.extractall(ex, filter="data")
+        # Python before 3.10.12 has no extraction filter; the archive is one this row just made.
+        t.extractall(ex, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
     with open(ex / "knowledge.jsonl", "ab") as f:
         f.write(b"".join(x + b"\n" for x in extra))
     bad = tmp_path / "a-bad.synapt-archive"
@@ -291,8 +292,11 @@ def test_the_real_save_listing_and_compact_beside_a_bad_line(tmp_path, monkeypat
     from synapt.recall.server import recall_save
 
     monkeypatch.chdir(tmp_path)
-    assert "Error" not in recall_save(content="the nightly backup runs at two")
+    # This row saves for real, so it owns its store itself: the override wins over whatever the shell sets.
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(tmp_path))
     kn = K._knowledge_path()
+    assert tmp_path.resolve() in kn.resolve().parents
+    assert "Error" not in recall_save(content="the nightly backup runs at two")
     assert kn.is_file()
     with open(kn, "ab") as f:
         f.write(BAD + b"\n")
