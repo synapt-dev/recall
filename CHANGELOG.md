@@ -33,6 +33,13 @@ All notable changes to synapt are documented here.
   it brought. Both now add the counts, weight the average score by them, and keep each
   query of the day once. A roll-up that is stopped partway leaves the log as it was.
   History already lost this way does not come back.
+- **`recall pack repair` mends a damaged transcript pack index.** Without `--write` it
+  only reads and reports. With `--write` it holds the index lock for the whole run, sets
+  the old index aside under a new name it prints, and renames a new index over it. A lost
+  row is made again only when whole, its session named by the loose transcript with the
+  same sha256 or by a remote the person names. While one packed session has no name,
+  nothing changes. It never writes the pack, deletes a transcript or touches a remote.
+  Seal and fetch now append to the index that is at its path once they hold the lock.
 - **A damaged transcript pack index now says so in one line.** When a line of the pack
   index could not be read, `recall pack`, `recall pack --verify`, `recall pack push` and
   `recall pack fetch` stopped with a Python traceback. They now print the one sentence

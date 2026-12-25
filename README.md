@@ -666,6 +666,13 @@ Search a prior fix:
 synapt recall search "why did we disable snippets in retrieval-only mode"
 ```
 
+See what a damaged transcript pack index needs, then mend it (the old index is set aside first):
+
+```bash
+synapt recall pack repair
+synapt recall pack repair --write
+```
+
 Find a file’s prior context (an MCP tool your agent calls):
 
 ```python

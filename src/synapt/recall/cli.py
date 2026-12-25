@@ -2517,6 +2517,9 @@ def _cmd_pack(args: argparse.Namespace) -> None:
     # remote directory -- neither needs a project transcript directory, so
     # this must run before that resolution too.
     verb = getattr(args, "verb", None)
+    if verb == "repair":
+        _cmd_pack_repair(args, index_dir)
+        return
     if verb in ("push", "fetch"):
         from synapt.recall import transcript_pack_origin as tpo
 
@@ -2596,6 +2599,63 @@ def _cmd_pack(args: argparse.Namespace) -> None:
         for r in failed:
             print(f"seal {r.session_id[:8]} verify=FAILED", file=sys.stderr)
         sys.exit(1)
+
+
+def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
+    """Say what a damaged pack idx needs; with --write, mend it. Exit 0 only
+    when the idx has nothing left to mend."""
+    import datetime
+
+    from synapt.recall import transcript_pack as tp
+    from synapt.recall.core import project_transcript_dir
+
+    write = getattr(args, "write", False)
+    remote = getattr(args, "remote", None)
+    try:
+        result = tp.repair_idx(
+            index_dir,
+            [project_transcript_dir(Path.cwd())],
+            Path(remote) if remote else None,
+            write=write,
+        )
+    except OSError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    for number, line in result.damaged_lines:
+        print(f"line {number}: damaged ({len(line)} bytes)")
+    for row, where in result.remade:
+        print(f"session {row['session_id']}: row lost, made again whole from {where}")
+    for member in result.nameless:
+        when = (
+            datetime.datetime.fromtimestamp(member["mtime"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+            if member["mtime"] else "date unknown"
+        )
+        print(f"packed session with no name: sealed {when}, {member['raw_length']} bytes, sha256 {member['sha256']}")
+        if getattr(args, "show_text", False):
+            print(f"  first words: {member['head'][:120].decode('utf-8', 'replace')!r}")
+    if result.unended_tail is not None:
+        print(f"the pack ends in a member that does not end, at byte {result.unended_tail}; left as it is")
+
+    if result.stopped:
+        print(
+            f"Stopped: {len(result.nameless)} packed session(s) have no name, so nothing was changed. "
+            f"Put the transcript with that sha256 back in its folder, or name the remote that holds it: "
+            f"synapt recall pack repair <remote>",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not result.to_mend:
+        print("Nothing to mend.")
+        return
+    if not write:
+        print(
+            f"Would make {len(result.remade)} row(s) again and drop {len(result.damaged_lines)} damaged line(s); "
+            f"run again with --write to do it."
+        )
+        sys.exit(1)
+    print(f"Set the idx as it was aside at {result.set_aside}")
+    print(f"Made {len(result.remade)} row(s) again and dropped {len(result.damaged_lines)} damaged line(s).")
 
 
 def resolve_model_states() -> list[tuple[str, str, str]]:
@@ -6509,12 +6569,21 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
         "--verify", action="store_true", help="Re-verify every existing packed segment instead of sealing"
     )
     pack_parser.add_argument(
-        "verb", nargs="?", default=None, choices=["push", "fetch"],
-        help="push to or fetch from a directory remote instead of sealing/verifying",
+        "verb", nargs="?", default=None, choices=["push", "fetch", "repair"],
+        help="push to or fetch from a directory remote instead of sealing/verifying; "
+        "repair says what a damaged idx needs (changes nothing without --write)",
     )
     pack_parser.add_argument(
         "remote", nargs="?", default=None,
-        help="directory remote path, required with push/fetch",
+        help="directory remote path, required with push/fetch; with repair, a remote whose list may name a lost session",
+    )
+    pack_parser.add_argument(
+        "--write", action="store_true",
+        help="with repair: set the idx aside, then write the mended idx; never touches the pack, a transcript or a remote",
+    )
+    pack_parser.add_argument(
+        "--show-text", action="store_true",
+        help="with repair: show the first words of a packed session that has no name",
     )
 
     # Stats

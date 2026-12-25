@@ -63,7 +63,8 @@ def test_damaged_idx_prints_the_sentence_alone(world, verb):
     assert done.returncode == 1, (done.stdout, done.stderr)
     assert done.stderr == (
         f"Error: line 3 of {idx} is damaged and cannot be read; the packed "
-        f"sessions are not touched, so keep the pack folder as it is\n"
+        f"sessions are not touched, so keep the pack folder as it is and run "
+        f"`synapt recall pack repair` to see what can be mended\n"
     )
     assert "Traceback" not in done.stdout + done.stderr
     assert done.stdout == ""
