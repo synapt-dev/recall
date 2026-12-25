@@ -54,10 +54,13 @@ All notable changes to synapt are documented here.
   that session's name with another sha256 and whether its start holds the session, and
   exits 1. `recall pack --verify` says such a session in one line,
   `UNREADABLE`, checks the rest and exits 1; `recall pack fetch` refuses a damaged
-  segment in its own words where it stopped with a traceback.
+  segment in its own words where it stopped with a traceback. On Python 3.10 and 3.11
+  every pack verb now takes its options before, after or between its words: an option
+  before the remote, as in `recall pack repair --write REMOTE`, left the remote
+  "unrecognized", and the same held for `recall pack push` and `recall pack fetch`.
 - **A damaged transcript pack index now says so in one line.** When a line of the pack
   index could not be read, or lacked one of its five fields (session, sha256, offset and
-  the two lengths, each of its own type), `recall pack`, `recall pack --verify`, `recall pack push` and
+  the two lengths, each of its own type, the offset below 2**63), `recall pack`, `recall pack --verify`, `recall pack push` and
   `recall pack fetch` stopped with a Python traceback. They now print the one sentence
   that names the line and the file and points to `recall pack repair`, and exit with
   code 1. Nothing in the pack folder is changed.

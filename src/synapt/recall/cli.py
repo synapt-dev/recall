@@ -6512,6 +6512,29 @@ class _FullRebuild(argparse.Action):
         namespace.incremental = False
 
 
+class _AnyOrderParser(argparse.ArgumentParser):
+    """A parser whose options may come before, after or between its positionals.
+
+    ``pack`` has two optional positionals, the verb and the remote. Python 3.10 and
+    3.11 bind both at the first positional they meet, so in ``pack repair --write
+    REMOTE`` the remote was left over as "unrecognized arguments" (3.12 and later take
+    it). Intermixed parsing reads the options first and the positionals after, on
+    every version; help, usage and the refusal of an unknown argument stay argparse's.
+    """
+
+    _intermixed = False
+
+    def parse_known_args(self, args=None, namespace=None):
+        # On 3.10 and 3.11, parse_known_intermixed_args calls back in here.
+        if self._intermixed:
+            return super().parse_known_args(args, namespace)
+        self._intermixed = True
+        try:
+            return self.parse_known_intermixed_args(args, namespace)
+        finally:
+            self._intermixed = False
+
+
 def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     """Build the full `synapt recall` argument parser.
 
@@ -6626,6 +6649,7 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     pack_parser = subparsers.add_parser(
         "pack", help="Seal closed transcript sessions into a content-addressed pack + pack index"
     )
+    pack_parser.__class__ = _AnyOrderParser
     pack_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
     pack_parser.add_argument(
         "--verify", action="store_true", help="Re-verify every existing packed segment instead of sealing"

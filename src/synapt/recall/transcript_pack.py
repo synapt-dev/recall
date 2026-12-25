@@ -134,14 +134,15 @@ def _parse_idx_line(line: bytes):
 
 def _row_shape_ok(row) -> bool:
     """A row has its five fields: two strings and three whole numbers of
-    nought or more (True and False are not numbers here). Every writer
-    (seal, fetch, repair) has always written all five."""
+    nought or more (True and False are not numbers here), the offset below
+    2**63, past which no file can seek. Every writer (seal, fetch, repair)
+    has always written all five."""
     if not isinstance(row, dict):
         return False
     if not all(isinstance(row.get(k), str) for k in ("session_id", "sha256")):
         return False
     return all(type(row.get(k)) is int and row[k] >= 0
-               for k in ("pack_offset", "compressed_length", "raw_length"))
+               for k in ("pack_offset", "compressed_length", "raw_length")) and row["pack_offset"] < 2**63
 
 
 def _file_name_ok(session_id: str) -> bool:

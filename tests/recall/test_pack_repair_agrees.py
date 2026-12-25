@@ -134,6 +134,20 @@ def test_false_is_not_an_offset(world):
     assert "line 1 of " in done.stderr and " is damaged and cannot be read" in done.stderr
 
 
+@pytest.mark.parametrize("offset", [10**30, 2**63])
+def test_an_offset_no_file_can_reach_is_a_wrong_shape(world, offset):
+    # no file offset reaches 2**63: seek once ended verify in a traceback there
+    lines = world["whole"].split(b"\n")
+    row = json.loads(lines[1])
+    row["pack_offset"] = offset
+    lines[1] = json.dumps(row).encode()
+    world["idx"].write_bytes(b"\n".join(lines))
+    done = verify(world)
+    assert done.returncode == 1
+    assert "Traceback" not in done.stderr, done.stderr
+    assert "line 2 of " in done.stderr and " is damaged and cannot be read" in done.stderr
+
+
 @needs_rename_over_open
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no 0600 mode bits to keep")
 def test_the_copy_set_aside_has_the_index_mode(world):
