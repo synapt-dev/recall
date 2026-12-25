@@ -3247,6 +3247,11 @@ def recall_contradict(
             return f"Corrected: '{old_node_id}' superseded with: {corrected[:100]}{taken_out}"
 
         return f"Unknown action: {action}. Use 'list', 'resolve', 'flag', 'forget', or 'correct'."
+    except _IndexBehind as exc:
+        return (
+            f"Corrected in knowledge.jsonl, but the index could not be written ({exc}), "
+            f"so search can still show the old fact until the next sync.{taken_out}"
+        )
     except Exception as exc:
         return f"Contradiction management failed: {exc}"
     finally:
@@ -3441,9 +3446,6 @@ def _apply_supersession(
     # contradicted record is a strictly newer version of this node id, so no
     # ordering question arises even if the records are ever read out of order.
     new_id = uuid.uuid4().hex[:12]
-    _mark_superseded(
-        db, old_node, successor_id=new_id, lineage_id=lineage_id, reason=reason, now=now,
-    )
 
     from synapt.recall.knowledge import (
         KnowledgeNode,
@@ -3471,20 +3473,45 @@ def _apply_supersession(
         "version": old_version + 1,
         "lineage_id": lineage_id,
     }
-    db.upsert_knowledge_node(new_node)
     # The replacement is a NEW node the jsonl has never carried, so it needs an
     # append rather than an update. Leaving it db-only would repeat the defect
     # from the other direction: the sync would not carry it, and the successor
     # would be invisible to every jsonl-derived reader.
+    #
+    # ORDER: the new fact goes into both stores BEFORE the old one is marked,
+    # and each file write comes before its index write. Marking first meant a
+    # stop left the old fact superseded by a fact no store held, and marking the
+    # old one in the index before the new one is there hid both from search
+    # until a sync. A stop after the new fact and before the mark leaves both
+    # facts active; nothing is lost.
+    #
+    # If the index refuses the new fact, the old one is still marked in the
+    # file but left active in the index, so search shows the old state until
+    # the next sync, as the reply says.
     append_node(KnowledgeNode.from_dict(new_node), kn_path)
+    index_error = None
+    try:
+        db.upsert_knowledge_node(new_node)
+    except sqlite3.Error as exc:
+        index_error = exc
+    _mark_superseded(
+        db, old_node, successor_id=new_id, lineage_id=lineage_id, reason=reason, now=now,
+        index=index_error is None,
+    )
+    if index_error is not None:
+        raise _IndexBehind(index_error) from index_error
 
 
-def _mark_superseded(db, old_node: dict, successor_id: str, lineage_id: str | None, reason: str, now: str) -> None:
+def _mark_superseded(
+    db, old_node: dict, successor_id: str, lineage_id: str | None, reason: str, now: str,
+    index: bool = True,
+) -> None:
     """Mark *old_node* contradicted and superseded by *successor_id*, in both stores.
 
     The one update dict for both supersession paths (a minted replacement, or an
     existing successor named by ``recall_contradict(action="correct",
-    successor_node_id=...)``), so the two cannot drift.
+    successor_node_id=...)``), so the two cannot drift. ``index=False`` writes
+    the file only, for a successor the index refused.
     """
     from synapt.recall.knowledge import KnowledgeNode, _knowledge_path, append_node, update_node
 
@@ -3504,8 +3531,9 @@ def _mark_superseded(db, old_node: dict, successor_id: str, lineage_id: str | No
     # lineage would read A v2, B v3, C v3 instead of 1, 2, 3. The newest-record
     # question is `revision`'s job, and `update_node` owns that bump.
     old_node.update(updates)
-    db.upsert_knowledge_node(old_node)
 
+    # FILE FIRST, then the index: a stop between them leaves the file ahead, and
+    # the next sync copies it over the index.
     kn_path = _knowledge_path()
     if not update_node(old_node["id"], updates, kn_path):
         # `update_node` returns False for a node the jsonl does not carry — a
@@ -3517,6 +3545,16 @@ def _mark_superseded(db, old_node: dict, successor_id: str, lineage_id: str | No
         # `append_node` stamps the revision from the file, so this transition
         # does not set one itself.
         append_node(KnowledgeNode.from_dict(old_node), kn_path)
+    if not index:
+        return
+    try:
+        db.upsert_knowledge_node(old_node)
+    except sqlite3.Error as exc:
+        raise _IndexBehind(exc) from exc
+
+
+class _IndexBehind(Exception):
+    """knowledge.jsonl holds the change but the index write failed; a sync finishes it."""
 
 
 def _apply_contest_resolution(
@@ -4114,9 +4152,22 @@ def recall_save(
                     "updated_at": now,
                 }
                 existing.update(updates)
-                db.upsert_knowledge_node(existing)
+                # FILE FIRST. The sync copies knowledge.jsonl over the index, so a
+                # process stopped between the two writes must leave the file ahead:
+                # index first meant the next sync made the fact active again.
                 from synapt.recall.knowledge import update_node, _knowledge_path
-                update_node(node_id, updates, _knowledge_path())
+                in_file = update_node(node_id, updates, _knowledge_path())
+                try:
+                    db.upsert_knowledge_node(existing)
+                except sqlite3.Error as exc:
+                    if not in_file:
+                        # A node the file lacks: nothing was written, as before.
+                        raise
+                    return (
+                        f"Knowledge node {node_id} is retracted in knowledge.jsonl, but the "
+                        f"index could not be written ({exc}), so search can still show it "
+                        f"until the next sync."
+                    )
                 # db.close() handled by finally below
                 _invalidate_cache()
                 return f"Knowledge node retracted: {node_id}. Hidden from search, preserved for audit."

@@ -374,9 +374,9 @@ def index_saved_facts(db, path: Path) -> tuple[int, int]:
     Returns how many were written, and how many lines or facts of the file were left out as damaged.
 
     A fact the index does not have is added with the status it has in the file. One that both have is replaced only
-    when the file's version is later and says something else. Every other row stays as it is: a retract writes the
-    index first, so where the index is ahead the file must not undo it. When nothing differs nothing is written,
-    because a running server watches the index for changes.
+    when the file's version is later and says something else. Every other row stays as it is: the answer to a contest
+    writes the index first, so where the index is ahead the file must not undo it. When nothing differs nothing is
+    written, because a running server watches the index for changes.
 
     What is written is read again under the write lock. A redaction cleans the file first and the index second, so
     either the clean file is read here, or its index step comes after this write.
