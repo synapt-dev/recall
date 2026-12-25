@@ -5,6 +5,20 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **A search keeps its answer when the source results cannot be counted.** When a search
+  matched a memory file (such as a Claude Code `memory/` folder), it needed tiktoken and its
+  o200k file to cut that part to size. Without tiktoken (a plain `pip install synapt`), or
+  when the file could not be fetched, `recall_search` failed and the transcript results went
+  with it; `recall_code` lost its code hits the same way. With no network the search could
+  wait without end. Now the source part is left out and one line says why: without tiktoken
+  it says to run `pip install "synapt[source-render]"`; when the fetch fails or is slow it
+  says how long ago, and when recall will try again by itself. The line names the kind of
+  error and not its text, since that text can hold a proxy address. A search waits at most 5
+  seconds for the first load. A failed load, or one still hanging, is tried again after 10
+  minutes, so a connection that died during the first fetch no longer needs a restart, and
+  the rest of the answer is as it would be with no memory files. A memory file that quotes a
+  special token such as `<|endoftext|>` no longer fails the search either. With a working
+  counter nothing changes.
 - **On Windows with Python 3.11, an import that stops at a saved fact the index cannot hold
   gives the real error.** It said that a file was being used by another process, since the
   index it was building was still open when its folder was cleared away. The import still
