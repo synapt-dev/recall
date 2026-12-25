@@ -48,8 +48,8 @@ All notable changes to synapt are documented here.
 - **A damaged transcript pack index now says so in one line.** When a line of the pack
   index could not be read, `recall pack`, `recall pack --verify`, `recall pack push` and
   `recall pack fetch` stopped with a Python traceback. They now print the one sentence
-  that names the line and the file, and exit with code 1. Nothing in the pack folder is
-  changed. A way to mend the index is not part of this change.
+  that names the line and the file and points to `recall pack repair`, and exit with
+  code 1. Nothing in the pack folder is changed.
 - **A stopped journal compaction no longer loses your journal.** Compaction rewrote
   `journal.jsonl` in place, so a session-start hook or import that was killed partway
   through left the journal cut short: the handoff and every checkpoint after the stop
