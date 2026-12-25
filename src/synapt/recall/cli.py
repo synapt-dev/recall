@@ -2885,11 +2885,14 @@ def cmd_redact(args: argparse.Namespace) -> None:
     """Remove one value from every row of a knowledge node, in the jsonl and the index.
 
     Exit 0: the value is gone from every place checked. 3: counts above 0 remain (printed, never
-    the value). 4: the node id has no row. 5: the value is empty. 6: the value sits in a structural
-    field (an id, status, date, category, session id); nothing was written. Counts only, never the value.
+    the value), or --clean-file could not clean the index file. 4: the node id has no row. 5: the value
+    is empty. 6: the value sits in a structural field (an id, status, date, category, session id);
+    nothing was written. Counts only, never the value.
     """
     from synapt.recall import redact as _redact
-    from synapt.recall.sharding import live_store_path
+    from synapt.recall.core import BEFORE_IMPORT_PREFIX
+    from synapt.recall.sharded_db import ShardedRecallDB
+    from synapt.recall.sharding import is_sharded, list_shards, live_store_path
 
     raw = sys.stdin.read() if args.value_file == "-" else Path(args.value_file).read_text(encoding="utf-8")
     value = raw[:-1] if raw.endswith("\n") else raw
@@ -2907,6 +2910,10 @@ def cmd_redact(args: argparse.Namespace) -> None:
     except _redact.NodeNotFound:
         print(f"redact: no row for node {args.id} in {jsonl}; nothing was written", file=sys.stderr)
         sys.exit(4)
+    except sqlite3.OperationalError:
+        print("redact: NOT DONE: another program is using the index, or it could not be written. knowledge.jsonl may "
+              "already be rewritten, the index is not. Stop your agents and run this again", file=sys.stderr)
+        sys.exit(3)
     print(
         f"redact: rewrote {res.rows_rewritten} row(s) of {args.id}; left in knowledge.jsonl: {res.jsonl_left}, "
         f"in the index tables: {res.db_left}, in knowledge_fts: {res.fts_left}, in the masked backup "
@@ -2916,9 +2923,68 @@ def cmd_redact(args: argparse.Namespace) -> None:
         f"redact: NOT touched by this command: transcript chunks still holding the value: {res.chunks_left} "
         "(-1 = not measured); other stores and their backups were not opened."
     )
+    print("redact: also not touched: journals, saved transcripts, channel messages, compaction summaries and reminders. "
+          "If the value is in a journal or a transcript, a later build can bring it back into the index.")
+    if db.exists():
+        print(
+            "redact: also not touched: access.db, which keeps what you searched for. If you searched for this value, "
+            "it is still there."
+        )
+        if is_sharded(index_dir):
+            whole = index_dir / "recall.db"
+            # The same question an open asks: with no shard at all, recall reads the transcripts from recall.db.
+            has_shards = bool(list_shards(ShardedRecallDB._data_shard_dir(index_dir)))
+            if has_shards:
+                print("redact: this store keeps its transcripts in other files (shards), which were not opened; "
+                      "the transcript count above does not cover them.")
+            if whole.exists() and not has_shards:
+                print(f"redact: also not touched: {whole}. It can still hold the value. Do NOT delete it: this store has "
+                      "no other transcript files, and recall still reads your transcripts from it. The transcript count "
+                      "above does not cover it.")
+            elif whole.exists():
+                print(f"redact: also not touched: {whole}, the index file from before this store was split. It can still "
+                      "hold the value. Delete it, and any file beside it whose name begins with recall.db, when you no "
+                      "longer need it.")
+    for kept in sorted(p for p in index_dir.glob(".split_tmp_*") if p.is_dir()):
+        print(f"redact: also not touched: {kept}, left by a split that was stopped. It can still hold the value. Delete "
+              "it when no split is running.")
+    store = index_dir.parent
+    for kept in sorted(p for p in (*store.parent.glob(BEFORE_IMPORT_PREFIX + "*"), *store.glob("index.*")) if p.is_dir()):
+        print(f"redact: also not touched: {kept}, kept from an import. It can still hold the value. Delete it when you "
+              "no longer need it.")
+    for kept in sorted(p for p in index_dir.glob("*.corrupt-*") if p.is_file()):
+        print(f"redact: also not touched: {kept}, set aside by an earlier load as damaged. It can still hold the value, "
+              "and facts that are nowhere else. Delete it when you no longer need them.")
+    file_clean = True
+    if db.exists() and not args.clean_file:
+        print("redact: old bytes of the value can still be in the index file. To clear them, stop your agents and "
+              "run the same command with --clean-file.")
+    elif db.exists():
+        file_clean = _clean_store_file(db, value)
     if not res.clean:
         print("redact: the value is still held (counts above); other rows or copies carry it", file=sys.stderr)
+    if not (res.clean and file_clean):
         sys.exit(3)
+
+
+def _clean_store_file(db: Path, value: str) -> bool:
+    """The --clean-file step of ``recall redact``: rewrite the index file and say what is left. True = clean."""
+    from synapt.recall import redact as _redact
+
+    print(f"redact: rewriting {db}; on a large store this can take minutes, and other programs wait for it", flush=True)
+    done = _redact.clean_store_file(db, value)
+    for table, count in done.rows_left.items():
+        print(f"redact: {table}: {count} row(s) still hold the value; this command does not change them", file=sys.stderr)
+    if done.reason:
+        print(f"redact: index file NOT CLEAN: {done.reason}. What was redacted above stays redacted", file=sys.stderr)
+    elif not done.clean:
+        print(f"redact: index file NOT CLEAN: the value is in {done.bytes_left} place(s) of it", file=sys.stderr)
+    else:
+        print("redact: index file rewritten; no copy of the value was found in it. Old copies in the free space of "
+              "the disk are not reached.")
+    if not done.reason and done.word_left:
+        print(f"redact: the longest word of the value is in {done.word_left} place(s) of the file; other text may use it too")
+    return done.clean
 
 
 def cmd_stats(args: argparse.Namespace) -> None:
@@ -6715,6 +6781,12 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
         help="File holding the value to remove ('-' reads stdin); never pass the value as an argument",
     )
     redact_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
+    redact_parser.add_argument(
+        "--clean-file", action="store_true",
+        help="Then rewrite the index file, so that old bytes of the value leave it. Stop your agents first; it needs "
+             "free space of a little more than twice the file. Exit 3 means that rows still hold the value or that the file is "
+             "not clean",
+    )
 
     hidden_parser = subparsers.add_parser(
         "hidden",
