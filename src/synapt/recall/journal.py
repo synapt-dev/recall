@@ -433,7 +433,7 @@ def _open_locked(path: Path, mode: str):
     """
     from synapt.recall._filelock import lock_exclusive
     for look in range(_LOOKS):
-        f = open(path, mode, encoding="utf-8")
+        f = open(path, mode) if "b" in mode else open(path, mode, encoding="utf-8")
         try:
             lock_exclusive(f)
             if not _RENAME_OVER_OPEN or look == _LOOKS - 1:

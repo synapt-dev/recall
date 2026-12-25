@@ -83,6 +83,17 @@ All notable changes to synapt are documented here.
   lacks. sentence-transformers 6.3.0 asks for those files, so the records are there; with an
   older one, such as 5.2.3, they are not and the load is as before. A cache that lacks any of
   these loads the old way, which downloads what is missing.
+- **One damaged line in the saved facts no longer stops saving.** A line of
+  `knowledge.jsonl` that was not UTF-8 made every save, list, update, compact and merge
+  import fail; a line that was not a fact was deleted the next time the file was
+  compacted or merged. Now such a line is passed over, recall warns once how many lines
+  it could not read, and every rewrite of the file keeps them as they were. Importing the
+  same archive twice adds its unreadable lines once.
+- **A fact saved while the saved facts are tidied is no longer lost.** Compact, the dedup
+  pass and a merge import rewrote `knowledge.jsonl` under a lock on another file, so a
+  save that landed between their read and their replace was dropped without a word. Now
+  each holds the lock a save takes, on the file itself, from its read to its replace, and
+  a save that waited writes to the new file.
 - **A build brings back saved facts that the index lacks.** Facts are kept in
   `knowledge.jsonl` and in the index. When the index was lost, moved aside or missed a
   write, search did not find those facts, most builds did not put them back, and nothing

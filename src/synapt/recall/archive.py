@@ -566,8 +566,10 @@ def _merge_jsonl_lines(src_path: Path, dst_path: Path, *, journal: bool = False)
     return added
 
 
-def _replace_text(path: Path, text: str) -> None:
+def _replace_text(path: Path, text: str | bytes) -> None:
     """Write *text* to a second name and rename it over *path*: a stop leaves the old file or the new one, never half.
+
+    Bytes are written as they are; text as UTF-8, with the line ends of the platform.
 
     The second name is always the same, so call it with the build lock held. A linked *path* stays a link, and a file
     that was closed to others stays closed.
@@ -579,7 +581,7 @@ def _replace_text(path: Path, text: str) -> None:
     mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
     # The mode is there before the first word is: a chmod afterwards would leave the text open for a moment.
     fd = os.open(half, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
+    with os.fdopen(fd, "wb") if isinstance(text, bytes) else os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
     if mode is not None:
         os.chmod(half, mode)  # gives back what the umask took
@@ -611,10 +613,21 @@ def _merge_reminders(src_path: Path, dst_path: Path) -> None:
     _replace_text(dst_path, json.dumps(list(merged.values()), indent=2, sort_keys=True))
 
 
-def _write_knowledge_jsonl(nodes: list[dict], path: Path) -> None:
-    """Rewrite ``knowledge.jsonl`` from deduplicated knowledge nodes."""
+def _write_knowledge_jsonl(nodes: list[dict], path: Path, keep: list[bytes] = (), held=None) -> None:
+    """Rewrite ``knowledge.jsonl`` from deduplicated knowledge nodes, then the lines *keep* that held no fact, as they were.
+
+    *held* is the save lock the caller took on *path* before it read the file; without one this takes it.
+    """
+    from synapt.recall.knowledge import _replace_store, _store_locked
+
     ordered = sorted(nodes, key=lambda n: (n.get("updated_at", ""), n.get("id", "")))
-    _replace_text(path, "".join(json.dumps(node, sort_keys=True) + "\n" for node in ordered))
+    text = "".join(json.dumps(node, sort_keys=True) + "\n" for node in ordered).encode("utf-8")
+    data = text + b"".join(line + b"\n" for line in keep)
+    if held is not None:
+        _replace_store(held, path, data)
+        return
+    with _store_locked(path, create=True) as f:
+        _replace_store(f, path, data)
 
 
 def _merge_knowledge_nodes(local_nodes: list[dict], imported_nodes: list[dict]) -> list[dict]:
@@ -1121,15 +1134,32 @@ def import_recall_archive(
         if imported_summaries.is_file() and not (data_dir / imported_summaries.name).exists():
             shutil.copy2(imported_summaries, data_dir / imported_summaries.name)
 
-        from synapt.recall.knowledge import read_nodes
+        from synapt.recall.knowledge import _store_locked, read_nodes, unreadable_lines
 
         # Regenerate knowledge.jsonl from merged DB state if we have one.
         merged_chunks, _manifest, merged_nodes, _pending = _load_index_state(data_dir / "index", with_text=False)
-        if merged_nodes:
-            # What another program saved or changed since the merge read the file stays; a sync takes it into the index.
-            late = {n.id: n.to_dict() for n in read_nodes(data_dir / "knowledge.jsonl") if n.to_dict() != saved.get(n.id)}
-            merged_nodes = [n for n in merged_nodes if n.get("id") not in late] + list(late.values())
-            _write_knowledge_jsonl(merged_nodes, data_dir / "knowledge.jsonl")
+        kn = data_dir / "knowledge.jsonl"
+        brought = unreadable_lines(extracted_dir / "knowledge.jsonl")
+        # The store's file is read under the lock a save takes, held to the replace, so no save lands in between.
+        with _store_locked(kn, create=bool(merged_nodes or brought)) as held:
+            # A line of either file that holds no fact is kept as it was. One the store has already is not added
+            # again, so the same archive imported twice adds its lines once.
+            keep = unreadable_lines(kn)
+            seen, added = set(keep), 0
+            for line in brought:
+                if line not in seen:
+                    seen.add(line)
+                    keep.append(line)
+                    added += 1
+            unreadable = len(keep)
+            # With no fact on either side the file is still written when the archive brings lines, or they would be
+            # lost.
+            if merged_nodes or added:
+                # What another program saved or changed since the merge read the file stays; a sync takes it into
+                # the index.
+                late = {n.id: n.to_dict() for n in read_nodes(kn) if n.to_dict() != saved.get(n.id)}
+                merged_nodes = [n for n in merged_nodes if n.get("id") not in late] + list(late.values())
+                _write_knowledge_jsonl(merged_nodes, kn, keep, held)
 
         summary = dict(manifest)
         summary.update(merged_index_stats)
@@ -1138,6 +1168,7 @@ def import_recall_archive(
             summary["source_data_dir"] = source_store
         summary["data_dir"] = str(data_dir)
         summary["mode"] = "merge"
+        summary["saved_lines_unreadable"] = unreadable
         summary["settings_skipped"] = settings_skipped
         summary["session_count"] = len({c.session_id for c in merged_chunks})
         return summary
