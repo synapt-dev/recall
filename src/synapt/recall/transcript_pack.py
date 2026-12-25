@@ -502,12 +502,16 @@ def _same_name(row: dict, dirs: list[Path]) -> tuple[list[Path], list[tuple[Path
         p = d / f"{sid}.jsonl"
         if not p.is_file():
             continue
+        # In chunks, never held whole: a damaged row can claim any length.
+        sha, left = hashlib.sha256(), length
         try:
             with p.open("rb") as f:
-                head = f.read(length)
+                while left and (chunk := f.read(min(left, CHUNK_SIZE))):
+                    sha.update(chunk)
+                    left -= len(chunk)
         except OSError:
             continue
-        found.append((p, len(head) == length and hashlib.sha256(head).hexdigest() == row.get("sha256")))
+        found.append((p, left == 0 and sha.hexdigest() == row.get("sha256")))
     return looked, found
 
 

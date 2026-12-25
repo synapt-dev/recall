@@ -148,6 +148,33 @@ def test_an_offset_no_file_can_reach_is_a_wrong_shape(world, offset):
     assert "line 2 of " in done.stderr and " is damaged and cannot be read" in done.stderr
 
 
+@pytest.mark.parametrize("length", [2**63, 2**63 - 1])
+def test_a_raw_length_no_file_has_is_one_line_beside_a_changed_transcript(world, length):
+    lines = world["whole"].splitlines()
+    row = json.loads(lines[1])
+    row["raw_length"] = length
+    lines[1] = json.dumps(row).encode()
+    world["idx"].write_bytes(b"\n".join(lines) + b"\n")
+    loose = world["transcripts"] / f"{row['session_id']}.jsonl"
+    loose.write_bytes(b"another text of the same name\n")
+    done = run(world)
+    assert "Traceback" not in done.stderr, done.stderr
+    assert done.returncode == 1
+    assert f"session {row['session_id']}" in done.stdout, done.stdout
+
+
+def test_a_loose_file_is_matched_by_its_first_bytes_in_chunks(world, monkeypatch):
+    """The first raw_length bytes and no more, with the length off a chunk edge and on one."""
+    monkeypatch.setattr(tp, "CHUNK_SIZE", 16)
+    p = world["transcripts"] / "grown.jsonl"
+    for length in (1, 15, 16, 17, 32, 40):
+        sealed = bytes(range(65, 65 + length))
+        row = {"session_id": "grown", "raw_length": length, "sha256": hashlib.sha256(sealed).hexdigest()}
+        for text, want in ((sealed, True), (sealed + b"more", True), (b"x" + sealed, False), (sealed[:-1], False)):
+            p.write_bytes(text)
+            assert tp._same_name(row, [world["transcripts"]])[1] == [(p, want)], (length, text)
+
+
 @needs_rename_over_open
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no 0600 mode bits to keep")
 def test_the_copy_set_aside_has_the_index_mode(world):
