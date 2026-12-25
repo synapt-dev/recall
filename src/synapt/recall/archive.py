@@ -530,18 +530,31 @@ def _merge_transcript_archives(src_dir: Path, dst_dir: Path) -> int:
     return merged
 
 
-def _merge_jsonl_lines(src_path: Path, dst_path: Path) -> int:
-    """Append unique raw JSONL lines from *src_path* into *dst_path*."""
+def _merge_jsonl_lines(src_path: Path, dst_path: Path, *, journal: bool = False) -> int:
+    """Append unique raw JSONL lines from *src_path* into *dst_path*.
+
+    A *journal* is opened with the journal's own lock and second look, and the lines already there are read only once
+    the lock is held: a compaction renames a new file over the journal, and what was read or written before is lost.
+    """
     if not src_path.exists():
         return 0
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    existing = set()
-    if dst_path.exists():
-        with open(dst_path, encoding="utf-8") as f:
-            existing = {line.rstrip("\n") for line in f if line.strip()}
+    if journal:
+        from synapt.recall.journal import _open_locked
+
+        out = _open_locked(dst_path, "a+")
+        out.seek(0)
+        existing = {line.rstrip("\n") for line in out if line.strip()}
+        out.seek(0, 2)
+    else:
+        existing = set()
+        if dst_path.exists():
+            with open(dst_path, encoding="utf-8") as f:
+                existing = {line.rstrip("\n") for line in f if line.strip()}
+        out = open(dst_path, "a", encoding="utf-8")
 
     added = 0
-    with open(dst_path, "a", encoding="utf-8") as out:
+    with out:
         with open(src_path, encoding="utf-8") as src:
             for line in src:
                 raw = line.rstrip("\n")
@@ -1009,7 +1022,7 @@ def import_recall_archive(
                     _merge_transcript_archives(src_transcripts, dst_wt / "transcripts")
                 src_journal = wt_dir / "journal.jsonl"
                 if src_journal.is_file():
-                    _merge_jsonl_lines(src_journal, dst_wt / "journal.jsonl")
+                    _merge_jsonl_lines(src_journal, dst_wt / "journal.jsonl", journal=True)
                     compact_journal(dst_wt / "journal.jsonl")
 
         # Merge channels by appending unique JSONL lines. Leave local DB/cursors intact.
