@@ -19,6 +19,16 @@ All notable changes to synapt are documented here.
   says in one line when there are any. The clean-up at the end of `synapt recall
   consolidate` follows the same rule; the check consolidate makes on each new fact is
   unchanged.
+- **A stopped journal compaction no longer loses your journal.** Compaction rewrote
+  `journal.jsonl` in place, so a session-start hook or import that was killed partway
+  through left the journal cut short: the handoff and every checkpoint after the stop
+  were gone, with no error. Compaction now writes a second file and renames it over the
+  journal, so a stop leaves the old journal or the new one, never half. An entry written
+  while a compaction was running is kept too, and a journal that is a link stays a link.
+  An import that merges a journal now waits for a running compaction as well. On Windows
+  the journal is still rewritten in place, so a stop there can still cut it short.
+  Restart your agent after the update: a recall from before it that is still running
+  can write an entry to the old journal while a new one compacts, and that entry is lost.
 - **A build brings back saved facts that the index lacks.** Facts are kept in
   `knowledge.jsonl` and in the index. When the index was lost, moved aside or missed a
   write, search did not find those facts, most builds did not put them back, and nothing
