@@ -142,8 +142,11 @@ def _copied_up_to_an_index(directory: Path) -> Path:
     (directory / "recall.db-wal").write_bytes(log[:kept])
     con = sqlite3.connect(f"{(directory / 'recall.db').resolve().as_uri()}?mode=ro", uri=True)
     try:
-        assert con.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
-        assert "missing from index" in con.execute("PRAGMA integrity_check(1)").fetchone()[0]
+        # SQLite 3.44 answers a read-only check of a full-text table with one row that
+        # says it could not write; that row says nothing about the store.
+        assert all(row == "ok" or row.endswith("attempt to write a readonly database")
+                   for (row,) in con.execute("PRAGMA quick_check"))
+        assert any("missing from index" in row for (row,) in con.execute("PRAGMA integrity_check"))
     finally:
         con.close()
     return directory / "recall.db"
