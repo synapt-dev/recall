@@ -260,6 +260,9 @@ def redact_db(db_path: Path, node_id: str, value: str) -> None:
     con = sqlite3.connect(str(db_path), timeout=30)
     try:
         with con:
+            # The lock comes before the read. A build that is writing the old text would else end after this read, and
+            # its row would keep the value.
+            con.execute("BEGIN IMMEDIATE")
             for table, where, args, content in (("knowledge", "id = ?", (node_id,), CONTENT_KEYS),
                                                 ("pending_contradictions", "1 = 1", (), PENDING_CONTENT)):
                 cols = [c for c in _text_cols(con, table) if c in content]
