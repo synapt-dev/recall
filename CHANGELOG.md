@@ -5,6 +5,17 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **A split store answers its first search after a rest much sooner; a store that was never
+  split sees no change.** Before the first search answers, the load reads the text of every
+  chunk to decide whether vectors need building. A store split into shards with
+  `synapt recall split`, once a build has written it again, keeps each shard oldest first
+  on disk, and that read walked it backwards, which with the disk cache empty is slow. It
+  now reads each shard in ranges in the order it lies on disk, for the same result. On
+  made-up split stores with the cache empty, 10,000 chunks (190 MB) went from 12.9 to 2.6
+  seconds and 30,000 chunks (567 MB) from 40.8 to 8.3 seconds. A store that was never
+  split, which is what the usual build makes, is read as before: about 22 seconds at
+  30,000 chunks (320 MB) with the cache empty, before and after. A much larger store was
+  not measured.
 - **A search keeps its answer when the source results cannot be counted.** When a search
   matched a memory file (such as a Claude Code `memory/` folder), it needed tiktoken and its
   o200k file to cut that part to size. Without tiktoken (a plain `pip install synapt`), or
