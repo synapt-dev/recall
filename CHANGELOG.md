@@ -43,8 +43,16 @@ All notable changes to synapt are documented here.
   The repair reads the whole pack, going on past a session that was cut short, so a row
   after it is made again too; a missing or empty pack index is said, and `--write` makes
   every row again. A damaged line beside a session cut short stops the run with nothing
-  changed, and a stopped run leaves no new file in the folder. A seal running beside a
-  repair leaves one row for its session.
+  changed, and a refused run leaves no new file in the folder. A seal running beside a
+  repair leaves one row for its session. When a whole row has no whole session of its
+  sha256 at its place in the pack (the pack cut before or inside it, missing, empty, or
+  bytes that hash to another sha256), the repair names that session, says where a whole
+  copy is (its loose transcript, or the remote with a quoted `gunzip -c` line that never
+  writes over a file) or which folders and remote were looked at, names a loose file of
+  that session's name with another sha256 and whether its start holds the session, and
+  exits 1. `recall pack --verify` says such a session in one line,
+  `UNREADABLE`, checks the rest and exits 1; `recall pack fetch` refuses a damaged
+  segment in its own words where it stopped with a traceback.
 - **A damaged transcript pack index now says so in one line.** When a line of the pack
   index could not be read, `recall pack`, `recall pack --verify`, `recall pack push` and
   `recall pack fetch` stopped with a Python traceback. They now print the one sentence

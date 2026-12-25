@@ -13,9 +13,16 @@ from pathlib import Path
 
 import pytest
 
+from synapt.recall import journal
 from synapt.recall import transcript_pack as tp
 from synapt.recall import transcript_pack_origin as tpo
 from synapt.recall.core import project_slug
+
+# --write refuses on Windows by design (a pack index cannot be renamed over
+# while it is open there), so a row that expects a mend cannot run there
+needs_rename_over_open = pytest.mark.skipif(
+    not journal._RENAME_OVER_OPEN,
+    reason="pack repair --write refuses on Windows: the pack index cannot be renamed over while it is open")
 
 SESSIONS = ("aaaa1111", "bbbb2222", "cccc3333")
 
@@ -76,6 +83,7 @@ def test_without_write_nothing_changes_not_even_a_file(world):
     assert {n: (tp.pack_dir(world["index"]) / n).read_bytes() for n in names(world)} == before
 
 
+@needs_rename_over_open
 def test_write_sets_aside_then_mends_and_a_seal_and_verify_follow(world):
     damaged = cut(world, 3)
     pack = tp.pack_path(world["index"]).read_bytes()
@@ -96,6 +104,7 @@ def test_write_sets_aside_then_mends_and_a_seal_and_verify_follow(world):
     assert tp.verify_pack(world["index"]).all_ok
 
 
+@needs_rename_over_open
 def test_second_write_changes_nothing(world):
     cut(world, 3)
     assert run(world, "--write").returncode == 0
@@ -105,6 +114,7 @@ def test_second_write_changes_nothing(world):
     assert (names(world), world["idx"].read_bytes()) == after_first
 
 
+@needs_rename_over_open
 @pytest.mark.parametrize("lines", [(2,), (1, 3)], ids=["middle", "two"])
 def test_middle_and_two_damaged_lines(world, lines):
     cut(world, *lines)
@@ -113,6 +123,7 @@ def test_middle_and_two_damaged_lines(world, lines):
     assert rows(world["idx"].read_bytes()) == rows(world["whole"])
 
 
+@needs_rename_over_open
 def test_cut_inside_a_letter(world):
     cut(world, 3, tail=b'"\xc3')
     sentence = subprocess.run([sys.executable, "-m", "synapt.recall.cli", "pack", "--index", str(world["index"])],
@@ -124,6 +135,7 @@ def test_cut_inside_a_letter(world):
     assert world["idx"].read_bytes() == world["whole"]
 
 
+@needs_rename_over_open
 def test_one_nameless_session_stays_stopped(world):
     damaged = cut(world, 3)
     away = world["tmp"] / "away"
@@ -141,6 +153,7 @@ def test_one_nameless_session_stays_stopped(world):
     assert "cccc3333 said hello" in shown.stdout
 
 
+@needs_rename_over_open
 def test_named_remote_names_the_session(world):
     remote = world["tmp"] / "remote"
     remote.mkdir()
@@ -156,6 +169,7 @@ def test_named_remote_names_the_session(world):
         [tpo.MANIFEST_FILENAME] + [f"{r['sha256']}.gz" for r in tp.read_idx(world["index"])])
 
 
+@needs_rename_over_open
 def test_seal_append_waiting_on_the_lock_lands_in_the_new_idx(world, monkeypatch):
     cut(world, 3)
     copied, go = threading.Event(), threading.Event()
@@ -205,6 +219,7 @@ main()
 '''
 
 
+@needs_rename_over_open
 @pytest.mark.parametrize("point", ["copy", "half", "renamed"])
 def test_a_stop_after_each_write_leaves_old_or_new(world, point):
     damaged = cut(world, 3)

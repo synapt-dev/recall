@@ -11,7 +11,7 @@ import pytest
 from synapt.recall import journal
 from synapt.recall import transcript_pack as tp
 
-from tests.recall.test_pack_repair import cut, names, run, world  # noqa: F401
+from tests.recall.test_pack_repair import cut, names, needs_rename_over_open, run, world  # noqa: F401
 
 
 def tear_then_seal(world, *new):
@@ -34,6 +34,7 @@ def test_a_seal_after_a_torn_member_packs_after_it(world):
     assert tp.verify_pack(world["index"]).all_ok
 
 
+@needs_rename_over_open
 def test_damaged_line_after_a_torn_member_stops_and_changes_nothing(world):
     data = tear_then_seal(world, "eeee5555")
     lines = data.split(b"\n")
@@ -49,6 +50,7 @@ def test_damaged_line_after_a_torn_member_stops_and_changes_nothing(world):
     assert names(world) == before
 
 
+@needs_rename_over_open
 def test_a_lost_row_after_a_torn_member_is_made_again(world):
     data = tear_then_seal(world, "eeee5555")
     world["idx"].write_bytes(b"".join(l + b"\n" for l in data.split(b"\n")[:-2]))
@@ -58,6 +60,7 @@ def test_a_lost_row_after_a_torn_member_is_made_again(world):
     assert world["idx"].read_bytes() == data
 
 
+@needs_rename_over_open
 @pytest.mark.parametrize("empty", [False, True], ids=["missing", "empty"])
 def test_no_pack_index_says_so_and_write_makes_every_row(world, empty):
     if empty:
@@ -75,6 +78,7 @@ def test_no_pack_index_says_so_and_write_makes_every_row(world, empty):
     assert names(world) == ["sessions.idx.jsonl", "sessions.pack"]
 
 
+@needs_rename_over_open
 def test_a_stopped_write_with_no_pack_index_leaves_the_folder_as_it_was(world):
     world["idx"].unlink()
     sorted(world["transcripts"].glob("*.jsonl"))[0].unlink()
@@ -101,6 +105,7 @@ tp.seal_closed_sessions(Path(sys.argv[1]), Path(sys.argv[2]))
 """
 
 
+@needs_rename_over_open
 def test_a_running_seal_and_a_repair_leave_one_row(world):
     (world["transcripts"] / "eeee5555.jsonl").write_text('{"turn": 1}\n')
     script = world["tmp"] / "child.py"
@@ -140,3 +145,21 @@ def test_on_windows_the_line_says_what_is_true(world, monkeypatch, capsys):
     assert stop.value.code == 1
     assert "run again with --write" not in out
     assert "cannot mend it on Windows yet" in out
+
+
+def test_on_windows_write_refuses_and_changes_nothing(world, monkeypatch, capsys):
+    # runs on every system, so the refusal is held where --write rows skip
+    cut(world, 3)
+    before = {n: (tp.pack_dir(world["index"]) / n).read_bytes() for n in names(world)}
+    monkeypatch.setattr(journal, "_RENAME_OVER_OPEN", False)
+    monkeypatch.chdir(world["project"])
+    for k, v in world["env"].items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(sys, "argv", ["synapt", "pack", "repair", "--index", str(world["index"]), "--write"])
+    from synapt.recall import cli
+    with pytest.raises(SystemExit) as stop:
+        cli.main()
+    err = capsys.readouterr().err
+    assert stop.value.code == 1
+    assert "pack repair --write cannot rename over an open pack index on Windows yet" in err
+    assert {n: (tp.pack_dir(world["index"]) / n).read_bytes() for n in names(world)} == before

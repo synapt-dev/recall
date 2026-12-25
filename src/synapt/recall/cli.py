@@ -2565,7 +2565,9 @@ def _cmd_pack(args: argparse.Namespace) -> None:
             print(f"verify {session_id[:8]} LENGTH_MISMATCH", file=sys.stderr)
         for session_id in result.boundary_violation:
             print(f"verify {session_id[:8]} BOUNDARY_VIOLATION", file=sys.stderr)
-        print(f"Verified {len(result.ok)} OK, {len(result.sha_mismatch) + len(result.length_mismatch) + len(result.boundary_violation)} failed.")
+        for session_id, why in result.unreadable:
+            print(f"verify {session_id[:8]} UNREADABLE: {why}", file=sys.stderr)
+        print(f"Verified {len(result.ok)} OK, {len(result.sha_mismatch) + len(result.length_mismatch) + len(result.boundary_violation) + len(result.unreadable)} failed.")
         if not result.all_ok:
             sys.exit(1)
         return
@@ -2599,6 +2601,10 @@ def _cmd_pack(args: argparse.Namespace) -> None:
         for r in failed:
             print(f"seal {r.session_id[:8]} verify=FAILED", file=sys.stderr)
         sys.exit(1)
+
+
+# the gunzip line repair prints is for sh; on Windows it names the file alone
+_SH_LINE = os.name != "nt"
 
 
 def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
@@ -2638,6 +2644,44 @@ def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
             print(f"  first words: {member['head'][:120].decode('utf-8', 'replace')!r}")
     for begin, end in result.unaccounted:
         print(f"bytes {begin} to {end} of the pack hold a session that was cut short; they are left as they are")
+    for row, loose, seg, looked, same_name in result.unreadable:
+        said = (f"session {row['session_id']}: no whole session is at its row's place in the pack "
+                f"(cut, past its end, or bytes that hash to another sha256), so it cannot be read from the pack; ")
+        if loose:
+            print(said + f"a whole copy is the loose transcript {loose}, which is read as it is")
+        elif seg and not _SH_LINE:
+            print(said + f"a whole copy is at {seg}, a gzip file of the session; no command to get it "
+                  f"back is printed, as none has been run on Windows")
+        elif seg:
+            # a name in this folder that is not there yet; the subshell's
+            # noclobber refuses if one appears before the line is run
+            target = f"{row['session_id']}.jsonl"
+            n = 1
+            while os.path.lexists(target):
+                n += 1
+                target = f"{row['session_id']}.restored-{n}.jsonl"
+            print(said + f"a whole copy is at {seg}; get it back with: "
+                  f"(set -C; gunzip -c -- {shlex.quote(str(seg))} > {shlex.quote(target)})")
+        else:
+            where = ", ".join(str(d) for d in looked) or "no folder"
+            there = (f"and none at the remote {remote}" if remote
+                     else "no remote was named, and a remote may hold it")
+            print(said + f"no loose transcript with its sha256 in {where}; {there}")
+        for path, holds in (s for s in same_name if str(s[0]) != loose):
+            if holds:
+                print(f"  {path} has another sha256; its first {row['raw_length']} bytes hash to the row, "
+                      f"so it holds the session")
+            else:
+                print(f"  {path} has another sha256 and its first {row['raw_length']} bytes do not hash to the row")
+
+    def _unreadable_exit():
+        # rc 1: a session the index names cannot be read, so the pack is not
+        # whole, and a script reading rc 0 would take it for whole
+        if result.unreadable:
+            print(f"Not mended: {len(result.unreadable)} session(s) cannot be read from the pack; "
+                  f"repair never writes the pack.", file=sys.stderr)
+            sys.exit(1)
+
     if result.damaged_lines and result.unaccounted:
         print(
             "Stopped: a damaged line may be the row of a session in those bytes, so nothing was changed.",
@@ -2654,6 +2698,7 @@ def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
         )
         sys.exit(1)
     if not result.to_mend:
+        _unreadable_exit()
         print("Nothing to mend.")
         return
     if not write:
@@ -2669,6 +2714,7 @@ def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
     if result.set_aside:
         print(f"Set the pack index as it was aside at {result.set_aside}")
     print(f"Made {len(result.remade)} row(s) again and dropped {len(result.damaged_lines)} damaged line(s).")
+    _unreadable_exit()
 
 
 def resolve_model_states() -> list[tuple[str, str, str]]:
@@ -6588,7 +6634,7 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     )
     pack_parser.add_argument(
         "remote", nargs="?", default=None,
-        help="directory remote path, required with push/fetch; with repair, a remote whose list may name a lost session",
+        help="directory remote path, required with push/fetch; with repair, a remote whose list may hold a session the pack cannot give back",
     )
     pack_parser.add_argument(
         "--write", action="store_true",

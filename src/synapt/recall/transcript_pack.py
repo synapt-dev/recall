@@ -18,6 +18,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -270,10 +271,11 @@ class VerifyResult:
     sha_mismatch: list[str] = field(default_factory=list)
     length_mismatch: list[str] = field(default_factory=list)
     boundary_violation: list[str] = field(default_factory=list)
+    unreadable: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def all_ok(self) -> bool:
-        return not (self.sha_mismatch or self.length_mismatch or self.boundary_violation)
+        return not (self.sha_mismatch or self.length_mismatch or self.boundary_violation or self.unreadable)
 
 
 def verify_pack(index_dir: Path) -> VerifyResult:
@@ -290,17 +292,24 @@ def verify_pack(index_dir: Path) -> VerifyResult:
         raw_length = 0
         ends_clean = True
         last_byte = b""
-        with pfile.open("rb") as f:
-            f.seek(row["pack_offset"])
-            bounded = _BoundedFileReader(f, row["compressed_length"])
-            with gzip.GzipFile(fileobj=bounded, mode="rb") as gz:
-                while True:
-                    chunk = gz.read(CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    sha.update(chunk)
-                    raw_length += len(chunk)
-                    last_byte = chunk[-1:]
+        try:
+            with pfile.open("rb") as f:
+                f.seek(row["pack_offset"])
+                bounded = _BoundedFileReader(f, row["compressed_length"])
+                with gzip.GzipFile(fileobj=bounded, mode="rb") as gz:
+                    while True:
+                        chunk = gz.read(CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        sha.update(chunk)
+                        raw_length += len(chunk)
+                        last_byte = chunk[-1:]
+        except EOFError:
+            result.unreadable.append((row["session_id"], "the pack ends before this session does"))
+            continue
+        except (gzip.BadGzipFile, zlib.error, OSError) as exc:
+            result.unreadable.append((row["session_id"], f"its bytes in the pack are damaged ({exc})"))
+            continue
         if raw_length > 0:
             ends_clean = last_byte == b"\n"
 
@@ -324,6 +333,12 @@ class RepairResult:
     remade: list[tuple[dict, str]] = field(default_factory=list)
     nameless: list[dict] = field(default_factory=list)
     unaccounted: list[tuple[int, int]] = field(default_factory=list)
+    # a row with no whole session of its sha256 at its offset (cut, past the
+    # pack's end, missing or empty pack, bytes of another sha256): the row,
+    # a loose copy or None, a remote segment or None, the folders looked at,
+    # and loose files of its name with whether their first raw_length bytes
+    # hash to the row
+    unreadable: list[tuple[dict, str | None, str | None, list, list]] = field(default_factory=list)
     no_index: str | None = None
     set_aside: Path | None = None
     written: bool = False
@@ -420,6 +435,47 @@ def _loose_by_sha(dirs) -> dict[str, Path]:
     return found
 
 
+def _whole_copy(row: dict, loose: dict, listed: dict, remote_dir: Path | None) -> tuple[str | None, str | None]:
+    """Where a whole copy of a session the pack cannot give back is: its
+    loose transcript, or its segment at the remote once its bytes are read
+    and hash to the row; (None, None) when neither is."""
+    if row.get("sha256") in loose:
+        return str(loose[row["sha256"]]), None
+    if row.get("sha256") in listed:
+        from synapt.recall.transcript_pack_origin import (
+            RemoteSegmentCorrupt, _remote_segment_path, _verify_downloaded_segment)
+
+        seg = _remote_segment_path(remote_dir, row["sha256"])
+        try:
+            _verify_downloaded_segment(seg.read_bytes(), row)
+        except (OSError, RemoteSegmentCorrupt):
+            return None, None
+        return None, str(seg)
+    return None, None
+
+
+def _same_name(row: dict, dirs: list[Path]) -> tuple[list[Path], list[tuple[Path, bool]]]:
+    """The folders looked in, and each loose file there of the session's name
+    with another sha256, with whether its first raw_length bytes hash to the
+    row (a session resumed after its seal holds the sealed one at its start)."""
+    looked = list(dict.fromkeys(d for d in dirs if d.is_dir()))
+    sid, length = str(row.get("session_id") or ""), row.get("raw_length")
+    found: list[tuple[Path, bool]] = []
+    if sid in ("", ".", "..") or "/" in sid or "\\" in sid or not isinstance(length, int):
+        return looked, found
+    for d in looked:
+        p = d / f"{sid}.jsonl"
+        if not p.is_file():
+            continue
+        try:
+            with p.open("rb") as f:
+                head = f.read(length)
+        except OSError:
+            continue
+        found.append((p, len(head) == length and hashlib.sha256(head).hexdigest() == row.get("sha256")))
+    return looked, found
+
+
 def _set_aside(idx_file: Path, data: bytes) -> Path:
     """Copy the idx as it was to a new name beside it, never over an earlier
     copy, and make sure the copy is on disk before anything else is written."""
@@ -508,6 +564,7 @@ def repair_idx(
                 rows_at[row["pack_offset"]] = row
 
         lost = []
+        whole: dict[int, str] = {}
         start = 0 if pfile.exists() else None
         while start is not None:
             torn = None
@@ -515,6 +572,7 @@ def repair_idx(
                 if "unended" in member:
                     torn = member["unended"]
                     break
+                whole[member["pack_offset"]] = member["sha256"]
                 row = rows_at.get(member["pack_offset"])
                 if row is None or row.get("sha256") != member["sha256"]:
                     lost.append(member)
@@ -525,7 +583,10 @@ def repair_idx(
                 start = _next_member_start(pfile, torn)
                 result.unaccounted.append((torn, start if start is not None else pfile.stat().st_size))
 
-        if lost:
+        # every row with no whole session of its sha256 at its offset: cut,
+        # past the end, or bytes that hash to something else
+        cut = [row for at, row in sorted(rows_at.items()) if whole.get(at) != row.get("sha256")]
+        if lost or cut:
             dirs = list(transcript_dirs) + sorted(
                 {Path(r["source_path"]).parent for r in rows_at.values() if r.get("source_path")}
             )
@@ -535,6 +596,8 @@ def repair_idx(
                 from synapt.recall.transcript_pack_origin import read_remote_manifest
 
                 listed = {r["sha256"]: r for r in read_remote_manifest(remote_dir)}
+            for row in cut:
+                result.unreadable.append((row, *_whole_copy(row, loose, listed, remote_dir), *_same_name(row, dirs)))
             for member in lost:
                 fields = {k: member[k] for k in ("sha256", "raw_length", "line_count", "pack_offset", "compressed_length")}
                 if member["sha256"] in loose:

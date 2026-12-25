@@ -49,6 +49,7 @@ import hashlib
 import io
 import json
 import os
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -213,7 +214,7 @@ def _verify_downloaded_segment(comp: bytes, row: dict) -> None:
                     break
                 sha.update(chunk)
                 raw_length += len(chunk)
-    except (gzip.BadGzipFile, EOFError, OSError) as exc:
+    except (gzip.BadGzipFile, EOFError, OSError, zlib.error) as exc:
         raise RemoteSegmentCorrupt(
             f"downloaded segment for session {row.get('session_id', '?')!r} is not a "
             f"well-formed gzip member: {exc}"
