@@ -63,6 +63,37 @@ All notable changes to synapt are documented here.
   that only grew still waits as before, and so does one whose file is only gone for a
   moment while an import puts the new one in place. Restarting your agent after an import is still the
   surest way, and an assistant from before this update still needs it.
+- **`recall pack repair` mends a damaged transcript pack index.** Without `--write` it
+  only reads and reports. With `--write` it holds the index lock for the whole run, sets
+  the old index aside under a new name it prints, and renames a new index over it. A lost
+  row is made again only when whole, its session named by the loose transcript with the
+  same sha256 or by a remote the person names. While one packed session has no name,
+  nothing changes. It never writes the pack, deletes a transcript or touches a remote.
+  Seal and fetch now append to the index that is at its path once they hold the lock.
+  The repair reads the whole pack, going on past a session that was cut short, so a row
+  after it is made again too; a missing or empty pack index is said, and `--write` makes
+  every row again. A damaged line beside a session cut short stops the run with nothing
+  changed, and a refused run leaves no new file in the folder. A seal running beside a
+  repair leaves one row for its session. When a whole row has no whole session of its
+  sha256 at its place in the pack (the pack cut before or inside it, missing, empty, or
+  bytes that hash to another sha256, or a raw or compressed length that is not the one
+  there), and its session is not made again in the same run, the repair names that
+  session, says where a whole copy is (its loose transcript, or the remote with a quoted
+  `gunzip -c` line that never writes over a file, for a session name a file can have) or
+  which folders and remote were looked at, names a loose file of
+  that session's name with another sha256 and whether its start holds the session, and
+  exits 1. `recall pack --verify` says such a session in one line,
+  `UNREADABLE`, checks the rest and exits 1; `recall pack fetch` refuses a damaged
+  segment in its own words where it stopped with a traceback. On Python 3.10 and 3.11
+  every pack verb now takes its options before, after or between its words: an option
+  before the remote, as in `recall pack repair --write REMOTE`, left the remote
+  "unrecognized", and the same held for `recall pack push` and `recall pack fetch`.
+- **A damaged transcript pack index now says so in one line.** When a line of the pack
+  index could not be read, or lacked one of its five fields (session, sha256, offset and
+  the two lengths, each of its own type, the offset below 2**63), `recall pack`, `recall pack --verify`, `recall pack push` and
+  `recall pack fetch` stopped with a Python traceback. They now print the one sentence
+  that names the line and the file and points to `recall pack repair`, and exit with
+  code 1. Nothing in the pack folder is changed.
 - **A stopped journal compaction no longer loses your journal.** Compaction rewrote
   `journal.jsonl` in place, so a session-start hook or import that was killed partway
   through left the journal cut short: the handoff and every checkpoint after the stop

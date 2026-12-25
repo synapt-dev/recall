@@ -49,12 +49,14 @@ import hashlib
 import io
 import json
 import os
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .transcript_pack import (
     CHUNK_SIZE,
     _BoundedFileReader,
+    _append_idx_row,
     idx_path,
     pack_path,
     read_idx,
@@ -212,7 +214,7 @@ def _verify_downloaded_segment(comp: bytes, row: dict) -> None:
                     break
                 sha.update(chunk)
                 raw_length += len(chunk)
-    except (gzip.BadGzipFile, EOFError, OSError) as exc:
+    except (gzip.BadGzipFile, EOFError, OSError, zlib.error) as exc:
         raise RemoteSegmentCorrupt(
             f"downloaded segment for session {row.get('session_id', '?')!r} is not a "
             f"well-formed gzip member: {exc}"
@@ -273,10 +275,7 @@ def fetch_from_remote(remote_dir: Path, index_dir: Path) -> FetchResult:
             "indexed_by": None,
             "parser_version": None,
         }
-        from synapt.recall._filelock import lock_exclusive, write_line
-        with idx_file.open("a+", encoding="utf-8") as f:
-            lock_exclusive(f)
-            write_line(f, json.dumps(new_row))
+        _append_idx_row(idx_file, new_row)
         local_known.add(sha)
         result.transferred.append(sha)
     return result
