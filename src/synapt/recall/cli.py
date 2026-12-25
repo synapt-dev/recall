@@ -2622,6 +2622,8 @@ def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
+    if result.no_index:
+        print(f"There is no pack index (the file is {result.no_index}); every packed session is without a row.")
     for number, line in result.damaged_lines:
         print(f"line {number}: damaged ({len(line)} bytes)")
     for row, where in result.remade:
@@ -2634,8 +2636,14 @@ def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
         print(f"packed session with no name: sealed {when}, {member['raw_length']} bytes, sha256 {member['sha256']}")
         if getattr(args, "show_text", False):
             print(f"  first words: {member['head'][:120].decode('utf-8', 'replace')!r}")
-    if result.unended_tail is not None:
-        print(f"the pack ends in a member that does not end, at byte {result.unended_tail}; left as it is")
+    for begin, end in result.unaccounted:
+        print(f"bytes {begin} to {end} of the pack are a member that does not end, which nobody can account for; left as they are")
+    if result.damaged_lines and result.unaccounted:
+        print(
+            "Stopped: a damaged line may be the row of a session in those bytes, so nothing was changed.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     if result.stopped:
         print(
@@ -2649,12 +2657,17 @@ def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
         print("Nothing to mend.")
         return
     if not write:
+        from synapt.recall import journal
+
+        then = ("run again with --write to do it." if journal._RENAME_OVER_OPEN
+                else "--write cannot mend it on Windows yet; nothing was changed.")
         print(
             f"Would make {len(result.remade)} row(s) again and drop {len(result.damaged_lines)} damaged line(s); "
-            f"run again with --write to do it."
+            f"{then}"
         )
         sys.exit(1)
-    print(f"Set the idx as it was aside at {result.set_aside}")
+    if result.set_aside:
+        print(f"Set the pack index as it was aside at {result.set_aside}")
     print(f"Made {len(result.remade)} row(s) again and dropped {len(result.damaged_lines)} damaged line(s).")
 
 
@@ -6562,7 +6575,7 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
 
     # Pack
     pack_parser = subparsers.add_parser(
-        "pack", help="Seal closed transcript sessions into a content-addressed pack + idx"
+        "pack", help="Seal closed transcript sessions into a content-addressed pack + pack index"
     )
     pack_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
     pack_parser.add_argument(
@@ -6571,7 +6584,7 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     pack_parser.add_argument(
         "verb", nargs="?", default=None, choices=["push", "fetch", "repair"],
         help="push to or fetch from a directory remote instead of sealing/verifying; "
-        "repair says what a damaged idx needs (changes nothing without --write)",
+        "repair says what a damaged pack index needs (changes nothing without --write)",
     )
     pack_parser.add_argument(
         "remote", nargs="?", default=None,
@@ -6579,7 +6592,7 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     )
     pack_parser.add_argument(
         "--write", action="store_true",
-        help="with repair: set the idx aside, then write the mended idx; never touches the pack, a transcript or a remote",
+        help="with repair: set the pack index aside, then write the mended pack index; never touches the pack, a transcript or a remote",
     )
     pack_parser.add_argument(
         "--show-text", action="store_true",

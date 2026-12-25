@@ -138,6 +138,15 @@ def _append_idx_row(idx_file: Path, row: dict) -> None:
     from synapt.recall.journal import _open_locked
 
     with _open_locked(idx_file, "a+") as f:
+        # a repair that ran between this member's pack write and this lock
+        # may have made its row already
+        f.seek(0)
+        for line in f.buffer.read().split(b"\n"):
+            held = _parse_idx_line(line)
+            if isinstance(held, dict) and (held.get("pack_offset"), held.get("sha256")) == (
+                row["pack_offset"], row["sha256"]):
+                return
+        f.seek(0, 2)
         write_line(f, json.dumps(row))
 
 
@@ -314,28 +323,32 @@ class RepairResult:
     damaged_lines: list[tuple[int, bytes]] = field(default_factory=list)
     remade: list[tuple[dict, str]] = field(default_factory=list)
     nameless: list[dict] = field(default_factory=list)
-    unended_tail: int | None = None
+    unaccounted: list[tuple[int, int]] = field(default_factory=list)
+    no_index: str | None = None
     set_aside: Path | None = None
     written: bool = False
 
     @property
     def stopped(self) -> bool:
-        return bool(self.nameless)
+        # a damaged line may be the row of a session in bytes no walk read
+        return bool(self.nameless) or bool(self.damaged_lines and self.unaccounted)
 
     @property
     def to_mend(self) -> bool:
         return bool(self.damaged_lines or self.remade)
 
 
-def _walk_members(pack_file: Path):
-    """Yield each gzip member of the pack as the five fields a row takes from
-    it, plus its header time and first bytes; streaming, never the whole
-    member in memory. A member that does not end (a seal stopped in the
-    middle) is yielded as ``{"unended": offset}`` and the walk stops."""
+def _walk_members(pack_file: Path, start: int = 0):
+    """Yield each gzip member of the pack from byte ``start`` as the five
+    fields a row takes from it, plus its header time and first bytes;
+    streaming, never the whole member in memory. A member that does not end
+    (a seal stopped in the middle) is yielded as ``{"unended": offset}`` and
+    the walk stops."""
     import zlib
 
-    offset = 0
+    offset = start
     with pack_file.open("rb") as f:
+        f.seek(start)
         pending = b""
         while True:
             d = zlib.decompressobj(31)
@@ -378,6 +391,19 @@ def _walk_members(pack_file: Path):
                 "head": head,
             }
             offset += consumed
+
+
+def _next_member_start(pack_file: Path, after: int) -> int | None:
+    """The first offset past ``after`` where a whole gzip member starts (a
+    seal after a torn member packs right behind it), or None."""
+    data = pack_file.read_bytes()
+    at = data.find(b"\x1f\x8b\x08", after + 1)
+    while at != -1:
+        first = next(_walk_members(pack_file, at), None)
+        if first is not None and "unended" not in first:
+            return at
+        at = data.find(b"\x1f\x8b\x08", at + 1)
+    return None
 
 
 def _loose_by_sha(dirs) -> dict[str, Path]:
@@ -432,20 +458,29 @@ def repair_idx(
     from synapt.recall.archive import _replace_text
     from synapt.recall.journal import _RENAME_OVER_OPEN, _open_locked
 
+    import contextlib
+
     result = RepairResult()
     idx_file = idx_path(index_dir)
-    if not idx_file.exists():
+    pfile = pack_path(index_dir)
+    had = idx_file.exists()
+    if not had and not pfile.exists():
         return result
     if write and not _RENAME_OVER_OPEN:
-        raise OSError("pack repair --write cannot rename over an open idx on Windows yet")
+        raise OSError("pack repair --write cannot rename over an open pack index on Windows yet")
     if write:
-        f = _open_locked(idx_file, "r")
+        f = _open_locked(idx_file, "a+")
+        f.seek(0)
         data = f.buffer.read()
+    elif not idx_file.exists():
+        f, data = contextlib.nullcontext(), b""
     else:
         # only read: lock the file that is there, create nothing
         f = idx_file.open("rb")
         lock_exclusive(f)
         data = f.read()
+    if not data.strip():
+        result.no_index = "empty" if had else "missing"
     with f:
         kept: list[bytes] = []
         rows_at: dict[int, dict] = {}
@@ -461,14 +496,22 @@ def repair_idx(
                 rows_at[row["pack_offset"]] = row
 
         lost = []
-        pfile = pack_path(index_dir)
-        for member in _walk_members(pfile) if pfile.exists() else ():
-            if "unended" in member:
-                result.unended_tail = member["unended"]
-                break
-            row = rows_at.get(member["pack_offset"])
-            if row is None or row.get("sha256") != member["sha256"]:
-                lost.append(member)
+        start = 0 if pfile.exists() else None
+        while start is not None:
+            torn = None
+            for member in _walk_members(pfile, start):
+                if "unended" in member:
+                    torn = member["unended"]
+                    break
+                row = rows_at.get(member["pack_offset"])
+                if row is None or row.get("sha256") != member["sha256"]:
+                    lost.append(member)
+            start = None
+            if torn is not None:
+                # go on from the next place a whole member starts; the bytes
+                # before it are accounted for by nobody
+                start = _next_member_start(pfile, torn)
+                result.unaccounted.append((torn, start if start is not None else pfile.stat().st_size))
 
         if lost:
             dirs = list(transcript_dirs) + sorted(
@@ -502,7 +545,8 @@ def repair_idx(
 
         if not write or result.stopped or not result.to_mend:
             return result
-        result.set_aside = _set_aside(idx_file, data)
+        if data:
+            result.set_aside = _set_aside(idx_file, data)
         new_lines = [line.decode("utf-8") for line in kept]
         new_lines += [json.dumps(row) for row, _ in result.remade]
         _replace_text(idx_file, "".join(line + "\n" for line in new_lines))
