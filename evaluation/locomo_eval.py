@@ -32,9 +32,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 try:
+    from evaluation.enriched_work import (
+        clear_unfinished_part, copy_notes, mark_part, remove_mark, require_finished, write_mark,
+    )
     from evaluation.judge_label import count_unread, read_label
 except ModuleNotFoundError:  # run by file path, as the usage above shows
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from enriched_work import (
+        clear_unfinished_part, copy_notes, mark_part, remove_mark, require_finished, write_mark,
+    )
     from judge_label import count_unread, read_label
 
 # ---------------------------------------------------------------------------
@@ -400,12 +406,15 @@ def setup_full_pipeline_index(
     conv_idx: int,
     conv_dir: Path,
     enrich_model: str = "",
+    only_finished: bool = False,
 ) -> tuple:
     """Set up full synapt pipeline for one LOCOMO conversation.
 
     Creates the directory structure, writes transcripts, creates journal
     stubs, runs enrich + consolidate via MLX, builds RecallDB-backed
     index with knowledge graph.
+
+    only_finished: use earlier notes only if this model and code version finished them; else make them anew.
 
     Returns (index, db) — caller must close db when done.
     """
@@ -421,6 +430,9 @@ def setup_full_pipeline_index(
     wt_dir = data_dir / "worktrees" / conv_name
     archive_dir = wt_dir / "transcripts"
     index_dir = data_dir / "index"
+
+    if only_finished:
+        clear_unfinished_part(conv_dir, enrich_model)
 
     # Check if enrichment data already exists (cache from previous run)
     kn_path = data_dir / "knowledge.jsonl"
@@ -486,6 +498,8 @@ def setup_full_pipeline_index(
         print(f"    Knowledge: {con_result.nodes_created} created, "
               f"{con_result.nodes_corroborated} corroborated, "
               f"{con_result.clusters_found} clusters")
+        if only_finished:
+            mark_part(conv_dir, data_dir, enrich_model)
 
     # Create/recreate RecallDB and populate with chunks for FTS5
     # (Always rebuild — retrieval params may have changed)
@@ -929,6 +943,8 @@ def run_evaluation(
     knowledge_boost: float | None = None,
     max_knowledge: int | None = None,
     question_order: str = "forward",
+    work_dir: str = "",
+    enriched_from: str = "",
 ) -> dict:
     """Run the full LOCOMO evaluation.
 
@@ -942,6 +958,8 @@ def run_evaluation(
         full_pipeline: Use RecallDB + enrich + consolidate + knowledge graph.
         recalldb: Use RecallDB + FTS5 + embeddings (fast, no MLX).
         enrich_model: MLX model for enrichment/consolidation (default: Ministral-3B).
+        work_dir: Folder that keeps the enriched work, with a mark once it is finished.
+        enriched_from: Such a folder of an earlier run: read, never written.
 
     Returns:
         Summary dict with scores per category and overall.
@@ -970,6 +988,8 @@ def run_evaluation(
 
     end = conv_offset + (max_conversations or len(full_data))
     data_with_idx = list(enumerate(full_data))[conv_offset:end]
+    if enriched_from:
+        require_finished(enriched_from, enrich_model, [f"conv_{i:02d}" for i, _ in data_with_idx])
 
     # Extract date ranges per conversation for temporal prompt injection
     conv_date_ranges: dict[int, str] = {}
@@ -989,7 +1009,15 @@ def run_evaluation(
             print("Falling back to retrieval-only mode.")
             retrieval_only = True
 
-    work_dir = _resolve_work_dir(output_path)
+    kept_dir = Path(work_dir) if work_dir else None
+    if kept_dir:
+        kept_dir.mkdir(parents=True, exist_ok=True)
+        remove_mark(kept_dir)
+        work_dir = kept_dir
+    elif enriched_from:
+        work_dir = Path(tempfile.mkdtemp(prefix="synapt_locomo_"))
+    else:
+        work_dir = _resolve_work_dir(output_path)
 
     # Track RecallDBs that need closing (full pipeline only)
     open_dbs: list = []
@@ -1010,11 +1038,14 @@ def run_evaluation(
         for conv_idx, item in data_with_idx:
             conv_dir = work_dir / f"conv_{conv_idx:02d}"
 
+            if enriched_from:
+                copy_notes(Path(enriched_from) / conv_dir.name / ".synapt" / "recall", conv_dir / ".synapt" / "recall")
             if full_pipeline:
                 print(f"  Conv {conv_idx}: setting up full pipeline...")
                 index, db = setup_full_pipeline_index(
                     item, conv_idx, conv_dir,
                     enrich_model=enrich_model,
+                    only_finished=bool(kept_dir),
                 )
                 open_dbs.append(db)
             elif recalldb:
@@ -1225,6 +1256,10 @@ def run_evaluation(
             json.dump(results, f, indent=2)
         print(f"\nResults saved to {output_path}/")
 
+        if kept_dir and full_pipeline:
+            write_mark(kept_dir, {f"conv_{i:02d}": kept_dir / f"conv_{i:02d}" / ".synapt" / "recall"
+                                  for i, _ in data_with_idx}, enrich_model)
+
         _audit_finish(audit_ts, summary)
         return summary
 
@@ -1240,7 +1275,7 @@ def run_evaluation(
             except Exception:
                 pass
         # Clean up temp dir
-        if not output_path:
+        if enriched_from or not (output_path or kept_dir):
             shutil.rmtree(work_dir, ignore_errors=True)
 
 
@@ -1829,7 +1864,19 @@ def main():
         choices=["forward", "reverse"],
         help="Evaluate questions in forward or reverse order within each conversation.",
     )
+    parser.add_argument(
+        "--work-dir", type=str, default="",
+        help="With --full-pipeline: keep the enriched work here, for --use-enriched.",
+    )
+    parser.add_argument(
+        "--use-enriched", type=str, default="", metavar="DIR",
+        help="With --full-pipeline: take the finished notes of an earlier --work-dir run. "
+             "Enriches nothing and writes nothing in that folder.",
+    )
     args = parser.parse_args()
+    if args.work_dir or args.use_enriched:
+        if not args.full_pipeline or args.batch or (args.work_dir and args.use_enriched):
+            parser.error("--work-dir or --use-enriched, not both, with --full-pipeline and without --batch")
 
     if not args.dataset.exists():
         print(f"Dataset not found at {args.dataset}")
@@ -1878,6 +1925,8 @@ def main():
             knowledge_boost=args.knowledge_boost,
             max_knowledge=args.max_knowledge,
             question_order=args.question_order,
+            work_dir=args.work_dir,
+            enriched_from=args.use_enriched,
         )
 
 

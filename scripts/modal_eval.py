@@ -20,6 +20,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -88,6 +91,7 @@ if LOCOMO_DATASET.exists():
     )
 
 RESULTS_DIR = "/results"
+CODE_DIR = "/root/synapt"
 ENRICH_MODEL = "mistralai/Ministral-8B-Instruct-2410"
 
 # ---------------------------------------------------------------------------
@@ -106,6 +110,38 @@ def minus(feature: str) -> dict:
     env = {**FULL}
     env[f"SYNAPT_DISABLE_{feature.upper()}"] = "1"
     return env
+
+
+def _work_dir(name: str, enrich_model: str) -> Path:
+    """Where the enriched notes of a config lie; another model or code version gets another folder."""
+    code = os.environ.get("SYNAPT_CODE_REF") or "unknown"
+    return Path(RESULTS_DIR) / name / "work" / re.sub(r"[^A-Za-z0-9._-]", "-", f"{enrich_model}-{code}")
+
+
+SCORE = "j_score_overall"
+
+
+def _judged_dir(name: str, enrich_model: str) -> Path:
+    """Where the judged results of a two-step config lie, beside the notes they were made from."""
+    return Path(RESULTS_DIR) / name / "judged" / _work_dir(name, enrich_model).name
+
+
+def _finished_result(output_dir: Path, benchmark: str) -> dict | None:
+    """The summary of a judged run in this folder, or None."""
+    path = output_dir / f"{benchmark}_summary.json"
+    if not path.exists():
+        return None
+    result = json.loads(path.read_text())
+    return result if result.get("questions_evaluated", 0) > 0 and SCORE in result else None
+
+
+def _run_child(cmd: list[str], on_line=lambda: None) -> int:
+    """Run a benchmark and pass its output on. Errors share the stream: a pipe nobody reads fills up and stalls it."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=CODE_DIR)
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+        on_line()
+    return proc.wait()
 
 
 # (description, env_overrides, extra_args, benchmark, gpu)
@@ -153,54 +189,38 @@ CONFIGS = {
 )
 def run_enrich(name: str, benchmark: str, env_overrides: dict,
                enrich_model: str, extra_args: list[str] | None = None) -> None:
-    """Run enrichment on GPU, persist work dir to volume for CPU eval step."""
-    import subprocess
-    import sys
-
+    """Enrich on the GPU and keep the finished notes on the volume. Raises if they are not finished."""
     os.environ.update(env_overrides)
+    volume.reload()
+    sys.path.insert(0, CODE_DIR)  # the benchmarks are not part of the installed package
+    from evaluation.enriched_work import say_what_was_made, why_unusable
 
-    output_dir = Path(RESULTS_DIR) / name
-    output_dir.mkdir(parents=True, exist_ok=True)
-    work_dir = output_dir / "work"
-
-    # Check if enrichment already completed
-    if (work_dir / "index").exists():
-        print(f"SKIP enrichment for {name}: cached at {work_dir}")
-        volume.commit()
+    work_dir = _work_dir(name, enrich_model)
+    if not why_unusable(work_dir, enrich_model):
+        print(f"SKIP enrichment for {name}: finished in {work_dir}")
+        say_what_was_made(work_dir)
         return
 
-    volume.reload()
-
+    # Its results get a folder of their own, one for each model and code version: a summary beside the judged ones
+    # reads as a finished run, and rows begun with another model stop this one.
+    output_dir = Path(RESULTS_DIR) / name / "enrich" / work_dir.name
+    output_dir.mkdir(parents=True, exist_ok=True)
     print(f"=== ENRICH {name} ({benchmark}) on GPU ===")
     print(f"Model: {enrich_model}")
-
-    if benchmark == "codememo":
-        cmd = [
-            sys.executable, "-m", "evaluation.codememo.eval",
-            "--full-pipeline", "--retrieval-only",
-            "--enrich-model", enrich_model,
-            "--work-dir", str(work_dir),
-            "--output", str(output_dir),
-        ]
-    else:
-        cmd = [
-            sys.executable, "-m", "evaluation.locomo_eval",
-            "--full-pipeline", "--retrieval-only",
-            "--enrich-model", enrich_model,
-            "--output", str(output_dir),
-        ]
-
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, cwd="/root/synapt")
-    for line in proc.stdout:
-        print(line, end="", flush=True)
-    proc.wait()
-    stderr = proc.stderr.read()
-    if proc.returncode != 0:
-        print(f"STDERR: {stderr[-2000:]}")
-
+    module = "evaluation.locomo_eval" if benchmark == "locomo" else "evaluation.codememo.eval"
+    code = _run_child([
+        sys.executable, "-m", module,
+        "--full-pipeline", "--retrieval-only",
+        "--enrich-model", enrich_model,
+        "--work-dir", str(work_dir),
+        "--output", str(output_dir),
+    ])
     volume.commit()
+    reason = f"exit code {code}" if code else why_unusable(work_dir, enrich_model)
+    if reason:
+        raise RuntimeError(f"Enrichment of {name} did not finish: {reason}")
     print(f"Enrichment saved to {work_dir}")
+    say_what_was_made(work_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -221,68 +241,63 @@ def run_ablation(
     use_work_dir: bool = False,
 ) -> dict:
     """Run a single ablation config (CodeMemo or LOCOMO)."""
-    import subprocess
-    import sys
-
     os.environ.update(env_overrides)
+    volume.reload()
 
-    output_dir = Path(RESULTS_DIR) / name
+    output_dir = _judged_dir(name, ENRICH_MODEL) if use_work_dir else Path(RESULTS_DIR) / name
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if benchmark == "locomo":
         module = "evaluation.locomo_eval"
-        summary_file = "locomo_summary.json"
-        checkpoint_file = "locomo_checkpoint.json"
-        score_key = "j_score_overall"
     else:
         module = "evaluation.codememo.eval"
-        summary_file = "codememo_summary.json"
-        checkpoint_file = "codememo_checkpoint.json"
-        score_key = "j_score_overall"
 
-    summary_path = output_dir / summary_file
-    if summary_path.exists():
-        result = json.loads(summary_path.read_text())
-        if result.get("questions_evaluated", 0) > 0:
-            print(f"SKIP {name}: already complete, J={result.get(score_key, '?')}%")
-            volume.commit()
-            return result
-
-    volume.reload()
+    summary_path = output_dir / f"{benchmark}_summary.json"
+    finished = _finished_result(output_dir, benchmark)
+    if finished:
+        print(f"SKIP {name}: already complete, J={finished[SCORE]}%")
+        volume.commit()
+        return finished
 
     print(f"=== {name}: {desc} ({benchmark}) ===")
     print(f"Env: {json.dumps(env_overrides, indent=2)}")
 
     cmd = [sys.executable, "-m", module, "--recalldb", "--output", str(output_dir)]
-    if benchmark == "codememo":
-        cmd += ["--model", "gpt-5-mini"]
-    # Point at the persistent work dir from GPU enrichment step
-    if use_work_dir and benchmark == "codememo":
-        work_dir = output_dir / "work"
-        cmd += ["--work-dir", str(work_dir)]
     cmd += extra_args or []
+    if use_work_dir:
+        # The notes of the GPU step: read, never written, never made again here
+        cmd += ["--use-enriched", str(_work_dir(name, ENRICH_MODEL))]
 
-    checkpoint_path = output_dir / checkpoint_file
+    checkpoint_path = output_dir / f"{benchmark}_checkpoint.json"
     last_size = checkpoint_path.stat().st_size if checkpoint_path.exists() else 0
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, cwd="/root/synapt")
-    for line in proc.stdout:
-        print(line, end="", flush=True)
-        if checkpoint_path.exists():
-            cur_size = checkpoint_path.stat().st_size
-            if cur_size != last_size:
-                last_size = cur_size
-                volume.commit()
-    proc.wait()
-    stderr = proc.stderr.read()
-    if proc.returncode != 0:
-        print(f"STDERR: {stderr[-1000:]}")
+    def keep_checkpoint() -> None:
+        nonlocal last_size
+        cur_size = checkpoint_path.stat().st_size if checkpoint_path.exists() else last_size
+        if cur_size != last_size:
+            last_size = cur_size
+            volume.commit()
 
+    code = _run_child(cmd, keep_checkpoint)
     volume.commit()
-    if summary_path.exists():
-        return json.loads(summary_path.read_text())
-    return {"error": f"No summary produced, exit={proc.returncode}"}
+    if code or not summary_path.exists():
+        return {"error": f"exit code {code}, summary {'there' if summary_path.exists() else 'missing'}"}
+    return json.loads(summary_path.read_text())
+
+
+@app.function(
+    image=image,
+    secrets=[modal.Secret.from_name("openai-secret")],
+    timeout=600,
+    cpu=1,
+    memory=1024,
+)
+def check_judge(benchmark: str) -> None:
+    """One small call to the judge before a GPU is paid for. Raises if it does not answer."""
+    settings = json.loads((Path(CODE_DIR) / "evaluation" / "eval_config.json").read_text())
+    model = settings[benchmark]["judge_model"]
+    if _run_child([sys.executable, "-m", "evaluation.enriched_work", "--check-judge", model]):
+        raise RuntimeError(f"The judge {model} does not answer; nothing was enriched")
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +337,15 @@ def run_all(config_filter: str | None = None, code_ref: str = ""):
         if code_ref:
             run_env["SYNAPT_CODE_REF"] = code_ref
 
+        finished = None
         if needs_gpu:
+            volume.reload()
+            finished = _finished_result(_judged_dir(name, ENRICH_MODEL), bench)
+        if finished:  # by this model and code version: nothing is paid again
+            print(f"  SKIP: already complete in {_judged_dir(name, ENRICH_MODEL)}")
+            result = finished
+        elif needs_gpu:
+            check_judge.remote(bench)
             # Step 1: GPU enrichment (minutes, no OpenAI calls)
             print(f"  Step 1: GPU enrichment ({ENRICH_MODEL})")
             run_enrich.remote(name, bench, run_env, ENRICH_MODEL, extra)
@@ -385,7 +408,6 @@ def main(config: str = "", ref: str = ""):
     """
     # Auto-detect commit SHA from local repo
     if not ref:
-        import subprocess
         try:
             ref = subprocess.run(
                 ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],

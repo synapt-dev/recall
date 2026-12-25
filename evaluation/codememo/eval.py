@@ -58,10 +58,12 @@ except ModuleNotFoundError:  # run by file path
     from evidence_look import ELSEWHERE, NONE, PART, SHORT, WHOLE, look, shared_runs
 
 try:
+    from evaluation.enriched_work import copy_notes, remove_mark, require_finished, write_mark
     from evaluation.judge_label import count_unread, read_label
 except ModuleNotFoundError:
     # Run by file path, as the README shows: evaluation/ is not on sys.path.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from enriched_work import copy_notes, remove_mark, require_finished, write_mark
     from judge_label import count_unread, read_label
 
 # ---------------------------------------------------------------------------
@@ -301,6 +303,7 @@ class SynaptSUT:
         max_knowledge: int | None = None,
         knowledge_boost: float | None = None,
         work_dir: str = "",
+        enriched_from: str = "",
     ):
         self.mode = mode  # "baseline", "recalldb", "full-pipeline"
         self.enrich_model = enrich_model
@@ -310,6 +313,8 @@ class SynaptSUT:
         self._db = None
         self._work_dir: Path | None = None
         self._persistent_work_dir = work_dir  # if set, reuse instead of tmpdir
+        self._enriched_from = enriched_from  # finished work of another run: read, never written
+        self._recall_dirs: dict[str, Path] = {}  # where each project's notes were written
 
     def _project_key(self, session_paths: list[Path]) -> str:
         """Derive a stable per-project work-dir key from session paths."""
@@ -356,8 +361,11 @@ class SynaptSUT:
         else:
             db = None
 
-        if self.mode == "full-pipeline":
+        if self._enriched_from:
+            self._take_notes(self._project_key(session_paths))
+        elif self.mode == "full-pipeline":
             self._run_enrichment(transcript_dir, index_dir)
+            self._recall_dirs[self._project_key(session_paths)] = self._work_dir / "project" / ".synapt" / "recall"
 
         self._index = build_index(
             source_dir=transcript_dir,
@@ -365,6 +373,14 @@ class SynaptSUT:
             cache_dir=index_dir,
             db=self._db,
         )
+
+    def _take_notes(self, project_key: str) -> None:
+        """Copy the finished notes of one project and put them into this run's database."""
+        from synapt.recall.knowledge import read_nodes
+
+        own = self._work_dir / "project" / ".synapt" / "recall"
+        copy_notes(Path(self._enriched_from) / project_key / "project" / ".synapt" / "recall", own)
+        self._db.save_knowledge_nodes([n.to_dict() for n in read_nodes(own / "knowledge.jsonl")])
 
     def _run_enrichment(self, transcript_dir: Path, index_dir: Path) -> None:
         """Run enrich + consolidate for full pipeline mode."""
@@ -1472,6 +1488,11 @@ def main():
              "If set, reused across runs (GPU enrich, then CPU eval).",
     )
     parser.add_argument(
+        "--use-enriched", type=str, default="", metavar="DIR",
+        help="With --full-pipeline: take the finished notes of an earlier --work-dir run. "
+             "Enriches nothing and writes nothing in that folder.",
+    )
+    parser.add_argument(
         "--repeat-runs", type=int, default=1,
         help="Run the same question set multiple times against the same ingested DB. "
              "Useful for measuring persistent access-frequency effects.",
@@ -1494,6 +1515,14 @@ def main():
     print(f"Found {len(project_dirs)} project(s): "
           f"{', '.join(d.name for d in project_dirs)}")
 
+    if args.use_enriched:
+        if not args.full_pipeline or args.work_dir:
+            parser.error("--use-enriched goes with --full-pipeline and without --work-dir")
+        require_finished(args.use_enriched, args.enrich_model, [d.name for d in project_dirs])
+    makes_notes = args.full_pipeline and args.work_dir
+    if makes_notes:
+        remove_mark(args.work_dir)
+
     # Set up SUT
     if args.full_pipeline:
         mode = "full-pipeline"
@@ -1508,6 +1537,7 @@ def main():
         max_knowledge=args.max_knowledge,
         knowledge_boost=args.knowledge_boost,
         work_dir=args.work_dir,
+        enriched_from=args.use_enriched,
     )
 
     try:
@@ -1521,6 +1551,8 @@ def main():
             repeat_runs=args.repeat_runs,
             reset_working_memory_between_runs=args.reset_working_memory_between_runs,
         )
+        if makes_notes:
+            write_mark(args.work_dir, sut._recall_dirs, args.enrich_model)
     except Exception as e:
         # Audit failure — find the most recent RUNNING entry's timestamp
         _audit_log({
