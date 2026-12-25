@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 
+from synapt.recall._transcript_line import read_entry
 from synapt.recall.core import atomic_json_write, project_data_dir
 from synapt.recall.scrub import scrub_text
 
@@ -51,11 +52,10 @@ def extract_compaction_summaries(path: Path) -> list[dict]:
     claude_boundary = False
     codex_session_id = path.stem
 
-    with path.open(encoding="utf-8") as stream:
+    with path.open("rb") as stream:
         for line in stream:
-            try:
-                entry = json.loads(line)
-            except (json.JSONDecodeError, TypeError, RecursionError):
+            entry = read_entry(line)
+            if entry is None:
                 # Once a boundary is seen, an unreadable intervening record
                 # breaks provenance. Fail closed rather than letting a later
                 # user-authored imitation inherit the stale latch.

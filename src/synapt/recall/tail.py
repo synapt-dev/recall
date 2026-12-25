@@ -14,12 +14,12 @@ guess. Path dates are start-order, not recency-order.
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from synapt.recall._transcript_line import read_entry
 from synapt.recall.core import (
     SKIP_TYPES,
     _extract_assistant_content,
@@ -134,11 +134,8 @@ def tail_turns(
         line = line.strip()
         if not line:
             continue
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(entry, dict):
+        entry = read_entry(line)
+        if entry is None:
             continue
 
         entry_type = entry.get("type", "")

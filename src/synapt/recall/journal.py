@@ -7,6 +7,7 @@ Each entry records what was done, key decisions, and next steps.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import subprocess
@@ -14,6 +15,7 @@ from dataclasses import dataclass, field, asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from synapt.recall._transcript_line import read_entry
 from synapt.recall.core import (
     project_index_dir,
     project_transcript_dir,
@@ -21,6 +23,8 @@ from synapt.recall.core import (
     project_worktree_dir,
 )
 from synapt.recall._llm_util import truncate_at_word as _tw
+
+logger = logging.getLogger(__name__)
 
 # Paths that are always noise in journal file lists (checked after normalising to /)
 _NOISE_PATH_SEGMENTS = ("/.claude/", "/private/tmp/")
@@ -1174,7 +1178,7 @@ def extract_session_id(
     """
     seen_bytes = 0
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, "rb") as f:
             for n, line in enumerate(f, start=1):
                 if n > max_lines:
                     break
@@ -1184,11 +1188,7 @@ def extract_session_id(
                 line = line.strip()
                 if not line:
                     continue
-                try:
-                    d = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
-                    continue
-                sid = _session_id_from_record(d)
+                sid = _session_id_from_record(read_entry(line))
                 if sid:
                     return sid
     except OSError:
@@ -1281,32 +1281,31 @@ def auto_extract_entry(
         files_set: set[str] = set()
         try:
             from synapt.recall.codex import is_codex_transcript, parse_codex_transcript
-            is_codex = is_codex_transcript(Path(transcript_path))
-        except Exception:
-            is_codex = False
 
-        if is_codex:
-            chunks = parse_codex_transcript(Path(transcript_path))
-            if chunks:
-                session_id = chunks[0].session_id
-            for chunk in chunks:
-                files_set.update(chunk.files_touched)
-        else:
-            with open(transcript_path, encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        d = json.loads(line)
-                    except (json.JSONDecodeError, ValueError):
-                        continue
-                    if not session_id:
-                        session_id = _session_id_from_record(d)
-                    if d.get("type") == "assistant":
-                        for block in d.get("message", {}).get("content", []) or []:
-                            if not isinstance(block, dict):
-                                continue
-                            fp = block.get("input", {}).get("file_path", "") if isinstance(block.get("input"), dict) else ""
-                            if fp:
-                                files_set.add(fp)
+            if is_codex_transcript(Path(transcript_path)):
+                chunks = parse_codex_transcript(Path(transcript_path))
+                if chunks:
+                    session_id = chunks[0].session_id
+                for chunk in chunks:
+                    files_set.update(chunk.files_touched)
+            else:
+                with open(transcript_path, "rb") as f:
+                    for line in f:
+                        d = read_entry(line)
+                        if d is None:
+                            continue
+                        if not session_id:
+                            session_id = _session_id_from_record(d)
+                        if d.get("type") == "assistant":
+                            for block in d.get("message", {}).get("content", []) or []:
+                                if not isinstance(block, dict):
+                                    continue
+                                fp = block.get("input", {}).get("file_path", "") if isinstance(block.get("input"), dict) else ""
+                                if fp:
+                                    files_set.add(fp)
+        except OSError as exc:  # the entry goes on without it, and a later start reads the file again
+            logger.warning("journal: %s could not be read: %s", transcript_path, exc)
+            files_set = set()
         files_modified = _filter_project_files(files_set, project_root=cwd)
 
     # Capture agent identity if channel system is available
