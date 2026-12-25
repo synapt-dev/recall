@@ -250,6 +250,40 @@ def test_the_file_step_cleans_the_index_of_a_split_store(keeps_old_bytes, store)
         db.close()
 
 
+DELETE_IT = "Delete it, and any file beside it whose name begins with recall.db"
+
+
+def test_a_store_that_still_reads_its_transcripts_from_the_old_file_is_told_not_to_delete_it(store):
+    """A split store whose shard files are gone: recall reads the transcripts from recall.db."""
+    old = _split(store)
+    for p in store.idx.glob("data_*.db*"):
+        p.unlink()
+    db = sharded_db.ShardedRecallDB.open(store.idx)
+    try:
+        assert db.chunk_count() == 20, "the state this row is about: read from recall.db"
+    finally:
+        db.close()
+    p = store.run("--clean-file")
+    assert p.returncode == 0, p.stdout + p.stderr
+    line = [x for x in p.stdout.splitlines() if f"not touched: {old}." in x]
+    assert len(line) == 1 and "Do NOT delete it" in line[0] and "still hold the value" in line[0], p.stdout
+    assert DELETE_IT not in p.stdout and "(shards)" not in p.stdout
+
+
+def test_a_store_rebuilt_since_its_split_reads_no_old_file(store):
+    """Its shards stand in the current generation; the copies beside the index may be gone."""
+    old = _split(store)
+    db = sharded_db.ShardedRecallDB.open(store.idx)
+    try:
+        db.save_chunks(db.load_chunks())
+    finally:
+        db.close()
+    for p in store.idx.glob("data_*.db*"):
+        p.unlink()
+    out = store.run().stdout
+    assert f"not touched: {old}," in out and DELETE_IT in out and "Do NOT delete" not in out, out
+
+
 def test_no_line_on_a_split_where_nothing_is_left_of_one(store):
     out = store.run().stdout
     assert "before this store was split" not in out and "left by a split" not in out, "a store that was never split"

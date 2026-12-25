@@ -2757,7 +2757,8 @@ def cmd_redact(args: argparse.Namespace) -> None:
     """
     from synapt.recall import redact as _redact
     from synapt.recall.core import BEFORE_IMPORT_PREFIX
-    from synapt.recall.sharding import is_sharded, live_store_path
+    from synapt.recall.sharded_db import ShardedRecallDB
+    from synapt.recall.sharding import is_sharded, list_shards, live_store_path
 
     raw = sys.stdin.read() if args.value_file == "-" else Path(args.value_file).read_text(encoding="utf-8")
     value = raw[:-1] if raw.endswith("\n") else raw
@@ -2796,10 +2797,17 @@ def cmd_redact(args: argparse.Namespace) -> None:
             "it is still there."
         )
         if is_sharded(index_dir):
-            print("redact: this store keeps its transcripts in other files (shards), which were not opened; "
-                  "the transcript count above does not cover them.")
             whole = index_dir / "recall.db"
-            if whole.exists():
+            # The same question an open asks: with no shard at all, recall reads the transcripts from recall.db.
+            has_shards = bool(list_shards(ShardedRecallDB._data_shard_dir(index_dir)))
+            if has_shards:
+                print("redact: this store keeps its transcripts in other files (shards), which were not opened; "
+                      "the transcript count above does not cover them.")
+            if whole.exists() and not has_shards:
+                print(f"redact: also not touched: {whole}. It can still hold the value. Do NOT delete it: this store has "
+                      "no other transcript files, and recall still reads your transcripts from it. The transcript count "
+                      "above does not cover it.")
+            elif whole.exists():
                 print(f"redact: also not touched: {whole}, the index file from before this store was split. It can still "
                       "hold the value. Delete it, and any file beside it whose name begins with recall.db, when you no "
                       "longer need it.")
