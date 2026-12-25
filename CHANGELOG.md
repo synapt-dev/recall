@@ -5,6 +5,11 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **The catch-up a session start sets off reads each waiting transcript once, not once
+  for each transcript folder.** On a project with several folders it ran far longer than
+  needed: each folder's journal run read every session not yet in the journal again, so
+  with four folders such a session was read whole four times at every start. Now every
+  folder is copied first and the journal runs once over all of them.
 - **On Windows with Python 3.13, the journal leaves other projects' files out again.** The
   journal lists the files a session changed and skips those outside the project. From
   Python 3.13 on, Windows no longer calls a path absolute when it has a leading slash and
