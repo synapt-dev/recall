@@ -37,6 +37,12 @@ def lines_of(path):
     return path.read_bytes().split(b"\n")
 
 
+def ended_lines_of(path):
+    """The lines without the end a save gives them: a save ends a cut last line first, on Windows with "\\r\\n"."""
+    end = os.linesep.encode()
+    return [line.removesuffix(end[:-1]) for line in lines_of(path)]
+
+
 @pytest.fixture
 def kn(tmp_path):
     return tmp_path / "recall" / "knowledge.jsonl"
@@ -275,7 +281,7 @@ def test_save_after_a_cut_last_line(kn):
     store(kn, [full, cut], tail=b"")
     K.append_node(node("gamma", "k3"), kn)
     assert sorted(n.id for n in K.read_nodes(kn)) == ["k1", "k3"]
-    assert cut in lines_of(kn)
+    assert cut in ended_lines_of(kn)
 
 
 def test_update_of_several_facts_after_a_cut_last_line(kn):
@@ -283,7 +289,7 @@ def test_update_of_several_facts_after_a_cut_last_line(kn):
     store(kn, [rec("alpha", "k1"), rec("gamma", "k3"), cut], tail=b"")
     assert K.batch_update_nodes({"k1": {"status": "archived"}, "k3": {"status": "archived"}}, kn) == 2
     assert {n.id: n.status for n in K.read_nodes(kn)} == {"k1": "archived", "k3": "archived"}
-    assert cut in lines_of(kn)
+    assert cut in ended_lines_of(kn)
 
 
 # --- the caller's own path, with its defaults ------------------------------------------------------------------------

@@ -79,7 +79,11 @@ def test_without_write_nothing_changes_not_even_a_file(world):
     assert done.returncode == 1, done.stderr
     assert "session cccc3333: row lost, made again whole from" in done.stdout
     assert "line 3: damaged" in done.stdout
-    assert "run again with --write" in done.stdout
+    if journal._RENAME_OVER_OPEN:
+        assert "run again with --write" in done.stdout
+    else:
+        assert "--write cannot mend it on Windows yet; nothing was changed." in done.stdout
+        assert "run again" not in done.stdout
     assert {n: (tp.pack_dir(world["index"]) / n).read_bytes() for n in names(world)} == before
 
 

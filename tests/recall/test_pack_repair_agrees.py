@@ -39,7 +39,11 @@ def test_a_fetched_store_with_no_transcript_folder_says_what_it_can(world, named
     assert "Traceback" not in done.stderr, done.stderr
     assert done.returncode == 1
     assert "session cccc3333: no whole session is at its row's place in the pack" in done.stdout
-    if named:
+    if named and os.name == "nt":
+        assert "a whole copy is at " in done.stdout
+        assert "no command to get it back is printed, as none has been run on Windows" in done.stdout
+        assert "gunzip" not in done.stdout
+    elif named:
         assert "(set -C; gunzip -c -- " in done.stdout
     else:
         assert "no remote was named, and a remote may hold it" in done.stdout
@@ -215,4 +219,7 @@ def test_a_name_no_file_can_have_gets_no_gunzip_line(world):
     assert done.returncode == 1
     assert "Traceback" not in done.stderr
     assert "gunzip" not in done.stdout and "set -C" not in done.stdout
-    assert "its session name '../../up' is not one a file can have, so no command to get it back is printed" in done.stdout
+    if os.name == "nt":  # no command is printed there for any name
+        assert "no command to get it back is printed, as none has been run on Windows" in done.stdout
+    else:
+        assert "its session name '../../up' is not one a file can have, so no command to get it back is printed" in done.stdout
