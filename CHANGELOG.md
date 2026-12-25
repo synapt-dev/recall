@@ -33,6 +33,10 @@ All notable changes to synapt are documented here.
   it brought. Both now add the counts, weight the average score by them, and keep each
   query of the day once. A roll-up that is stopped partway leaves the log as it was.
   History already lost this way does not come back.
+- **A store SQLite could not check is no longer moved aside as damaged.** When the check of a
+  full-text table said "unable to validate ...: database is locked" (or out of memory), as a row
+  or as an error, a load took the whole store for damaged and moved it aside. Now only a reason
+  that names damage (malformed, corrupt) counts; a store that could not be checked stays where it is.
 - **A stopped journal compaction no longer loses your journal.** Compaction rewrote
   `journal.jsonl` in place, so a session-start hook or import that was killed partway
   through left the journal cut short: the handoff and every checkpoint after the stop

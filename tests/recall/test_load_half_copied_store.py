@@ -314,25 +314,117 @@ def test_a_half_copied_store_in_a_folder_that_cannot_be_written_stays(tmp_path):
 CANNOT_CHECK = "unable to validate the inverted index for FTS5 table main.chunks_fts: attempt to write a readonly database"
 
 
-@pytest.mark.parametrize("answer, whole", [
-    ([CANNOT_CHECK] * 4, True),
-    ([CANNOT_CHECK, "row 2 missing from index idx_chunks_session"], False),
-    (["row 2 missing from index idx_chunks_session", CANNOT_CHECK], False),
-], ids=["not_checked", "damage_after_it", "damage_before_it"])
-def test_a_full_text_table_that_sqlite_cannot_check_is_not_damage(tmp_path, monkeypatch, answer, whole):
-    """SQLite 3.44 cannot check a full-text table without writing. The other rows of its answer still count."""
-    db_path = _half_copied(tmp_path / "s")
+CANNOT_CHECK_LOCKED = "unable to validate the inverted index for FTS5 table main.chunks_fts: database is locked"
+CANNOT_CHECK_MEMORY = "unable to validate the inverted index for FTS5 table main.chunks_fts: out of memory"
+CHECKED_MALFORMED = "unable to validate the inverted index for FTS5 table main.chunks_fts: database disk image is malformed"
+CHECKED_CORRUPT = "unable to validate the inverted index for FTS5 table main.chunks_fts: fts5: corrupt structure record"
+DAMAGE = "row 2 missing from index idx_chunks_session"
+
+
+def _answering(monkeypatch, answer) -> None:
+    """Every connection gives `answer` (a list of rows, or an error to raise) to PRAGMA integrity_check."""
 
     class Answers(sqlite3.Connection):
         def execute(self, sql, *args):
             if not sql.startswith("PRAGMA integrity_check"):
                 return super().execute(sql, *args)
+            if isinstance(answer, BaseException):
+                raise answer
             rows = answer[:1] if sql.endswith("(1)") else answer
             return super().execute("VALUES " + ", ".join(["(?)"] * len(rows)), rows)
 
     connect = sqlite3.connect
     monkeypatch.setattr(sqlite3, "connect", lambda *args, **kw: connect(*args, factory=Answers, **kw))
+
+
+@pytest.mark.parametrize("answer, whole", [
+    ([CANNOT_CHECK] * 4, True),
+    ([CANNOT_CHECK, DAMAGE], False),
+    ([DAMAGE, CANNOT_CHECK], False),
+    ([CANNOT_CHECK_LOCKED], True),
+    ([CANNOT_CHECK_MEMORY], True),
+    (["Unable to validate the inverted index for FTS5 table main.chunks_fts: database is locked"], True),
+    (["attempt to write a readonly database"], True),
+    ([CHECKED_MALFORMED], False),
+    ([CHECKED_CORRUPT], False),
+    ([CANNOT_CHECK_LOCKED, DAMAGE], False),
+    ([DAMAGE, CANNOT_CHECK_MEMORY], False),
+    (["ok", CANNOT_CHECK_LOCKED, CANNOT_CHECK_MEMORY], True),
+], ids=["not_checked", "damage_after_it", "damage_before_it", "locked", "no_memory", "capital_u", "readonly_no_prefix",
+        "malformed", "corrupt", "locked_then_damage", "damage_then_no_memory", "ok_and_two_reasons"])
+def test_a_full_text_table_that_sqlite_cannot_check_is_not_damage(tmp_path, monkeypatch, answer, whole):
+    """SQLite cannot always check a full-text table (it wants to write, or meets a lock, or runs out of memory).
+
+    That is no damage, unless the reason itself names damage. The other rows of its answer still count.
+    """
+    db_path = _half_copied(tmp_path / "s")
+    _answering(monkeypatch, answer)
     assert storage._schema_reads_alone(db_path) is whole
+
+
+@pytest.mark.parametrize("error, whole", [
+    (sqlite3.DatabaseError(CANNOT_CHECK_LOCKED), True),
+    (sqlite3.DatabaseError(CANNOT_CHECK_MEMORY), True),
+    (sqlite3.DatabaseError(CHECKED_MALFORMED), False),
+    (sqlite3.DatabaseError(CHECKED_CORRUPT), False),
+    (sqlite3.DatabaseError("database disk image is malformed"), False),
+    (sqlite3.DatabaseError("file is not a database"), False),
+], ids=["locked", "no_memory", "malformed_reason", "corrupt_reason", "malformed", "not_a_database"])
+def test_a_check_that_raises_it_could_not_check_is_not_damage(tmp_path, monkeypatch, error, whole):
+    """The same words may come as an error instead of a row. Only an error that names damage is damage."""
+    db_path = _half_copied(tmp_path / "s")
+    _answering(monkeypatch, error)
+    assert storage._schema_reads_alone(db_path) is whole
+
+
+@pytest.mark.parametrize("answer", [[CANNOT_CHECK_LOCKED], sqlite3.DatabaseError(CANNOT_CHECK_LOCKED)], ids=["row", "raise"])
+def test_a_load_reads_a_half_copied_store_that_sqlite_cannot_check(tmp_path, monkeypatch, answer):
+    """What a person sees: every chunk and every fact, and nothing moved aside."""
+    db_path = _half_copied(tmp_path / "s")
+    _answering(monkeypatch, answer)
+    assert _load(db_path) == (CHUNKS, FACTS)
+    assert _aside(db_path) == []
+
+
+def test_no_memory_for_the_check_stops_the_load_and_moves_nothing(tmp_path, monkeypatch):
+    db_path = _half_copied(tmp_path / "s")
+    held = db_path.read_bytes(), db_path.with_name("recall.db-wal").read_bytes()
+    _answering(monkeypatch, MemoryError())
+    with pytest.raises(MemoryError):
+        storage._schema_reads_alone(db_path)
+    with pytest.raises(MemoryError):
+        _load(db_path)
+    assert _aside(db_path) == []
+    assert (db_path.read_bytes(), db_path.with_name("recall.db-wal").read_bytes()) == held
+
+
+def test_real_damage_in_a_full_text_index_is_damage(tmp_path, monkeypatch):
+    """SQLite's own answer for a full-text index that lost blocks. Its words differ by version, but none of them is
+    "unable to validate": 3.46 says "malformed inverted index", 3.53 "corruption found reading blob".
+    """
+    db_path = tmp_path / "recall.db"
+    writer = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE VIRTUAL TABLE chunks_fts USING fts5(body)")
+        for i in range(200):
+            writer.execute("INSERT INTO chunks_fts(body) VALUES (?)", (f"word{i} text {i}",))
+        if hasattr(writer, "setconfig"):  # Python 3.12: macOS's own SQLite guards the index's inner tables
+            writer.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, False)
+        try:
+            writer.execute("DELETE FROM chunks_fts_data WHERE id > 10")
+        except sqlite3.OperationalError as exc:
+            if "may not be modified" not in str(exc):
+                raise
+            pytest.skip(f"this SQLite does not let a test damage a full-text index ({exc})")
+        monkeypatch.setattr(storage, "_main_file_reads", lambda path: False)
+        assert db_path.with_name("recall.db-wal").stat().st_size
+        rows = [row[0] for row in writer.execute("PRAGMA integrity_check")]
+        assert rows != ["ok"] and not any(row.startswith("unable to validate") for row in rows)
+        assert storage._schema_reads_alone(db_path) is False
+    finally:
+        writer.close()
 
 
 def _no_database(directory: Path) -> Path:
