@@ -45,6 +45,8 @@ If a test fails before you have changed anything, tell us in your pull request, 
 
 ## 3. Make your change
 
+Before your first change is merged, we ask you to agree to the contributor agreement in [CLA.md](CLA.md).
+
 - Use type annotations, and start each new module with `from __future__ import annotations`.
 - Keep new dependencies to a minimum.
 - Add a test. Tests for recall's features are in `tests/recall/`; tests for top-level modules are in `tests/`.
