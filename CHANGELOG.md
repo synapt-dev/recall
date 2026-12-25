@@ -25,6 +25,19 @@ All notable changes to synapt are documented here.
   says in one line when there are any. The clean-up at the end of `synapt recall
   consolidate` follows the same rule; the check consolidate makes on each new fact is
   unchanged.
+- **Turn numbers stay right while a long session is indexed live.** A long reply is
+  stored in several parts, each with a turn number of its own. When the live refresh
+  read such a turn again, it counted from its last part, so every turn after it got a
+  number too high, and more so with each long reply. A turn number shown during the
+  session could then open another turn, or none, after the next full build. The refresh
+  now counts from the turn's first part. A session indexed live by an older version is
+  read again from its start the next time it is refreshed, if the transcript is no longer
+  than 2 MiB and that refresh still has time left when it begins; the read is kept even
+  when it runs past the refresh's time limit. Nothing is cleared first, and search finds
+  what it found before at every step. A longer one goes on from where it was and keeps its
+  numbers until the next full build mends them, and a transcript too long for the full
+  build as well keeps them. A turn number shown before the upgrade may name another turn
+  after it.
 - **Old search history keeps every search of a day.** Searches older than 90 days are
   rolled up into one line per result per day. When a day was rolled up a second time
   (a search of that day recorded late, as an older version can), the second roll-up
