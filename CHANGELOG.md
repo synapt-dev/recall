@@ -16,6 +16,14 @@ All notable changes to synapt are documented here.
   split, which is what the usual build makes, is read as before: about 22 seconds at
   30,000 chunks (320 MB) with the cache empty, before and after. A much larger store was
   not measured.
+- **A large transcript replaced by a new file under the same name is indexed as the new text
+  alone.** When a file over the size limit is put in place of an older one, as a rename over
+  it does, the first part of the new file replaces the older file's rows in the same write, and
+  a new file with nothing to read (empty, one line with no end, a line too big or a broken first
+  line) still takes them away. The older file is found by its path, so two files of one session
+  in two places keep their own rows. A store in which a transcript was already replaced before
+  this change is not cleaned by it: the older file's text stays searchable there until that
+  transcript is replaced once more by one over the limit.
 - **A transcript written over again stays searchable until its new text is in.** When a
   large transcript or the current session's file was rewritten, its old rows were taken
   out of search first and the new text was read after. If another build held the lock,

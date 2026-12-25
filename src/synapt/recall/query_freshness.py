@@ -161,6 +161,7 @@ def _replace_with_nothing(
     now: datetime,
     suppresses_base: bool,
     retire_other_generations: bool,
+    retire_source_keys: tuple[str, ...] = (),
 ) -> None:
     """A rewritten source with no first slice to give: its old rows go, and a cursor at byte 0 comes, in one write.
 
@@ -188,6 +189,22 @@ def _replace_with_nothing(
             "last_success_at": stamp,
         },
         retire_other_generations=retire_other_generations,
+        retire_source_keys=retire_source_keys,
+    )
+
+
+def _replaced_source_keys(db, source: CallerTranscript, key: str) -> tuple[str, ...]:  # noqa: ANN001
+    """The keys of older files once kept under this file's path: a file put in its place has a new key.
+
+    Found by path, never by session alone: two live files of one session (the same session under two Claude roots, a
+    copy beside the original) would otherwise take each other's rows at every catch-up. A path spelled another way
+    (a link, another case of letters) is taken as another file: no older cursor is found, and that file's rows stay.
+    """
+    path = str(source.path)
+    return tuple(
+        old["source_key"]
+        for old in db.load_query_tail_cursors()
+        if old["source_key"] != key and old["session_id"] == source.session_id and old["transcript_path"] == path
     )
 
 
@@ -826,11 +843,16 @@ def index_oversize_source(
             rewind = 0
             rewind_turn = 0
             starting_extent = {}
+        # No cursor for this file's key, but one for an older file under its path: a file put in its place. It is
+        # read from 0 like any new key, and its first write takes the older file's rows away in the same
+        # transaction. Only on this fresh start, never on a step that goes on from a cursor.
+        replaced_keys = _replaced_source_keys(db, source, key) if cursor is None else ()
+        replaces = rewritten or bool(replaced_keys)
 
         if prefix_digest is None and not observed:
             prefix_digest = hashlib.sha256()
 
-        if rewritten and live_size == 0:
+        if replaces and live_size == 0:
             # Cut to nothing: no slice will ever come, so the old rows go now, under the lock.
             lock_fd = _acquire_build_lock(index_dir.parent, timeout=0)
             if lock_fd is None:
@@ -855,6 +877,7 @@ def index_oversize_source(
                     now=now,
                     suppresses_base=False,
                     retire_other_generations=False,
+                    retire_source_keys=replaced_keys,
                 )
             finally:
                 _release_build_lock(lock_fd)
@@ -965,7 +988,7 @@ def index_oversize_source(
                             if hard_end < live_size
                             else "incomplete_record"
                         )
-                        if rewritten:
+                        if replaces:
                             # The new bytes give no first slice: the old rows still go, under this lock.
                             _replace_with_nothing(
                                 db, source, key,
@@ -974,6 +997,7 @@ def index_oversize_source(
                                 now=now,
                                 suppresses_base=False,
                                 retire_other_generations=False,
+                                retire_source_keys=replaced_keys,
                             )
                             index_changed = True
                     else:
@@ -988,7 +1012,7 @@ def index_oversize_source(
                         turn_index=rewind_turn,
                     )
                 except ValueError:
-                    if rewritten and indexed_bytes == 0:
+                    if replaces and indexed_bytes == 0:
                         _replace_with_nothing(
                             db, source, key,
                             size=live_size,
@@ -996,6 +1020,7 @@ def index_oversize_source(
                             now=now,
                             suppresses_base=False,
                             retire_other_generations=False,
+                            retire_source_keys=replaced_keys,
                         )
                         index_changed = True
                     raise
@@ -1029,6 +1054,7 @@ def index_oversize_source(
                         "last_attempt_at": stamp,
                         "last_success_at": stamp,
                     },
+                    retire_source_keys=() if indexed_bytes else replaced_keys,
                 )
                 indexed_bytes += end - observed
                 indexed_chunks += len(chunks)
@@ -1073,7 +1099,7 @@ def index_oversize_source(
                 wall_seconds=time.monotonic() - started,
                 cut_short=True,
                 reason=reason,
-                earlier_text_answers=rewritten,
+                earlier_text_answers=replaces,
             )
         return QueryFreshnessResult(
             state=(
