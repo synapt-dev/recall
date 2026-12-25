@@ -9,13 +9,13 @@ import argparse
 import json
 import sqlite3
 import threading
-import time
 from pathlib import Path
 
 import pytest
 
 from conftest import assistant_entry, user_text_entry, write_jsonl
 from synapt.recall import cli, knowledge
+from synapt.recall import redact as redact_module
 from synapt.recall.core import project_data_dir, project_index_dir
 from synapt.recall.knowledge import KnowledgeNode, append_node, save_knowledge_node, update_node
 from synapt.recall.redact import MARKER, redact_node_value
@@ -346,7 +346,16 @@ def test_14_a_redaction_during_the_build_wins(store, held, look, monkeypatch):
         save_knowledge_node(fact("f1", "the harbour code is secret"), store.file, store.index)
     store.build()
     append_node(fact("f1", "the harbour code is heron-4417", updated_at=NEW, revision=1), store.file)
-    read, looks, done = knowledge._newest_records, [], []
+    read, looks, done, file_clean = knowledge._newest_records, [], [], threading.Event()
+    clean_file = redact_module.redact_jsonl
+
+    def clean_and_tell(*args):
+        rows = clean_file(*args)
+        file_clean.set()
+        return rows
+
+    # The row waits for this signal and does not read the file: Windows refuses to open a file that is being replaced.
+    monkeypatch.setattr(redact_module, "redact_jsonl", clean_and_tell)
 
     def redact():
         done.append(redact_node_value("f1", "heron-4417", store.file, live_store_path(store.index)))
@@ -358,9 +367,7 @@ def test_14_a_redaction_during_the_build_wins(store, held, look, monkeypatch):
         looks.append(path)
         if len(looks) == look:
             thread.start()
-            deadline = time.monotonic() + 20
-            while "heron-4417" in store.file.read_text(encoding="utf-8") and time.monotonic() < deadline:
-                time.sleep(0.01)
+            file_clean.wait(timeout=20)
             # After the second look the build has the write lock, so redact waits here and ends after the build.
             thread.join(timeout=20 if look == 1 else 1.5)
         return records
@@ -370,7 +377,7 @@ def test_14_a_redaction_during_the_build_wins(store, held, look, monkeypatch):
     store.build()
     thread.join(timeout=40)
 
-    assert len(looks) == 2 and len(done) == 1
+    assert file_clean.is_set() and len(looks) == 2 and len(done) == 1
     assert "heron-4417" not in store.file.read_text(encoding="utf-8")
     assert "heron-4417" not in json.dumps(store.facts())
     assert store.found("heron-4417") == set()
