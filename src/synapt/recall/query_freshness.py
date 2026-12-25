@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import json
+import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -21,6 +22,10 @@ from synapt.recall.resume import CallerTranscript, caller_transcripts, session_l
 from synapt.recall.sharded_db import ShardedRecallDB
 from synapt.recall.storage import query_tail_source_key
 
+logger = logging.getLogger(__name__)
+
+# Sessions the turn-number heal could not read, said once per process.
+_UNREADABLE_SAID: set[str] = set()
 
 class QueryFreshnessState(str, Enum):
     CURRENT = "CURRENT"
@@ -186,6 +191,119 @@ def _parse_slice(
     )
 
 
+def _first_part_turn(chunks, offset: int, default: int) -> int:  # noqa: ANN001
+    """The turn number the next step starts from: the FIRST part of the turn at ``offset``.
+
+    Every part of a split turn carries the whole turn's byte span, so the next step parses that turn again from
+    its start. Counting from its last part numbered every turn read again too high, by the parts less one.
+    """
+    return min((c.turn_index for c in chunks if c.byte_offset == offset), default=default)
+
+
+def _shown_ids_gone(db, ids) -> str:  # noqa: ANN001
+    """How many of these ids were shown to a person and now name no turn. Left where they are: never moved by guess."""
+    try:
+        return str(sum(
+            1 for chunk_id in ids
+            if db.chunk_location(chunk_id) is None and db.get_access_stats("chunk", chunk_id) is not None
+        ))
+    except Exception:
+        return "an unknown number of"
+
+
+# The most the heal reads from byte 0, whatever policy.byte_cap allows (the catch-up lifts that cap): it holds
+# the whole read in memory, and a caller stopped inside it starts it again on every call. A transcript over the
+# bound goes on from its old cursor and keeps its numbers until a full build. Measured: about half a second
+# for 2 MiB, and 25 to 32 seconds for 32 MiB, against the live refresh's 5 second wall a search waits on.
+HEAL_BYTE_BOUND = 2 * 1024 * 1024
+
+
+def _heal_fits(size: int, policy: QueryFreshnessPolicy) -> bool:
+    """Asked before the build lock and before any byte of the transcript is read."""
+    return size <= min(HEAL_BYTE_BOUND, policy.byte_cap)
+
+
+def _read_head(path: Path, size: int) -> bytes:
+    with path.open("rb") as stream:
+        return stream.read(size)
+
+
+def _heal_turn_numbers(
+    db,  # noqa: ANN001
+    source: CallerTranscript,
+    key: str,
+    *,
+    size: int,
+    mtime_ns: int,
+    policy: QueryFreshnessPolicy,
+    started: float,
+    now: datetime,
+    suppresses_base: bool,
+    base_requires_suppression: bool,
+) -> tuple[dict, object] | None:
+    """Read a transcript again from byte 0 when its cursor's turn numbers are unproven.
+
+    Only when ``size``, asked before the build lock, fits the heal's bound, and only while the call's wall is not
+    yet spent. Reads exactly ``size`` bytes, however long that takes, even when the file grows meanwhile. Nothing
+    is cleared first: the new rows replace this source key's rows in one transaction with the cursor, or, when the
+    read was cut short, nothing is written and the caller goes on from the old cursor. Returns the cursor written
+    and the prefix digest, or None.
+    """
+    if not _heal_fits(size, policy):
+        return None
+    if time.monotonic() - started >= policy.wall_seconds:
+        return None
+    try:
+        data = _read_head(source.path, size)
+        end = data.rfind(b"\n") + 1
+        if len(data) < size or end <= 0:
+            return None
+        chunks = _parse_slice(source, start=0, end=end, turn_index=0)
+        if source.path.stat().st_size < end:
+            # Cut under the reader: the parse may have stopped short of what the cursor would claim.
+            return None
+        digest = hashlib.sha256(memoryview(data)[:end])
+    except (OSError, ValueError) as exc:
+        if source.session_id not in _UNREADABLE_SAID:
+            _UNREADABLE_SAID.add(source.session_id)
+            logger.info(
+                "recall: turn numbers of session %s stay as stored; its transcript could not be read (%s)",
+                source.session_id, type(exc).__name__,
+            )
+        return None
+    del data
+    _TurnNames(db, source.session_id).settle(chunks)
+    before = {chunk.id for chunk in db.load_query_tail_chunks_for_source(key)}
+    next_rewind = chunks[-1].byte_offset if chunks else end
+    stamp = now.astimezone(timezone.utc).isoformat()
+    cursor = {
+        "transcript_path": str(source.path),
+        "observed_complete_offset": end,
+        "rewind_offset": next_rewind,
+        "rewind_turn_index": _first_part_turn(chunks, next_rewind, 0),
+        "source_size": size,
+        "source_mtime_ns": mtime_ns,
+        "observed_prefix_sha256": digest.hexdigest(),
+        "suppresses_base": suppresses_base or (base_requires_suppression and end >= size),
+        "latest_projected_timestamp": _latest_projected_timestamp(chunks),
+        "last_attempt_at": stamp,
+        "last_success_at": stamp,
+        "turn_numbers_proven": True,
+    }
+    db.replace_query_tail(
+        source_key=key,
+        session_id=source.session_id,
+        rewind_offset=0,
+        chunks=chunks,
+        cursor=cursor,
+    )
+    logger.info(
+        "recall: turn numbers of session %s read again from its start; %s id(s) shown before name no turn now",
+        source.session_id, _shown_ids_gone(db, before - {chunk.id for chunk in chunks}),
+    )
+    return cursor, digest
+
+
 # Set by a caller that must know whether another connection committed while this refresh ran:
 # a dict holding "token", a no-argument callable reading the caller's own view of the store.
 # Right after it opens, the refresh reads its connection's PRAGMA data_version, THEN the token ("open");
@@ -273,6 +391,7 @@ def refresh_current_session(
             source_path=source.path,
             reason=f"source_stat:{type(exc).__name__}",
         )
+    heal_fits = _heal_fits(live_size, policy)
 
     lock_fd = _acquire_build_lock(index_dir.parent, timeout=0)
     if lock_fd is None:
@@ -333,6 +452,28 @@ def refresh_current_session(
             prefix_digest = hashlib.sha256()
 
         index_changed = False
+        healed = None
+        if heal_fits and cursor is not None and not cursor.get("turn_numbers_proven"):
+            healed = _heal_turn_numbers(
+                db, source, key,
+                size=live_size,
+                mtime_ns=source_stat.st_mtime_ns,
+                policy=policy,
+                started=started,
+                now=now,
+                suppresses_base=suppresses_base,
+                base_requires_suppression=base_requires_suppression,
+            )
+            if healed is not None:
+                cursor, prefix_digest = healed
+                starting_extent = cursor
+                observed = cursor["observed_complete_offset"]
+                rewind = cursor["rewind_offset"]
+                rewind_turn = cursor["rewind_turn_index"]
+                suppresses_base = cursor["suppresses_base"]
+                index_changed = True
+        # A step that goes on from an unproven cursor keeps it unproven; only a read from byte 0 proves the numbers.
+        numbers_proven = not observed or bool(starting_extent.get("turn_numbers_proven"))
         if (
             live_size == 0
             and base_requires_suppression
@@ -353,6 +494,7 @@ def refresh_current_session(
                     "source_mtime_ns": source_stat.st_mtime_ns,
                     "observed_prefix_sha256": prefix_digest.hexdigest(),
                     "suppresses_base": True,
+                    "turn_numbers_proven": True,
                     "latest_projected_timestamp": "",
                     "last_attempt_at": stamp,
                     "last_success_at": stamp,
@@ -363,7 +505,7 @@ def refresh_current_session(
 
         if observed >= live_size:
             return QueryFreshnessResult(
-                state=QueryFreshnessState.CURRENT,
+                state=QueryFreshnessState.REFRESHED if healed else QueryFreshnessState.CURRENT,
                 session_id=source.session_id,
                 source_path=source.path,
                 source_key=key,
@@ -438,7 +580,7 @@ def refresh_current_session(
             )
             names.settle(chunks)
             next_rewind = chunks[-1].byte_offset if chunks else end
-            next_turn = chunks[-1].turn_index if chunks else rewind_turn
+            next_turn = _first_part_turn(chunks, next_rewind, rewind_turn)
             projected = _latest_projected_timestamp(
                 chunks,
                 str(starting_extent.get("latest_projected_timestamp", "")),
@@ -464,6 +606,7 @@ def refresh_current_session(
                     "source_mtime_ns": source_stat.st_mtime_ns,
                     "observed_prefix_sha256": prefix_digest.hexdigest(),
                     "suppresses_base": step_suppresses_base,
+                    "turn_numbers_proven": numbers_proven,
                     "latest_projected_timestamp": projected,
                     "last_attempt_at": stamp,
                     "last_success_at": stamp,
@@ -631,14 +774,51 @@ def index_oversize_source(
         if prefix_digest is None and not observed:
             prefix_digest = hashlib.sha256()
 
+        index_changed = False
+        healed = None
+        if (
+            cursor_proven
+            and not cursor.get("turn_numbers_proven")
+            and _heal_fits(live_size, policy)
+            and time.monotonic() - started < policy.wall_seconds
+        ):
+            # Under the build lock, like this loop's other writes. Held elsewhere: no heal this call, and the
+            # loop below answers as it would without one.
+            lock_fd = _acquire_build_lock(index_dir.parent, timeout=0)
+            if lock_fd is not None:
+                try:
+                    # The size asked again under the lock: the heal reads no more than this.
+                    heal_stat = source.path.stat()
+                    healed = _heal_turn_numbers(
+                        db, source, key,
+                        size=heal_stat.st_size,
+                        mtime_ns=heal_stat.st_mtime_ns,
+                        policy=policy,
+                        started=started,
+                        now=now,
+                        suppresses_base=False,
+                        base_requires_suppression=False,
+                    )
+                finally:
+                    _release_build_lock(lock_fd)
+            if healed is not None:
+                starting_extent, prefix_digest = healed
+                observed = starting_extent["observed_complete_offset"]
+                rewind = starting_extent["rewind_offset"]
+                rewind_turn = starting_extent["rewind_turn_index"]
+                index_changed = True
+        # A step that goes on from an unproven cursor keeps it unproven; only a read from byte 0 proves the numbers.
+        numbers_proven = not observed or bool(starting_extent.get("turn_numbers_proven"))
+
         if observed >= live_size:
             return QueryFreshnessResult(
-                state=QueryFreshnessState.CURRENT,
+                state=QueryFreshnessState.REFRESHED if healed else QueryFreshnessState.CURRENT,
                 session_id=source.session_id,
                 source_path=source.path,
                 source_key=key,
                 observed_complete_offset=observed,
                 live_bytes=live_size,
+                index_changed=index_changed,
                 remaining_bytes=0,
                 wall_seconds=time.monotonic() - started,
             )
@@ -648,7 +828,6 @@ def index_oversize_source(
 
         indexed_bytes = 0
         indexed_chunks = 0
-        index_changed = False
         reason = ""
         names = _TurnNames(db, source.session_id)
         while observed < live_size:
@@ -702,7 +881,7 @@ def index_oversize_source(
                 )
                 names.settle(chunks)
                 next_rewind = chunks[-1].byte_offset if chunks else end
-                next_turn = chunks[-1].turn_index if chunks else rewind_turn
+                next_turn = _first_part_turn(chunks, next_rewind, rewind_turn)
                 projected = _latest_projected_timestamp(
                     chunks,
                     str(starting_extent.get("latest_projected_timestamp", "")),
@@ -725,6 +904,7 @@ def index_oversize_source(
                         "source_mtime_ns": source_stat.st_mtime_ns,
                         "observed_prefix_sha256": prefix_digest.hexdigest(),
                         "suppresses_base": False,
+                        "turn_numbers_proven": numbers_proven,
                         "latest_projected_timestamp": projected,
                         "last_attempt_at": stamp,
                         "last_success_at": stamp,
