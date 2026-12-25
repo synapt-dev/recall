@@ -421,6 +421,9 @@ def test_real_damage_in_a_full_text_index_is_damage(tmp_path, monkeypatch):
         monkeypatch.setattr(storage, "_main_file_reads", lambda path: False)
         assert db_path.with_name("recall.db-wal").stat().st_size
         rows = [row[0] for row in writer.execute("PRAGMA integrity_check")]
+        if sqlite3.sqlite_version_info < (3, 44, 0):  # the check looks into a full-text index only since 3.44
+            assert rows == ["ok"]
+            pytest.skip(f"SQLite {sqlite3.sqlite_version} does not check a full-text index in integrity_check")
         assert rows != ["ok"] and not any(row.startswith("unable to validate") for row in rows)
         assert storage._schema_reads_alone(db_path) is False
     finally:
