@@ -614,19 +614,28 @@ def dedup_knowledge_nodes(
     project_dir: Path | None = None,
     *,
     embedding_threshold: float = 0.85,
+    merged_pairs: list | None = None,
+    lookalikes: list | None = None,
 ) -> int:
-    """Merge near-duplicate active knowledge nodes.
+    """Merge active knowledge nodes that say the same words.
 
-    Uses two similarity signals (either can trigger a merge):
-    1. **Keyword Jaccard** >= ``threshold`` (default 0.7) — catches
-       nodes with overlapping terminology.
-    2. **Embedding cosine** >= ``embedding_threshold`` (default 0.85) —
-       catches semantic duplicates with different wording.
+    Two nodes merge only when _same_fact holds: the same words in the
+    same order, ignoring case, end-of-clause punctuation, quote marks and a
+    small-letter "the"/"a"/"an". Facts that differ in a name, a number,
+    "not" or word order stay active, however alike they look.
 
-    When a pair is flagged by either signal, the older node is marked
-    ``status="contradicted"`` with ``superseded_by`` pointing to the
-    newer survivor.  Source sessions from the duplicate are transferred
-    to the survivor and confidence is recomputed.
+    Two similarity signals find LOOK-ALIKES and merge nothing by themselves:
+    1. **Keyword Jaccard** >= threshold (default 0.7).
+    2. **Embedding cosine** >= embedding_threshold (default 0.85).
+    A pair either signal flags is compared with _same_fact; a pair that
+    passes is merged, any other is appended to lookalikes (when given)
+    as (content, content) and left in place.
+
+    On a merge the older node is marked status="contradicted" with
+    superseded_by pointing to the newer survivor. Source sessions from
+    the duplicate are transferred to the survivor and confidence is
+    recomputed. merged_pairs (when given) gets (duplicate content,
+    survivor content) for each merge.
 
     Logs every merge decision to ``dedup_decisions.jsonl``.
 
@@ -635,6 +644,7 @@ def dedup_knowledge_nodes(
     from synapt.recall.consolidate import (
         _extract_keywords,
         _jaccard,
+        _same_fact,
         _dedup_decisions_path,
         _log_dedup_decision,
     )
@@ -713,6 +723,13 @@ def dedup_knowledge_nodes(
             if not (jac_triggered or cos_triggered):
                 continue
 
+            # The measures only find look-alikes; they hide nothing by
+            # themselves. Two facts merge only when they say the same words.
+            if not _same_fact(active[i].content, active[j].content):
+                if lookalikes is not None:
+                    lookalikes.append((active[i].content, active[j].content))
+                continue
+
             # Label by which criterion actually triggered the merge
             if cos_triggered and (not jac_triggered or cos >= jac):
                 method = "cosine"
@@ -728,6 +745,8 @@ def dedup_knowledge_nodes(
                 survivor, duplicate = active[j], active[i]
             absorbed.add(duplicate.id)
             merges.append((duplicate.id, survivor.id))
+            if merged_pairs is not None:
+                merged_pairs.append((duplicate.content, survivor.content))
 
             # Transfer source sessions in-memory (subsequent merges accumulate).
             # Do NOT update survivor.updated_at here — it would change the
@@ -802,3 +821,87 @@ def dedup_knowledge_nodes(
         _sync_knowledge_to_db(project_dir, kn_path)
 
     return len(merges)
+
+
+def _clip_pair(a: str, b: str, width: int = 60) -> tuple[str, str]:
+    """Cut two texts to ``width`` letters without hiding where they differ.
+
+    When the first ``width`` letters agree, both are shown from a little
+    before the first letter that differs, marked with a leading "...".
+    """
+    def cut(text: str, start: int) -> str:
+        part = text[start:start + width]
+        if start:
+            part = "..." + part
+        if start + width < len(text):
+            part += "..."
+        return part
+
+    start = 0
+    if a[:width] == b[:width]:
+        at = next(
+            (k for k, (x, y) in enumerate(zip(a, b)) if x != y),
+            min(len(a), len(b)),
+        )
+        start = max(0, at - 10)
+    return cut(a, start), cut(b, start)
+
+
+def format_dedup_pairs(pairs: list, joiner: str, limit: int = 5) -> list[str]:
+    """One line per pair, ``limit`` at most, then "and N more"."""
+    lines = []
+    for a, b in pairs[:limit]:
+        ca, cb = _clip_pair(a, b)
+        lines.append(f"{ca!r} {joiner} {cb!r}")
+    if len(pairs) > limit:
+        lines.append(f"and {len(pairs) - limit} more")
+    return lines
+
+
+def hidden_by_merge(project_dir: Path | None = None) -> list[tuple[KnowledgeNode, KnowledgeNode, KnowledgeNode]]:
+    """Facts an older dedup hid although their words differ from the one that hid them.
+
+    A candidate is still ``contradicted``, its note still starts with
+    "Merged (", and it is not ``_same_fact`` with the node named in its
+    ``superseded_by``. A node a person has retracted since has another status
+    and is not listed. Returns ``(hidden, hider, standing)``, where
+    ``standing`` is the end of the chain (A hidden by B, B hidden by C gives
+    C).
+    """
+    from synapt.recall.consolidate import _same_fact
+
+    kn_path = _knowledge_path(project_dir)
+    if not kn_path.exists():
+        return []
+    by_id = {n.id: n for n in _dedup_nodes(_read_all_nodes(kn_path))}
+    found = []
+    for node in by_id.values():
+        if node.status != "contradicted":
+            continue
+        if not (node.contradiction_note or "").startswith("Merged ("):
+            continue
+        hider = by_id.get(node.superseded_by or "")
+        if hider is None or _same_fact(node.content, hider.content):
+            continue
+        standing, seen = hider, {node.id}
+        while standing.superseded_by in by_id and standing.id not in seen:
+            seen.add(standing.id)
+            standing = by_id[standing.superseded_by]
+        found.append((node, hider, standing))
+    found.sort(key=lambda t: t[0].created_at)
+    return found
+
+
+def restore_hidden(node_id: str, project_dir: Path | None = None) -> bool:
+    """Bring back ONE fact listed by ``hidden_by_merge``; False if it is not listed."""
+    if node_id not in {h.id for h, _, _ in hidden_by_merge(project_dir)}:
+        return False
+    kn_path = _knowledge_path(project_dir)
+    update_node(
+        node_id,
+        {"status": "active", "superseded_by": "", "contradiction_note": ""},
+        kn_path,
+    )
+    from synapt.recall.consolidate import _sync_knowledge_to_db
+    _sync_knowledge_to_db(project_dir, kn_path)
+    return True

@@ -5,6 +5,20 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **The build no longer hides a saved fact because another one looks like it.** It
+  merged two facts when their keywords or their meaning were close enough, and hid the
+  older one. Keywords drop numbers, short words and "not", so "client 14" and "client 27",
+  "owned by Alice" and "owned by Robert", "Team A" and "Team B", "dark mode is on" and
+  "off", or "use X" and "do not use X" counted as one fact, and one of each pair left
+  search without a word. Now a fact is hidden by itself only when both say the same words
+  in the same order; case, the marks . , ; : ! ? at the end of a word, quote marks (but
+  not the ' and " of 5' and 5") and a small-letter "the", "a" or "an" do not count. The two measures only find look-alikes:
+  the build lists them and leaves both in search, so near-doubles stay until somebody
+  merges them. To find facts an earlier build hid this way, run
+  `synapt recall hidden`; `synapt recall hidden --restore <id>` brings one back. The build
+  says in one line when there are any. The clean-up at the end of `synapt recall
+  consolidate` follows the same rule; the check consolidate makes on each new fact is
+  unchanged.
 - **Old search history keeps every search of a day.** Searches older than 90 days are
   rolled up into one line per result per day. When a day was rolled up a second time
   (a search of that day recorded late, as an older version can), the second roll-up
