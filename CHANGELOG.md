@@ -63,7 +63,7 @@ All notable changes to synapt are documented here.
   that only grew still waits as before, and so does one whose file is only gone for a
   moment while an import puts the new one in place. Restarting your agent after an import is still the
   surest way, and an assistant from before this update still needs it.
-- **`recall pack repair` mends a damaged transcript pack index.** Without `--write` it
+- **`synapt recall pack repair` mends a damaged transcript pack index.** Without `--write` it
   only reads and reports. With `--write` it holds the index lock for the whole run, sets
   the old index aside under a new name it prints, and renames a new index over it. A lost
   row is made again only when whole, its session named by the loose transcript with the
@@ -82,17 +82,17 @@ All notable changes to synapt are documented here.
   `gunzip -c` line that never writes over a file, for a session name a file can have) or
   which folders and remote were looked at, names a loose file of
   that session's name with another sha256 and whether its start holds the session, and
-  exits 1. `recall pack --verify` says such a session in one line,
-  `UNREADABLE`, checks the rest and exits 1; `recall pack fetch` refuses a damaged
+  exits 1. `synapt recall pack --verify` says such a session in one line,
+  `UNREADABLE`, checks the rest and exits 1; `synapt recall pack fetch` refuses a damaged
   segment in its own words where it stopped with a traceback. On Python 3.10 and 3.11
   every pack verb now takes its options before, after or between its words: an option
-  before the remote, as in `recall pack repair --write REMOTE`, left the remote
-  "unrecognized", and the same held for `recall pack push` and `recall pack fetch`.
+  before the remote, as in `synapt recall pack repair --write REMOTE`, left the remote
+  "unrecognized", and the same held for `synapt recall pack push` and `synapt recall pack fetch`.
 - **A damaged transcript pack index now says so in one line.** When a line of the pack
   index could not be read, or lacked one of its five fields (session, sha256, offset and
-  the two lengths, each of its own type, the offset below 2**63), `recall pack`, `recall pack --verify`, `recall pack push` and
-  `recall pack fetch` stopped with a Python traceback. They now print the one sentence
-  that names the line and the file and points to `recall pack repair`, and exit with
+  the two lengths, each of its own type, the offset below 2**63), `synapt recall pack`, `synapt recall pack --verify`, `synapt recall pack push` and
+  `synapt recall pack fetch` stopped with a Python traceback. They now print the one sentence
+  that names the line and the file and points to `synapt recall pack repair`, and exit with
   code 1. Nothing in the pack folder is changed.
 - **A stopped journal compaction no longer loses your journal.** Compaction rewrote
   `journal.jsonl` in place, so a session-start hook or import that was killed partway
