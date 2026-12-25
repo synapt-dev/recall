@@ -2798,6 +2798,14 @@ def cmd_redact(args: argparse.Namespace) -> None:
         if is_sharded(index_dir):
             print("redact: this store keeps its transcripts in other files (shards), which were not opened; "
                   "the transcript count above does not cover them.")
+            whole = index_dir / "recall.db"
+            if whole.exists():
+                print(f"redact: also not touched: {whole}, the index file from before this store was split. It can still "
+                      "hold the value. Delete it, and any file beside it whose name begins with recall.db, when you no "
+                      "longer need it.")
+    for kept in sorted(p for p in index_dir.glob(".split_tmp_*") if p.is_dir()):
+        print(f"redact: also not touched: {kept}, left by a split that was stopped. It can still hold the value. Delete "
+              "it when no split is running.")
     store = index_dir.parent
     for kept in sorted(p for p in (*store.parent.glob(BEFORE_IMPORT_PREFIX + "*"), *store.glob("index.*")) if p.is_dir()):
         print(f"redact: also not touched: {kept}, kept from an import. It can still hold the value. Delete it when you "

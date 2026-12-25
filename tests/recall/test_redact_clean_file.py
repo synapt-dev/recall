@@ -17,8 +17,9 @@ from pathlib import Path
 import pytest
 
 from synapt.recall import redact as R
-from synapt.recall import sharded_db
+from synapt.recall import sharded_db, sharding
 from synapt.recall.core import TranscriptIndex
+from synapt.recall.sharding import split_monolithic_db
 from synapt.recall.storage import RecallDB
 
 VALUE = "Zq7RowSecretKeyMadeUp4417"
@@ -214,6 +215,60 @@ def test_the_closing_text_names_each_store_set_aside_as_damaged(store):
     assert len(lines) == len(kept) and all(any(f"{p}," in x for x in lines) for p in kept)
     assert VALUE not in run.stdout + run.stderr
     assert all(p.read_bytes() == b"not a database, " + VALUE.encode() for p in kept)
+
+
+def _split(store):
+    """Split the store with the real function; from here the live file is index.db."""
+    split_monolithic_db(store.idx, threshold=10)
+    store.db, store.log = store.idx / "index.db", store.idx / "index.db-wal"
+    return store.idx / "recall.db"
+
+
+@pytest.mark.parametrize("flag", [(), ("--clean-file",)], ids=["plain", "clean-file"])
+def test_a_split_store_names_the_file_kept_from_before_the_split(keeps_old_bytes, store, flag):
+    old = _split(store)
+    assert store.places() > 0 and VALUE.encode() in old.read_bytes()
+    before = old.read_bytes()
+    p = store.run(*flag)
+    assert p.returncode == 0, p.stdout + p.stderr
+    lines = [x for x in p.stdout.splitlines() if "before this store was split" in x]
+    assert len(lines) == 1 and f"not touched: {old}," in lines[0], p.stdout
+    assert old.read_bytes() == before, "the old file is named, not changed"
+    assert VALUE.encode() not in store.db.read_bytes()
+
+
+def test_the_file_step_cleans_the_index_of_a_split_store(keeps_old_bytes, store):
+    _split(store)
+    p = store.run("--clean-file")
+    assert p.returncode == 0 and f"rewriting {store.db};" in p.stdout, p.stdout + p.stderr
+    assert store.places() == 0
+    assert store.read("PRAGMA integrity_check") == [("ok",)]
+    db = sharded_db.ShardedRecallDB.open(store.idx)
+    try:
+        assert db.chunk_count() == 20 and len(db.load_knowledge_nodes(status=None)) == 400
+    finally:
+        db.close()
+
+
+def test_no_line_on_a_split_where_nothing_is_left_of_one(store):
+    out = store.run().stdout
+    assert "before this store was split" not in out and "left by a split" not in out, "a store that was never split"
+    _split(store).unlink()
+    assert "before this store was split" not in store.run().stdout
+
+
+def test_the_closing_text_names_a_folder_left_by_a_stopped_split(store, monkeypatch):
+    def stopped(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sharding, "_update_shard_metadata", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        sharding.split_monolithic_db(store.idx, threshold=10)
+    left = [p for p in store.idx.iterdir() if p.is_dir()]
+    assert len(left) == 1 and VALUE.encode() in (left[0] / "index.db").read_bytes()
+    lines = [x for x in store.run("--clean-file").stdout.splitlines() if "left by a split that was stopped" in x]
+    assert len(lines) == 1 and f"not touched: {left[0]}," in lines[0]
+    assert left[0].is_dir()
 
 
 def test_a_reader_that_is_there_from_the_start_stops_it_before_the_rewrite(store):

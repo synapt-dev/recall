@@ -128,8 +128,9 @@ All notable changes to synapt are documented here.
   than twice the file, and can take minutes on a large store. Without the flag the
   command now says that old bytes can stay. It also names what it does not touch:
   journals, saved transcripts, channel messages, compaction summaries, reminders, past
-  searches in `access.db`, shards, any earlier store or index kept from an import, and any
-  store that a load set aside as damaged.
+  searches in `access.db`, shards, the `recall.db` that `synapt recall split` keeps, a
+  folder left by a split that was stopped, any earlier store or index kept from an import,
+  and any store that a load set aside as damaged.
 - `synapt recall redact` says so when another program holds the index, where it ended in a
   traceback.
 
