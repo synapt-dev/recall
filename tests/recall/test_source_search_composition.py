@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import functools
 import os
 import sqlite3
+import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+import requests
 import tiktoken
 
 from synapt.recall import server
@@ -29,6 +32,109 @@ def _isolated_source_provider_registry():
     _clear_source_search_providers()
     yield
     _clear_source_search_providers()
+
+
+O200K_MISSING = "tiktoken's o200k_base file is not on this machine and could not be fetched"
+# tiktoken fetches the file with no timeout of its own, so the load runs in a
+# daemon thread and the run stops waiting for it after this many seconds.
+O200K_TIME_LIMIT = 20.0
+
+
+def _load_o200k(get_encoding, time_limit: float):
+    """Return (encoding, error) from one load that cannot hold the run up."""
+    outcome: dict = {}
+
+    def load() -> None:
+        try:
+            outcome["encoding"] = get_encoding("o200k_base")
+        except BaseException as exc:
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=load, daemon=True)
+    worker.start()
+    worker.join(time_limit)
+    if worker.is_alive():
+        return None, TimeoutError(f"no answer in {time_limit} seconds")
+    return outcome.get("encoding"), outcome.get("error")
+
+
+def _o200k_or_skip(loaded, ci: bool):
+    """Skip a row when the file could not be fetched; in CI that same lack fails.
+
+    Only a failed fetch is a skip. Any other error from tiktoken is raised, so
+    the row turns red.
+    """
+    encoding, error = loaded
+    if error is None:
+        return encoding
+    if not isinstance(error, (requests.RequestException, TimeoutError)):
+        raise error
+    reason = f"{O200K_MISSING} ({type(error).__name__})"
+    if ci:
+        pytest.fail(reason)
+    pytest.skip(reason)
+
+
+@functools.cache
+def _o200k_load_once():
+    return _load_o200k(tiktoken.get_encoding, O200K_TIME_LIMIT)
+
+
+def _real_o200k():
+    """The real o200k_base encoding, asked of tiktoken once per run.
+
+    Called in the row's body, not as a fixture, so a lack in CI reads as a
+    failed row rather than an error in setup.
+    """
+    ci = os.environ.get("CI", "").lower() in ("true", "1")
+    return _o200k_or_skip(_o200k_load_once(), ci=ci)
+
+
+def _gate_outcome(loaded, ci: bool) -> str:
+    try:
+        _o200k_or_skip(loaded, ci=ci)
+    except pytest.skip.Exception:
+        return "skipped"
+    except pytest.fail.Exception:
+        return "failed"
+    except ValueError:
+        return "raised"
+    return "runs"
+
+
+@pytest.mark.parametrize(
+    ("error", "ci", "outcome"),
+    [
+        (None, False, "runs"),
+        (requests.ConnectionError("no route to the host"), False, "skipped"),
+        (TimeoutError("no answer"), False, "skipped"),
+        (requests.ConnectionError("no route to the host"), True, "failed"),
+        (TimeoutError("no answer"), True, "failed"),
+        (ValueError("hash mismatch"), False, "raised"),
+        (ValueError("hash mismatch"), True, "raised"),
+    ],
+)
+def test_o200k_gate_skips_only_a_failed_fetch_and_never_in_ci(error, ci, outcome) -> None:
+    encoding = None if error else object()
+    assert _gate_outcome((encoding, error), ci=ci) == outcome
+
+
+def test_o200k_load_gives_up_at_its_time_limit() -> None:
+    release = threading.Event()
+    started = time.monotonic()
+
+    encoding, error = _load_o200k(lambda _name: release.wait(), 0.05)
+
+    release.set()
+    assert encoding is None
+    assert isinstance(error, TimeoutError)
+    assert time.monotonic() - started < 5
+
+
+def test_o200k_load_hands_back_what_tiktoken_gives() -> None:
+    sentinel = object()
+
+    assert _load_o200k(lambda _name: sentinel, 5) == (sentinel, None)
 
 
 def _result() -> SourceSearchResult:
@@ -65,6 +171,7 @@ def _silence_live_and_freshness(monkeypatch: pytest.MonkeyPatch, tmp_path) -> No
 def test_registered_source_result_flows_through_ordinary_recall_search(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
+    _real_o200k()
     requests: list[SourceSearchRequest] = []
 
     class Provider:
@@ -106,6 +213,7 @@ def test_registered_source_result_flows_through_ordinary_recall_search(
 def test_indexed_markdown_flows_through_ordinary_recall_search(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
+    _real_o200k()
     root = tmp_path / "repository"
     root.mkdir()
     (root / "decision.md").write_text(
@@ -176,6 +284,7 @@ def test_indexed_markdown_flows_through_ordinary_recall_search(
 def test_registered_source_can_answer_when_transcript_index_is_missing(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
+    _real_o200k()
     class Provider:
         def search(self, request: SourceSearchRequest):
             return [_result()]
@@ -378,6 +487,7 @@ def test_source_render_respects_its_real_token_share(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
     """The wake-path source share is a real o200k token ceiling, not chars/4."""
+    o200k_base = _real_o200k()
     punctuation_heavy = "[]{}()<>:;|/\\\\" * 260
 
     class Provider:
@@ -410,5 +520,5 @@ def test_source_render_respects_its_real_token_share(
     rendered = server.recall_search("budget", max_tokens=1500)
 
     assert len(source_renders) == 1
-    assert len(tiktoken.get_encoding("o200k_base").encode(source_renders[0])) <= 500
-    assert len(tiktoken.get_encoding("o200k_base").encode(rendered)) > 500
+    assert len(o200k_base.encode(source_renders[0])) <= 500
+    assert len(o200k_base.encode(rendered)) > 500
