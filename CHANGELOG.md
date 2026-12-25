@@ -5,6 +5,10 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **On Windows with Python 3.11, an import that stops at a saved fact the index cannot hold
+  gives the real error.** It said that a file was being used by another process, since the
+  index it was building was still open when its folder was cleared away. The import still
+  stops there, and the saved facts stay as they were.
 - **The catch-up a session start sets off reads each waiting transcript once, not once
   for each transcript folder.** On a project with several folders it ran far longer than
   needed: each folder's journal run read every session not yet in the journal again, so

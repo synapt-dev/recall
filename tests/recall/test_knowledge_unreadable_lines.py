@@ -10,6 +10,7 @@ import pytest
 from synapt.recall import knowledge as K
 from synapt.recall.archive import _write_knowledge_jsonl, export_recall_archive, import_recall_archive
 from synapt.recall.core import project_index_dir
+from synapt.recall.storage import RecallDB
 
 BAD = b'{"id":"kx","content":"caf\xff"}'
 NOT_JSON = b"this is not json {  "
@@ -254,6 +255,33 @@ def test_merge_with_half_a_character_pair_in_the_store(tmp_path):
     with pytest.raises(UnicodeEncodeError):
         import_recall_archive(b, out, mode="merge")
     assert bp.read_bytes() == before
+
+
+def _open_here(path):
+    """How many files this process holds open that are the file at *path* (Mac and Linux)."""
+    want, held = os.stat(path), 0
+    for fd in os.listdir("/dev/fd"):
+        try:
+            have = os.fstat(int(fd))
+        except OSError:  # the handle listdir itself used
+            continue
+        held += (have.st_dev, have.st_ino) == (want.st_dev, want.st_ino)
+    return held
+
+
+def test_the_index_file_is_let_go_after_a_fact_it_refuses(tmp_path):
+    db = RecallDB(tmp_path / "recall.db")
+    with pytest.raises(UnicodeEncodeError) as refused:
+        db.save_knowledge_nodes([json.loads(HALF)])
+    if os.name != "nt":
+        assert _open_here(tmp_path / "recall.db") > 0  # the count sees an open file
+    db.close()
+    # While the error is held, as an import holds it when it clears its folder away.
+    if os.name == "nt":
+        os.unlink(tmp_path / "recall.db")
+    else:
+        assert _open_here(tmp_path / "recall.db") == 0
+    assert refused.value.object == "half \ud800 pair"
 
 
 def _empty_store(root, extra):

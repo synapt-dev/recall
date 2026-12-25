@@ -3713,46 +3713,47 @@ class RecallDB:
         REPLACE made a new row each time: every vector was lost, and the delete it does fires no trigger,
         so the words of the old text stayed in the word index.)
         """
-        cur = self._conn.cursor()
-        for node in nodes:
-            cur.execute(
-                "INSERT INTO knowledge "
-                "(id, content, category, confidence, source_sessions, "
-                " created_at, updated_at, status, superseded_by, "
-                " contradiction_note, tags, "
-                " valid_from, valid_until, version, lineage_id, "
-                " source_turns, source_offsets) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET "
-                "embedding = CASE WHEN knowledge.content IS excluded.content THEN knowledge.embedding END, "
-                "content = excluded.content, category = excluded.category, "
-                "confidence = excluded.confidence, source_sessions = excluded.source_sessions, "
-                "created_at = excluded.created_at, updated_at = excluded.updated_at, "
-                "status = excluded.status, superseded_by = excluded.superseded_by, "
-                "contradiction_note = excluded.contradiction_note, tags = excluded.tags, "
-                "valid_from = excluded.valid_from, valid_until = excluded.valid_until, "
-                "version = excluded.version, lineage_id = excluded.lineage_id, "
-                "source_turns = excluded.source_turns, source_offsets = excluded.source_offsets",
-                (
-                    node["id"],
-                    node["content"],
-                    node.get("category", ""),
-                    node.get("confidence", 0.5),
-                    json.dumps(node.get("source_sessions", [])),
-                    node.get("created_at", ""),
-                    node.get("updated_at", ""),
-                    node.get("status", "active"),
-                    node.get("superseded_by", ""),
-                    node.get("contradiction_note", ""),
-                    json.dumps(node.get("tags", [])),
-                    node.get("valid_from"),
-                    node.get("valid_until"),
-                    node.get("version", 1),
-                    node.get("lineage_id", ""),
-                    json.dumps(node.get("source_turns", [])),
-                    json.dumps(node.get("source_offsets", [])),
-                ),
-            )
+        # Python 3.11 keeps the file open after a refused write until its cursor is closed; Windows cannot delete it then.
+        with contextlib.closing(self._conn.cursor()) as cur:
+            for node in nodes:
+                cur.execute(
+                    "INSERT INTO knowledge "
+                    "(id, content, category, confidence, source_sessions, "
+                    " created_at, updated_at, status, superseded_by, "
+                    " contradiction_note, tags, "
+                    " valid_from, valid_until, version, lineage_id, "
+                    " source_turns, source_offsets) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    "embedding = CASE WHEN knowledge.content IS excluded.content THEN knowledge.embedding END, "
+                    "content = excluded.content, category = excluded.category, "
+                    "confidence = excluded.confidence, source_sessions = excluded.source_sessions, "
+                    "created_at = excluded.created_at, updated_at = excluded.updated_at, "
+                    "status = excluded.status, superseded_by = excluded.superseded_by, "
+                    "contradiction_note = excluded.contradiction_note, tags = excluded.tags, "
+                    "valid_from = excluded.valid_from, valid_until = excluded.valid_until, "
+                    "version = excluded.version, lineage_id = excluded.lineage_id, "
+                    "source_turns = excluded.source_turns, source_offsets = excluded.source_offsets",
+                    (
+                        node["id"],
+                        node["content"],
+                        node.get("category", ""),
+                        node.get("confidence", 0.5),
+                        json.dumps(node.get("source_sessions", [])),
+                        node.get("created_at", ""),
+                        node.get("updated_at", ""),
+                        node.get("status", "active"),
+                        node.get("superseded_by", ""),
+                        node.get("contradiction_note", ""),
+                        json.dumps(node.get("tags", [])),
+                        node.get("valid_from"),
+                        node.get("valid_until"),
+                        node.get("version", 1),
+                        node.get("lineage_id", ""),
+                        json.dumps(node.get("source_turns", [])),
+                        json.dumps(node.get("source_offsets", [])),
+                    ),
+                )
         self._conn.commit()
 
     @contextlib.contextmanager
