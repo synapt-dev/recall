@@ -3665,6 +3665,17 @@ class RecallDB:
             )
         self._conn.commit()
 
+    @contextlib.contextmanager
+    def write_lock(self):
+        """Hold the store's write lock from the first read to the write, so what was read is still true when written."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+
     def upsert_knowledge_node(self, node: dict) -> None:
         """Insert a single knowledge node, or update it in place."""
         self.save_knowledge_nodes([node])

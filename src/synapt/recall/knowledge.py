@@ -301,6 +301,100 @@ def save_knowledge_node(
     return jsonl_path
 
 
+def _is_later(a: str | None, b: str | None) -> bool:
+    """True when both are times that can be read and *a* is after *b*."""
+    try:
+        first, second = (datetime.fromisoformat((t or "").replace("Z", "+00:00")) for t in (a, b))
+    except ValueError:
+        return False
+    first, second = (t if t.tzinfo else t.replace(tzinfo=timezone.utc) for t in (first, second))
+    return first > second
+
+
+def _can_be_indexed(node: KnowledgeNode) -> bool:
+    """True when the index can hold *node*. A line written by hand or by another program may not fit it."""
+    words = (node.id, node.content, node.category, node.created_at, node.updated_at, node.status, node.superseded_by,
+             node.contradiction_note, node.lineage_id)
+    lists = (node.source_sessions, node.source_turns, node.source_offsets, node.tags)
+    try:
+        json.dumps(node.to_dict(), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return False
+    return (
+        all(isinstance(w, str) for w in words) and all(isinstance(x, list) for x in lists)
+        and all(t is None or isinstance(t, str) for t in (node.valid_from, node.valid_until))
+        and type(node.confidence) in (int, float) and type(node.version) is int and abs(node.version) < 2**63
+    )
+
+
+def _newest_records(path: Path) -> tuple[list[KnowledgeNode], int]:
+    """The newest record of each fact in the file at *path*, and how many lines or facts were left out as damaged.
+
+    A fact whose newest record is damaged, or cannot be told, is left out whole: an older line of it may show a
+    state that it no longer has.
+    """
+    nodes, damaged, unsure = [], 0, set()
+    with open(path, "rb") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                node = KnowledgeNode.from_dict(json.loads(line))
+            except (AttributeError, TypeError, ValueError):
+                damaged += 1
+                continue
+            if not isinstance(node.id, str) or not node.id:
+                damaged += 1
+            elif type(node.revision) is not int:
+                unsure.add(node.id)
+            else:
+                nodes.append(node)
+    newest = [n for n in _dedup_nodes(nodes) if n.id not in unsure]
+    usable = [n for n in newest if _can_be_indexed(n)]
+    return usable, damaged + len(unsure) + len(newest) - len(usable)
+
+
+def _facts_to_write(db, path: Path) -> tuple[list[dict], int]:
+    """The records of the file at *path* that the index *db* lacks or has in an older version, and the damaged count."""
+    nodes, damaged = _newest_records(path)
+    indexed = {n["id"]: n for n in db.load_knowledge_nodes(status=None)}
+    changed = []
+    for node in nodes:
+        held = indexed.get(node.id)
+        if held is not None and not _is_later(node.updated_at, held["updated_at"]):
+            continue
+        record = node.to_dict()
+        _scrub_record(record)
+        if held is None or any(record[k] != v for k, v in held.items()
+                               if k in record and k not in ("updated_at", "revision")):
+            changed.append(record)
+    return changed, damaged
+
+
+def index_saved_facts(db, path: Path) -> tuple[int, int]:
+    """Bring into the index *db* the facts of the file at *path* that it lacks.
+
+    Returns how many were written, and how many lines or facts of the file were left out as damaged.
+
+    A fact the index does not have is added with the status it has in the file. One that both have is replaced only
+    when the file's version is later and says something else. Every other row stays as it is: a retract writes the
+    index first, so where the index is ahead the file must not undo it. When nothing differs nothing is written,
+    because a running server watches the index for changes.
+
+    What is written is read again under the write lock. A redaction cleans the file first and the index second, so
+    either the clean file is read here, or its index step comes after this write.
+    """
+    if not path.exists():
+        return 0, 0
+    changed, damaged = _facts_to_write(db, path)
+    if changed:
+        with db.write_lock():
+            changed, damaged = _facts_to_write(db, path)
+            if changed:
+                db.save_knowledge_nodes(changed)
+    return len(changed), damaged
+
+
 def _read_all_nodes(path: Path) -> list[KnowledgeNode]:
     """Read every node from a knowledge JSONL file."""
     nodes = []

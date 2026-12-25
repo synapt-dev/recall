@@ -297,6 +297,10 @@ class ShardedRecallDB:
     def save_knowledge_nodes(self, nodes: list[dict]) -> None:
         self._index.save_knowledge_nodes(nodes)
 
+    def write_lock(self):
+        """The write lock of index.db, where the facts are; the data shards stay free."""
+        return self._index.write_lock()
+
     def upsert_knowledge_node(self, node: dict) -> None:
         self._index.upsert_knowledge_node(node)
 

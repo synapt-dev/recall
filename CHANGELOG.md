@@ -5,6 +5,13 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **A build brings back saved facts that the index lacks.** Facts are kept in
+  `knowledge.jsonl` and in the index. When the index was lost, moved aside or missed a
+  write, search did not find those facts, most builds did not put them back, and nothing
+  said so. Every build now compares the two, also in a store that holds only facts, writes
+  only the difference, and prints how many facts it brought in. A retracted or forgotten
+  fact stays hidden. A damaged line in the file is left out and counted, and the other
+  facts still come in.
 - **A saved fact keeps its meaning-search vector when it is written again.** Each
   write used to replace the stored row, and with it the vector, so after a sync of
   knowledge, or a correction or merge that rewrites a fact, a search by meaning no longer

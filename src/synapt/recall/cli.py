@@ -364,8 +364,8 @@ class CorruptRecallDBError(sqlite3.DatabaseError):
 def _open_build_db(db_path: Path):
     """Open the monolithic recall.db for a build, or refuse without touching it.
 
-    The build never repairs this file. recall.db holds knowledge nodes, pending contradictions and
-    the access log, none of which a build can regenerate from transcripts, so a delete-and-rebuild
+    The build never repairs this file. recall.db holds pending contradictions and the access log, which a
+    build cannot regenerate, and any fact that is not in knowledge.jsonl, so a delete-and-rebuild
     is a data loss the user did not ask for. The file stays byte-for-byte as it was and the message
     names the recovery step.
     """
@@ -385,10 +385,34 @@ def _open_build_db(db_path: Path):
             raise
         raise CorruptRecallDBError(
             f"{db_path} is not a readable SQLite database ({exc}). The build stopped and left it "
-            "untouched: it can hold knowledge nodes and contradictions that a build cannot regenerate. "
+            "untouched: it can hold contradictions, and facts missing from knowledge.jsonl, that a build cannot regenerate. "
             f"To recover, move it aside and keep it (with any {db_path.name}-wal and "
             f"{db_path.name}-shm beside it), then run `synapt recall build` again."
         ) from exc
+
+
+# The last step of a build that found nothing to read, and compared the saved facts with the index.
+ONLY_FACTS = "only_facts"
+
+
+def _index_saved_facts(db, project_dir: Path | None) -> bool:
+    """Bring the saved facts that only their file has into the index, and say so. A failure never stops the build.
+
+    True when there is a file of facts and it was compared.
+    """
+    from synapt.recall.knowledge import _knowledge_path, index_saved_facts
+
+    try:
+        path = _knowledge_path(project_dir)
+        added, damaged = index_saved_facts(db, path)
+    except Exception as exc:
+        print(f"  Saved facts: could not be compared with the index ({exc}). Run the build again.")
+        return False
+    if added:
+        print(f"  Saved facts: {added} brought into the index from knowledge.jsonl")
+    if damaged:
+        print(f"  Saved facts: {damaged} left out, because their lines in {path} are damaged")
+    return path.exists()
 
 
 def _acquire_build_lock(data_dir: Path, timeout: float = 60.0, name: str = "build.lock") -> "int | None":
@@ -1350,6 +1374,7 @@ def _archive_and_build_locked(
     ):
         print("  Up to date: no transcript, channel or journal input changed")
         print("  Skipped: parse, enrich, index (archive scanned; nothing new)")
+        _index_saved_facts(db, project_dir)
         return TranscriptIndex.load(index_dir)
 
     # Step 4: Load existing data for incremental builds
@@ -1565,6 +1590,8 @@ def _archive_and_build_locked(
                 f"{format_size(total_skipped_line_bytes)} not indexed -- see "
                 "SYNAPT_MAX_TRANSCRIPT_LINE_BYTES"
             )
+        if _index_saved_facts(db, project_dir) and progress:
+            progress(ONLY_FACTS)
         return None
 
     # Dedup by chunk id. One session read twice drops out here; two sessions never may.
@@ -1898,6 +1925,7 @@ def _archive_and_build_locked(
             print(f"  Knowledge dedup: merged {merged} duplicate(s)")
     except Exception as exc:
         logger.debug("Knowledge dedup failed: %s", exc)
+    _index_saved_facts(db, project_dir)
 
     # Build cross-session links (pre-computed nearest neighbors across sessions)
     if use_embeddings and final_index._has_chunk_embeddings():
@@ -2123,6 +2151,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         print()
 
     from synapt.recall.codex import _has_buildable_transcripts
+    from synapt.recall.knowledge import _knowledge_path
 
     source_dirs: list[Path] = []
     if args.source:
@@ -2140,7 +2169,10 @@ def cmd_build(args: argparse.Namespace) -> None:
             source_dirs = auto_dirs
             for td in auto_dirs:
                 print(f"[build] Found project transcripts at {td}")
-        elif not all_worktree_archive_dirs(project) and not _has_buildable_transcripts(project):
+        elif (
+            not all_worktree_archive_dirs(project) and not _has_buildable_transcripts(project)
+            and not _knowledge_path(project).exists()
+        ):
             # No live Claude transcripts, no archived transcripts, AND no
             # discoverable Codex sessions for this project — nothing to build.
             #
@@ -2173,6 +2205,9 @@ def cmd_build(args: argparse.Namespace) -> None:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)
 
+    if not final_index and phases and phases[-1] == ONLY_FACTS:
+        print("[build] Done! No transcripts to read; the saved facts were compared with the index.")
+        return
     if not final_index:
         # A build that was stopped, or never got the lock, has already said so.
         if not (phases and phases[-1] in BUILD_NOT_FINISHED):
