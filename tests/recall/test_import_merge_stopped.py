@@ -60,11 +60,13 @@ elif moment == "the new index is built":
 elif moment == "the index is in place":
     archive._merge_transcript_archives = ends
 elif moment == "the first transcript is half taken in":
-    def kept(path, **kwargs):
-        if inside(path) and (index / "recall.db").exists():
+    # Ends right after the transcript is put in place, before its folder beside it is cleaned up; tempfile may
+    # hold a copy of shutil.rmtree of its own, so the stop is at the os.replace that transcript_copy makes.
+    def placed(src, dst, *args, **kwargs):
+        moved(src, dst, *args, **kwargs)
+        if inside(dst) and pathlib.Path(src).parent.name.startswith(".take-in-") and pathlib.Path(src).parent != pathlib.Path(dst).parent:
             os._exit(9)
-        return gone(path, **kwargs)
-    gone, shutil.rmtree = shutil.rmtree, kept
+    moved, os.replace = os.replace, placed
 archive.import_recall_archive(root, packed, mode="merge")
 """
 
