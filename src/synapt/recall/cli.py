@@ -2493,6 +2493,18 @@ def cmd_benchmark(args: argparse.Namespace) -> None:
 
 
 def cmd_pack(args: argparse.Namespace) -> None:
+    """Run one pack verb. A damaged idx line stops every verb; the person
+    gets the sentence and a non-zero exit, never a traceback."""
+    from synapt.recall import transcript_pack as tp
+
+    try:
+        _cmd_pack(args)
+    except tp.PackIndexDamaged as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _cmd_pack(args: argparse.Namespace) -> None:
     """Seal every CLOSED transcript session of the current project into a
     content-addressed pack + idx under the index. Loose bytes are never
     truncated or deleted -- a pack is an additional, verifiable receipt."""

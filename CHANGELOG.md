@@ -33,6 +33,11 @@ All notable changes to synapt are documented here.
   it brought. Both now add the counts, weight the average score by them, and keep each
   query of the day once. A roll-up that is stopped partway leaves the log as it was.
   History already lost this way does not come back.
+- **A damaged transcript pack index now says so in one line.** When a line of the pack
+  index could not be read, `recall pack`, `recall pack --verify`, `recall pack push` and
+  `recall pack fetch` stopped with a Python traceback. They now print the one sentence
+  that names the line and the file, and exit with code 1. Nothing in the pack folder is
+  changed. A way to mend the index is not part of this change.
 - **A stopped journal compaction no longer loses your journal.** Compaction rewrote
   `journal.jsonl` in place, so a session-start hook or import that was killed partway
   through left the journal cut short: the handoff and every checkpoint after the stop
