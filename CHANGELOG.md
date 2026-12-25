@@ -15,6 +15,13 @@ All notable changes to synapt are documented here.
   the journal is still rewritten in place, so a stop there can still cut it short.
   Restart your agent after the update: a recall from before it that is still running
   can write an entry to the old journal while a new one compacts, and that entry is lost.
+- **A save written after a cut last line is no longer lost.** recall keeps saved facts,
+  journal entries, corrections, direct messages, merged channel posts and build notes one
+  per line. When a full disk or a stopped writer left the last line cut short, the next
+  write joined that line, neither could be read back, and recall still said it had saved.
+  Each of these writes now takes the file's lock, ends a cut line first, then adds its
+  own line. A damaged line in the transcript pack index now stops with the file and line
+  named; the packed sessions are not touched.
 - **A build brings back saved facts that the index lacks.** Facts are kept in
   `knowledge.jsonl` and in the index. When the index was lost, moved aside or missed a
   write, search did not find those facts, most builds did not put them back, and nothing

@@ -533,34 +533,34 @@ def _merge_transcript_archives(src_dir: Path, dst_dir: Path) -> int:
 def _merge_jsonl_lines(src_path: Path, dst_path: Path, *, journal: bool = False) -> int:
     """Append unique raw JSONL lines from *src_path* into *dst_path*.
 
-    A *journal* is opened with the journal's own lock and second look, and the lines already there are read only once
-    the lock is held: a compaction renames a new file over the journal, and what was read or written before is lost.
+    The lines already there are read only once the lock is held: another writer may add a line between a read and the
+    lock, and it would then be written twice. A *journal* is opened with the journal's own lock and second look: a
+    compaction renames a new file over the journal, and what was read or written before is lost.
     """
     if not src_path.exists():
         return 0
     dst_path.parent.mkdir(parents=True, exist_ok=True)
+    from synapt.recall._filelock import lock_exclusive, write_line
     if journal:
         from synapt.recall.journal import _open_locked
 
         out = _open_locked(dst_path, "a+")
-        out.seek(0)
-        existing = {line.rstrip("\n") for line in out if line.strip()}
-        out.seek(0, 2)
     else:
-        existing = set()
-        if dst_path.exists():
-            with open(dst_path, encoding="utf-8") as f:
-                existing = {line.rstrip("\n") for line in f if line.strip()}
-        out = open(dst_path, "a", encoding="utf-8")
+        out = open(dst_path, "a+", encoding="utf-8")
 
     added = 0
     with out:
+        if not journal:
+            lock_exclusive(out)
+        out.seek(0)
+        existing = {line.rstrip("\n") for line in out if line.strip()}
+        out.seek(0, 2)
         with open(src_path, encoding="utf-8") as src:
             for line in src:
                 raw = line.rstrip("\n")
                 if not raw or raw in existing:
                     continue
-                out.write(raw + "\n")
+                write_line(out, raw)
                 existing.add(raw)
                 added += 1
     return added

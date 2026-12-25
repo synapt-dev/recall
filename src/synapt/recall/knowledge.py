@@ -234,11 +234,10 @@ def append_node(node: KnowledgeNode, path: Path | None = None) -> Path:
     record = node.to_dict()
     record["revision"] = _next_revision(prior)
     _scrub_record(record)
-    from synapt.recall._filelock import lock_exclusive
-    with open(path, "a", encoding="utf-8") as f:
+    from synapt.recall._filelock import lock_exclusive, write_line
+    with open(path, "a+", encoding="utf-8") as f:
         lock_exclusive(f)
-        f.write(json.dumps(record) + "\n")
-        f.flush()
+        write_line(f, json.dumps(record))
     return path
 
 
@@ -539,12 +538,11 @@ def batch_update_nodes(
     if not to_append:
         return 0
     path.parent.mkdir(parents=True, exist_ok=True)
-    from synapt.recall._filelock import lock_exclusive
-    with open(path, "a", encoding="utf-8") as f:
+    from synapt.recall._filelock import lock_exclusive, write_line
+    with open(path, "a+", encoding="utf-8") as f:
         lock_exclusive(f)
         for node in to_append:
-            f.write(json.dumps(node.to_dict()) + "\n")
-        f.flush()
+            write_line(f, json.dumps(node.to_dict()))
     return len(to_append)
 
 

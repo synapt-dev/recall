@@ -21,6 +21,8 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from synapt.recall._filelock import lock_exclusive, write_line
+
 CHUNK_SIZE = 1 << 20  # 1 MiB streaming read/compress chunk
 
 PACK_DIRNAME = "pack"
@@ -96,11 +98,25 @@ def read_idx(index_dir: Path) -> list[dict]:
         return []
     rows = []
     with p.open("r", encoding="utf-8") as f:
-        for line in f:
+        for number, line in enumerate(f, 1):
             line = line.strip()
-            if line:
+            if not line:
+                continue
+            # Skipping a damaged row would hide its packed session: a seal
+            # would pack it again and a lookup would say it is not packed.
+            try:
                 rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                raise PackIndexDamaged(
+                    f"line {number} of {p} is damaged and cannot be read; "
+                    f"the packed sessions are not touched, so keep the pack "
+                    f"folder as it is"
+                ) from None
     return rows
+
+
+class PackIndexDamaged(ValueError):
+    """A line of the pack idx cannot be read as a row."""
 
 
 def session_pack_row(index_dir: Path, session_id: str) -> dict | None:
@@ -195,8 +211,9 @@ def seal_closed_sessions(
             "parser_version": None,
         }
         verified = _streaming_verify_one(pfile, row)
-        with idx_file.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row) + "\n")
+        with idx_file.open("a+", encoding="utf-8") as f:
+            lock_exclusive(f)
+            write_line(f, json.dumps(row))
         result.receipts.append(
             SealReceipt(
                 session_id=session_id,
