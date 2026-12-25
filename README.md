@@ -1,6 +1,6 @@
 <!-- mcp-name: io.github.synapt-dev/recall -->
 <p align="center">
-  <img src="assets/banner.png" alt="Synapt" width="100%">
+  <img src="https://raw.githubusercontent.com/synapt-dev/recall/main/assets/banner.png" alt="Synapt" width="100%">
 </p>
 
 <p align="center">
@@ -641,7 +641,7 @@ CodeMemo evaluates coding-memory tasks across factual recall, debugging context,
 No results are shown here. An earlier table compared synapt with another system; it was withdrawn on 2026-12-24, because the two were not scored on the same questions and its figures cannot be reproduced from files in this repository.
 
 Source:
-- [CodeMemo benchmark](evaluation/codememo/README.md)
+- [CodeMemo benchmark](https://github.com/synapt-dev/recall/blob/main/evaluation/codememo/README.md)
 
 ## Security and compliance
 
@@ -653,7 +653,7 @@ synapt is built for teams that care where memory lives and how it is inspected.
 - **Portable backup path**: export/import via `.synapt-archive`
 - **Optional remote behavior is explicit**: sync and plugin integrations are opt-in
 
-For disclosure and reporting policy, see [SECURITY.md](SECURITY.md).
+For disclosure and reporting policy, see [SECURITY.md](https://github.com/synapt-dev/recall/blob/main/SECURITY.md).
 
 ## Example workflows
 

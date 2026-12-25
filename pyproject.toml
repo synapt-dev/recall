@@ -32,7 +32,11 @@ authors = [
 
 [project.urls]
 Homepage = "https://synapt.dev"
+Documentation = "https://synapt.dev/docs/"
 Repository = "https://github.com/synapt-dev/recall"
+Changelog = "https://github.com/synapt-dev/recall/blob/main/CHANGELOG.md"
+Issues = "https://github.com/synapt-dev/recall/issues"
+Security = "https://github.com/synapt-dev/recall/blob/main/SECURITY.md"
 
 # The MCP server is the base product and its closure stays mandatory above.
 # Local model backends and hosted-provider clients are opt-in runtime
