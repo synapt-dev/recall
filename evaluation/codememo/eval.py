@@ -58,12 +58,12 @@ except ModuleNotFoundError:  # run by file path
     from evidence_look import ELSEWHERE, NONE, PART, SHORT, WHOLE, look, shared_runs
 
 try:
-    from evaluation.enriched_work import copy_notes, remove_mark, require_finished, write_mark
+    from evaluation.enriched_work import copy_notes, judge_named, remove_mark, require_finished, write_mark
     from evaluation.judge_label import count_unread, read_label
 except ModuleNotFoundError:
     # Run by file path, as the README shows: evaluation/ is not on sys.path.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from enriched_work import copy_notes, remove_mark, require_finished, write_mark
+    from enriched_work import copy_notes, judge_named, remove_mark, require_finished, write_mark
     from judge_label import count_unread, read_label
 
 # ---------------------------------------------------------------------------
@@ -1493,14 +1493,10 @@ def main():
     )
     # Load default judge model from eval_config.json if available
     _eval_config_model = "gpt-4o-mini"
-    _eval_config_path = Path(__file__).parent.parent / "eval_config.json"
-    if _eval_config_path.exists():
-        try:
-            _eval_config_model = json.loads(_eval_config_path.read_text()).get(
-                "codememo", {}
-            ).get("judge_model", _eval_config_model)
-        except Exception:
-            pass
+    try:
+        _eval_config_model = judge_named("codememo")
+    except Exception:
+        pass
     parser.add_argument(
         "--model", type=str, default=_eval_config_model,
         help=f"OpenAI model for answer generation and judging (default: {_eval_config_model} from eval_config.json)",

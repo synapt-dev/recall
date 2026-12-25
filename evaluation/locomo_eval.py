@@ -33,13 +33,13 @@ from pathlib import Path
 
 try:
     from evaluation.enriched_work import (
-        clear_unfinished_part, copy_notes, mark_part, remove_mark, require_finished, write_mark,
+        clear_unfinished_part, copy_notes, judge_named, mark_part, remove_mark, require_finished, write_mark,
     )
     from evaluation.judge_label import count_unread, read_label
 except ModuleNotFoundError:  # run by file path, as the usage above shows
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from enriched_work import (
-        clear_unfinished_part, copy_notes, mark_part, remove_mark, require_finished, write_mark,
+        clear_unfinished_part, copy_notes, judge_named, mark_part, remove_mark, require_finished, write_mark,
     )
     from judge_label import count_unread, read_label
 
@@ -803,6 +803,14 @@ Just return the label CORRECT or WRONG in a json format with the key \
 as "label"."""
 
 
+def _judge_model() -> str:
+    """The judge named in eval_config.json; gpt-4o-mini when the file or the name is missing."""
+    try:
+        return judge_named("locomo")
+    except (OSError, ValueError, KeyError):
+        return "gpt-4o-mini"
+
+
 def judge_reply(question: str, gold_answer: str, generated_answer: str, client) -> tuple[str | None, str]:
     """The judge's label (None when its reply gives no one label) and the reply itself."""
     prompt = JUDGE_PROMPT.format(
@@ -811,7 +819,7 @@ def judge_reply(question: str, gold_answer: str, generated_answer: str, client) 
         generated_answer=generated_answer,
     )
     text = _api_call_with_retry(
-        client, [{"role": "user", "content": prompt}], max_tokens=100,
+        client, [{"role": "user", "content": prompt}], max_tokens=100, model=_judge_model(),
     )
     return read_label(text), text
 
@@ -1184,6 +1192,7 @@ def run_evaluation(
             "dataset": str(dataset_path),
             "pipeline": pipeline_name,
             "enrichment_model": enrich_model_name,
+            "judge_model": _judge_model(),
             "conversations": len(data_with_idx),
             "questions_evaluated": len(all_qa),
             "question_order": question_order,
@@ -1284,13 +1293,13 @@ def run_evaluation(
 # ---------------------------------------------------------------------------
 
 def _build_batch_request(custom_id: str, prompt: str, max_tokens: int = 50) -> dict:
-    """Build one JSONL line for OpenAI Batch API."""
+    """Build one JSONL line for OpenAI Batch API. A judge_ line goes to the judge, an answer to gpt-4o-mini."""
     return {
         "custom_id": custom_id,
         "method": "POST",
         "url": "/v1/chat/completions",
         "body": {
-            "model": "gpt-4o-mini",
+            "model": _judge_model() if custom_id.startswith("judge_") else "gpt-4o-mini",
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.0,
             "max_tokens": max_tokens,
@@ -1664,6 +1673,7 @@ def run_batch_evaluation(
         judge_batch_ids = [state["judge_batch_id"]]
     if not judge_batch_ids:
         print("Phase 3: Submitting judging batch...")
+        state["judge_model"] = _judge_model()
         with open(judge_batch_path, "w") as f:
             for r in retrieval_results:
                 prompt = JUDGE_PROMPT.format(
@@ -1679,6 +1689,12 @@ def run_batch_evaluation(
         state["judge_batch_ids"] = judge_batch_ids
         with open(state_path, "w") as f:
             json.dump(state, f)
+
+    # Who judged is who the batch asked, not who the settings name now. A state file from before the name was
+    # kept was always judged by gpt-4o-mini.
+    judge_model = state.get("judge_model", "gpt-4o-mini")
+    if judge_model != _judge_model():
+        print(f"  Reusing the judging batch of {judge_model}; eval_config.json now names {_judge_model()}.")
 
     # Poll for judge batch(es)
     judge_results: dict[str, str] = state.get("judge_results", {})
@@ -1738,6 +1754,7 @@ def run_batch_evaluation(
         "dataset": str(dataset_path),
         "pipeline": pipeline_name,
         "enrichment_model": enrich_model_name,
+        "judge_model": judge_model,
         "mode": "batch",
         "question_order": question_order,
         "conversations": max_conversations or len(retrieval_results),
