@@ -5,6 +5,12 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **On Windows with Python 3.13, the journal leaves other projects' files out again.** The
+  journal lists the files a session changed and skips those outside the project. From
+  Python 3.13 on, Windows no longer calls a path absolute when it has a leading slash and
+  no drive letter, such as `/c/Users/me/x.py` from Git Bash, so such a file of another
+  project was listed. Entries already written are not changed. A file of the project itself
+  is now listed too when its path is written `/c/...`, `/c:/...` or with a small drive letter.
 - **The build no longer hides a saved fact because another one looks like it.** It
   merged two facts when their keywords or their meaning were close enough, and hid the
   older one. Keywords drop numbers, short words and "not", so "client 14" and "client 27",

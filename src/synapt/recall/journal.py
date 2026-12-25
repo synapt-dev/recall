@@ -35,6 +35,18 @@ def _norm(p: str) -> str:
     return p.replace("\\", "/")
 
 
+_DRIVE = re.compile(r"/?([A-Za-z]):(?=/)|/([A-Za-z])(?=/)")
+
+
+def _norm_drive(p: str) -> str:
+    """Write the drive of a normalised Windows path one way: ``c:/x``, ``/c/x`` and ``/c:/x`` become ``C:/x``.
+
+    ``/c/x`` is Git Bash's form. Only for a project that is itself on a drive letter: elsewhere ``/c/x`` is
+    an ordinary folder.
+    """
+    return _DRIVE.sub(lambda m: (m[1] or m[2]).upper() + ":", p, count=1) if _DRIVE.match(p) else p
+
+
 # --- Field collapse ----------------------------------------------------
 #
 # When a tool-call parameter's closing tag is dropped, the emitter consumes
@@ -194,6 +206,9 @@ def _filter_project_files(
         project_root = str(Path.cwd())
     # Normalise to forward slashes for cross-platform prefix matching
     prefix = _norm(project_root).rstrip("/") + "/"
+    on_drive = re.match(r"[A-Za-z]:/", prefix) is not None
+    if on_drive:
+        prefix = _norm_drive(prefix)
 
     result: set[str] = set()
     for fp in files:
@@ -203,8 +218,12 @@ def _filter_project_files(
         # Skip known noise paths
         if any(seg in norm_fp for seg in _NOISE_PATH_SEGMENTS):
             continue
-        # Relative paths are already project-scoped (no leading / or drive letter)
-        if not os.path.isabs(fp):
+        # Relative paths are already project-scoped (no leading / or drive letter).
+        # From Python 3.13 on, isabs on Windows is False for "/c/Users/me/x.py",
+        # which has no drive letter, so the leading slash is asked for as well.
+        if on_drive:
+            norm_fp = _norm_drive(norm_fp)
+        if not (os.path.isabs(fp) or norm_fp.startswith("/") or (on_drive and norm_fp[1:3] == ":/")):
             result.add(fp)
             continue
         # Absolute paths: keep only if under project root
