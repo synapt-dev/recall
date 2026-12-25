@@ -247,30 +247,57 @@ def test_run_evaluation_can_reset_working_memory_between_runs(tmp_path):
     assert sut.reset_calls == 2
 
 
+_CITED = [{"session_id": "session_001", "turn_index": 3, "type": "assistant"}]
+
+
 def test_apply_recall_gate_caps_zero_recall_non_negative_questions():
     gated = codememo_eval._apply_recall_gate(
         j_score=1,
         recall_at_k=0.0,
-        question="What was the final test count and coverage percentage?",
-        gold_answer="41 tests and 89% coverage",
+        evidence=_CITED,
     )
 
     assert gated == 0
 
 
-def test_apply_recall_gate_allows_negative_evidence_questions():
+def test_apply_recall_gate_keeps_a_never_said_question():
+    # "Did we ever name a release codename?" / "No, it was never said":
+    # the question cites no turn, so there is nothing to find.
     gated = codememo_eval._apply_recall_gate(
         j_score=1,
         recall_at_k=0.0,
-        question="Was close_connection() ever called?",
-        gold_answer="No, it was never called.",
+        evidence=[],
     )
 
     assert gated == 1
 
 
+def _cite_an_unreturned_turn(project: Path, gold: str | None = None) -> None:
+    """Give every question one evidence turn that FakeSUT.query never returns."""
+    (project / "sessions" / "session_002.jsonl").write_text(
+        json.dumps(
+            {
+                "timestamp": "2026-03-21T10:00:00Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "The coverage report shows 89% across the parser and loader modules."}],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    questions = json.loads((project / "questions.json").read_text(encoding="utf-8"))
+    for qa in questions:
+        qa["evidence"] = [{"session_id": "session_002", "turn_index": 0, "type": "assistant"}]
+        if gold is not None:
+            qa["answer"] = qa["answer_short"] = gold
+    (project / "questions.json").write_text(json.dumps(questions), encoding="utf-8")
+
+
 def test_run_evaluation_applies_recall_gate_to_judged_wins(tmp_path, monkeypatch):
     project = _write_project(tmp_path)
+    _cite_an_unreturned_turn(project)
     sut = FakeSUT()
 
     monkeypatch.setattr(codememo_eval, "generate_answer", lambda *args, **kwargs: "89% coverage")
@@ -290,7 +317,95 @@ def test_run_evaluation_applies_recall_gate_to_judged_wins(tmp_path, monkeypatch
     assert {row["raw_j_score"] for row in detailed} == {1}
     assert {row["judge_reply"] for row in detailed} == {"It matches. CORRECT"}
     assert summary["judge_replies_unread"] == 0
+    assert {row["retrieval_recall"] for row in detailed} == {0.0}
     assert {row["j_score"] for row in detailed} == {0}
+
+
+@pytest.mark.parametrize(
+    "gold",
+    [
+        # the cause was said in a turn; "not" in the answer does not make it never said
+        "Tags were not deduplicated before insertion",
+        "half_life=None lets intent decide",
+    ],
+)
+def test_run_evaluation_gates_said_answers_that_hold_negative_words(tmp_path, monkeypatch, gold):
+    project = _write_project(tmp_path)
+    _cite_an_unreturned_turn(project, gold)
+    sut = FakeSUT()
+
+    monkeypatch.setattr(codememo_eval, "generate_answer", lambda *args, **kwargs: gold)
+    monkeypatch.setattr(codememo_eval, "judge_reply", lambda *args, **kwargs: ("CORRECT", "CORRECT"))
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=lambda: _FakeClient()))
+
+    codememo_eval.run_evaluation(
+        project_dirs=[project],
+        sut=sut,
+        output_path=tmp_path / "results",
+        repeat_runs=1,
+    )
+
+    detailed = json.loads((tmp_path / "results" / "codememo_detailed.json").read_text())
+    assert {row["gold_answer"] for row in detailed} == {gold}
+    assert {row["retrieval_recall"] for row in detailed} == {0.0}
+    assert {row["raw_j_score"] for row in detailed} == {1}
+    assert {row["j_score"] for row in detailed} == {0}
+
+
+def test_a_resumed_run_applies_the_recall_gate_to_the_rows_it_takes_over(tmp_path, monkeypatch):
+    project = _write_project(tmp_path)
+    _cite_an_unreturned_turn(project)
+    results = tmp_path / "results"
+    asked: list[str] = []
+
+    def judge(*args, **kwargs):
+        asked.append("judge")
+        return "CORRECT", "CORRECT"
+
+    monkeypatch.setattr(codememo_eval, "generate_answer", lambda *args, **kwargs: "89% coverage")
+    monkeypatch.setattr(codememo_eval, "judge_reply", judge)
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=lambda: _FakeClient()))
+
+    def run() -> dict:
+        return codememo_eval.run_evaluation(
+            project_dirs=[project], sut=FakeSUT(), output_path=results, repeat_runs=1)
+
+    run()
+    checkpoint = results / "codememo_checkpoint.json"
+    rows = json.loads(checkpoint.read_text())
+    assert rows and asked
+    for row in rows:  # an older rule let the point stand
+        assert (row["raw_j_score"], row["retrieval_recall"]) == (1, 0.0)
+        row["j_score"] = 1
+    checkpoint.write_text(json.dumps(rows))
+    asked.clear()
+
+    summary = run()
+
+    assert not asked  # the rows were taken over, not judged again
+    assert summary["j_score_overall"] == 0.0
+    detailed = json.loads((results / "codememo_detailed.json").read_text())
+    assert {row["j_score"] for row in detailed} == {0}
+
+
+def test_run_evaluation_keeps_judged_wins_on_never_said_questions(tmp_path, monkeypatch):
+    project = _write_project(tmp_path)
+    sut = FakeSUT()
+
+    monkeypatch.setattr(codememo_eval, "generate_answer", lambda *args, **kwargs: "never said")
+    monkeypatch.setattr(codememo_eval, "judge_reply", lambda *args, **kwargs: ("CORRECT", "CORRECT"))
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=lambda: _FakeClient()))
+
+    codememo_eval.run_evaluation(
+        project_dirs=[project],
+        sut=sut,
+        output_path=tmp_path / "results",
+        repeat_runs=1,
+    )
+
+    detailed = json.loads((tmp_path / "results" / "codememo_detailed.json").read_text())
+    assert {row["retrieval_recall"] for row in detailed} == {0.0}
+    assert {row["j_score"] for row in detailed} == {1}
 
 
 def test_synapt_sut_namespaces_persistent_work_dir_per_project(tmp_path, monkeypatch):
