@@ -43,7 +43,7 @@ def test_damaged_line_after_a_torn_member_stops_and_changes_nothing(world):
     before = names(world)
     done = run(world, "--write")
     assert done.returncode == 1, done.stdout
-    assert "nobody can account for" in done.stdout
+    assert "hold a session that was cut short; they are left as they are" in done.stdout
     assert "nothing was changed" in done.stderr
     assert world["idx"].read_bytes() == damaged
     assert names(world) == before
@@ -73,6 +73,16 @@ def test_no_pack_index_says_so_and_write_makes_every_row(world, empty):
     assert "aside" not in done.stdout
     assert sorted(world["idx"].read_bytes().splitlines()) == sorted(world["whole"].splitlines())
     assert names(world) == ["sessions.idx.jsonl", "sessions.pack"]
+
+
+def test_a_stopped_write_with_no_pack_index_leaves_the_folder_as_it_was(world):
+    world["idx"].unlink()
+    sorted(world["transcripts"].glob("*.jsonl"))[0].unlink()
+    before = names(world)
+    done = run(world, "--write")
+    assert done.returncode == 1, done.stdout
+    assert "nothing was changed" in done.stderr
+    assert names(world) == before == ["sessions.pack"]
 
 
 CHILD = """

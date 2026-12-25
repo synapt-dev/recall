@@ -666,7 +666,7 @@ Search a prior fix:
 synapt recall search "why did we disable snippets in retrieval-only mode"
 ```
 
-See what a damaged transcript pack index needs, then mend it (the old index is set aside first):
+See what a damaged or missing transcript pack index needs, then mend it (the old pack index is set aside first; the whole pack is read, past a session that was cut short):
 
 ```bash
 synapt recall pack repair

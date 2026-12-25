@@ -2637,7 +2637,7 @@ def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
         if getattr(args, "show_text", False):
             print(f"  first words: {member['head'][:120].decode('utf-8', 'replace')!r}")
     for begin, end in result.unaccounted:
-        print(f"bytes {begin} to {end} of the pack are a member that does not end, which nobody can account for; left as they are")
+        print(f"bytes {begin} to {end} of the pack hold a session that was cut short; they are left as they are")
     if result.damaged_lines and result.unaccounted:
         print(
             "Stopped: a damaged line may be the row of a session in those bytes, so nothing was changed.",

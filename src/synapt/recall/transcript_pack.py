@@ -481,7 +481,19 @@ def repair_idx(
         data = f.read()
     if not data.strip():
         result.no_index = "empty" if had else "missing"
-    with f:
+
+    @contextlib.contextmanager
+    def _unmade():
+        # the "a+" open made an index that was not there; unless the run
+        # writes one, take it away while the lock is held, so the folder is
+        # as it was (a seal waiting for that lock looks again and opens anew)
+        try:
+            yield
+        finally:
+            if write and not had and not data and not result.written:
+                idx_file.unlink(missing_ok=True)
+
+    with f, _unmade():
         kept: list[bytes] = []
         rows_at: dict[int, dict] = {}
         for number, line in enumerate(data.split(b"\n"), 1):

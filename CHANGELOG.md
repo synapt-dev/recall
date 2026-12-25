@@ -40,6 +40,11 @@ All notable changes to synapt are documented here.
   same sha256 or by a remote the person names. While one packed session has no name,
   nothing changes. It never writes the pack, deletes a transcript or touches a remote.
   Seal and fetch now append to the index that is at its path once they hold the lock.
+  The repair reads the whole pack, going on past a session that was cut short, so a row
+  after it is made again too; a missing or empty pack index is said, and `--write` makes
+  every row again. A damaged line beside a session cut short stops the run with nothing
+  changed, and a stopped run leaves no new file in the folder. A seal running beside a
+  repair leaves one row for its session.
 - **A damaged transcript pack index now says so in one line.** When a line of the pack
   index could not be read, `recall pack`, `recall pack --verify`, `recall pack push` and
   `recall pack fetch` stopped with a Python traceback. They now print the one sentence
