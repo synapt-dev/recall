@@ -124,9 +124,11 @@ def _load_model(model_name: str) -> object | None:
     try:
         from sentence_transformers import CrossEncoder
 
+        from synapt.recall.embeddings import _load_cached_first
+
         device = get_reranker_device()
         logger.info("Loading cross-encoder: %s on %s", model_name, device)
-        model = CrossEncoder(model_name, device=device)
+        model = _load_cached_first(CrossEncoder, model_name, device=device)
         _reranker_cache[model_name] = model
         return model
     except ImportError:
