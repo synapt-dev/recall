@@ -50,6 +50,14 @@ All notable changes to synapt are documented here.
   Each of these writes now takes the file's lock, ends a cut line first, then adds its
   own line. A damaged line in the transcript pack index now stops with the file and line
   named; the packed sessions are not touched.
+- **A downloaded embedding or reranker model can load without asking Hugging Face again.**
+  Recall meant to skip the network once a model was cached, but the switch it set was read
+  too late, so every load still checked the hub and, with no network, waited for it. A model
+  now loads from the cache when the cache holds its config files, its tokenizer config, a
+  weight file and a vocabulary file, and the hub's cache records which other files the repo
+  lacks. sentence-transformers 6.3.0 asks for those files, so the records are there; with an
+  older one, such as 5.2.3, they are not and the load is as before. A cache that lacks any of
+  these loads the old way, which downloads what is missing.
 - **A build brings back saved facts that the index lacks.** Facts are kept in
   `knowledge.jsonl` and in the index. When the index was lost, moved aside or missed a
   write, search did not find those facts, most builds did not put them back, and nothing

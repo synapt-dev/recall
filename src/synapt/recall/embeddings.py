@@ -130,6 +130,116 @@ def _detect_device() -> str:
     return "cpu"
 
 
+# The names sentence-transformers tries, in order, for a Transformer module's own config.
+_TRANSFORMER_CONFIGS = [f"sentence_{kind}_config.json" for kind in (
+    "bert", "roberta", "distilbert", "camembert", "albert", "xlm-roberta", "xlnet")]
+# A Transformer module needs one of each of these in the cache itself; a record that one is not in the repo
+# is not enough. Without a weight file the load fails; without a vocabulary, transformers 5 builds a tokenizer
+# of special tokens alone and raises nothing. Other tokenizer files are not counted, so they load the old way.
+_WEIGHTS = ["model.safetensors", "pytorch_model.bin"]
+_VOCABS = ["tokenizer.json", "vocab.txt"]
+
+
+def _cache_holds(try_to_load_from_cache, repo: str, cache_dir: str | None) -> bool:
+    """True when every file sentence-transformers needs is known in the cache.
+
+    Known means cached, or recorded by the hub as not in the repo. With local_files_only=True a
+    missing config is no error: the library quietly uses defaults (a plain mean-pooled model, a
+    default max_seq_length) or fails in a way that is not a missing file, so a cut-off download
+    must load the old way. modules.json comes first; a repo recorded without it (a cross-encoder)
+    is one Transformer at the root. The hub writes those records only for files the library asked
+    for, so with a library that does not ask, a full cache still loads the old way.
+    """
+    modules = try_to_load_from_cache(repo, "modules.json", cache_dir=cache_dir)
+    if modules is None:
+        return False
+    wanted, transformers = [], [""]
+    if isinstance(modules, str):
+        with open(modules, encoding="utf8") as f:
+            entries = json.load(f)
+        is_transformer = [entry["type"].rsplit(".", 1)[-1] == "Transformer" for entry in entries]
+        transformers = [entry["path"] for entry, tf in zip(entries, is_transformer) if tf]
+        wanted = [["config_sentence_transformers.json"]] + [
+            [f"{entry['path']}/{name}" for name in (_TRANSFORMER_CONFIGS if tf else ["config.json"])]
+            for entry, tf in zip(entries, is_transformer)]
+    wanted += [[f"{path}/{name}"] for path in transformers for name in ("config.json", "tokenizer_config.json")]
+    for names in wanted:
+        for name in names:  # the library stops at the first one it finds
+            found = try_to_load_from_cache(repo, name.lstrip("/"), cache_dir=cache_dir)
+            if found is None:
+                return False
+            if isinstance(found, str):
+                break
+    return all(
+        any(isinstance(try_to_load_from_cache(repo, f"{path}/{name}".lstrip("/"), cache_dir=cache_dir), str)
+            for name in names)
+        for path in transformers for names in (_WEIGHTS, _VOCABS))
+
+
+def _cached_repo(model_name: str) -> str | None:
+    """The repo id whose local cache holds all of `model_name` that sentence-transformers reads, or None.
+
+    Accept both fully-qualified (`sentence-transformers/all-MiniLM-L6-v2`) and shorthand
+    (`all-MiniLM-L6-v2`) names. A folder of that name on the disk is what the library loads, so
+    it is left to the library, as is a user who set HF_HUB_OFFLINE. Anything unexpected in the
+    cache means the old way, never an error.
+    """
+    if "HF_HUB_OFFLINE" in os.environ or os.path.isdir(model_name):
+        return None
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        return None
+    # Look where the load reads: sentence-transformers passes SENTENCE_TRANSFORMERS_HOME as its
+    # cache folder; without it, cache_dir=None is the hub's own default, read at call time.
+    cache_dir = os.environ.get("SENTENCE_TRANSFORMERS_HOME")
+    repos = [model_name]
+    if "/" not in model_name:
+        repos.append(f"sentence-transformers/{model_name}")
+    for repo in repos:
+        try:
+            if _cache_holds(try_to_load_from_cache, repo, cache_dir):
+                return repo
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue  # not a valid repo id, or a modules.json of another shape
+    return None
+
+
+def _takes_local_files_only(cls) -> bool:
+    """True when `cls(...)` accepts local_files_only: sentence-transformers 3.0.0 and later.
+
+    Older versions (2.x) take no such keyword and would raise TypeError, so they load the old way.
+    The signature is asked before the call rather than catching TypeError after it, which would hide
+    a TypeError from inside a real load and load twice. A signature that cannot be read means the old way.
+    """
+    import inspect
+
+    try:
+        params = inspect.signature(cls).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "local_files_only" or p.kind is p.VAR_KEYWORD for p in params)
+
+
+def _load_cached_first(cls, model_name: str, **kwargs):
+    """`cls(model_name, **kwargs)`, from the local cache with no hub request when it holds the model.
+
+    huggingface_hub reads HF_HUB_OFFLINE once, at import, so setting it here would come too late;
+    local_files_only is read per call. A cached load that misses a file raises OSError (the hub's
+    LocalEntryNotFoundError is one) and loads again the usual way, which downloads what is missing.
+    Any other error, such as running out of memory on the device, is raised at once.
+    """
+    repo = _cached_repo(model_name) if _takes_local_files_only(cls) else None
+    if repo is not None:
+        try:
+            return cls(repo, local_files_only=True, **kwargs)
+        except OSError as exc:
+            import logging
+            logging.getLogger(__name__).info(
+                "cached copy of %s did not load (%s); loading from the hub", repo, exc)
+    return cls(model_name, **kwargs)
+
+
 class EmbeddingProvider:
     """Base class for embedding backends."""
 
@@ -197,28 +307,12 @@ class LocalEmbeddings(EmbeddingProvider):
 
     def _load_model(self) -> None:
         if self._model is None:
-            import os
-            from pathlib import Path
             from sentence_transformers import SentenceTransformer
 
             if self._device is None:
                 self._device = _detect_device()
 
-            # Skip the HuggingFace revision-check network call if the model is
-            # already in the local cache. Accept both fully-qualified
-            # (`sentence-transformers/all-MiniLM-L6-v2`) and shorthand
-            # (`all-MiniLM-L6-v2`) cache directory forms.
-            hf_cache = Path(
-                os.environ.get("HF_HOME",
-                               os.path.join(os.path.expanduser("~"), ".cache", "huggingface"))
-            ) / "hub"
-            cache_names = {"models--" + self._model_name.replace("/", "--")}
-            if "/" not in self._model_name:
-                cache_names.add(f"models--sentence-transformers--{self._model_name}")
-            if any((hf_cache / cache_name).exists() for cache_name in cache_names):
-                os.environ.setdefault("HF_HUB_OFFLINE", "1")
-
-            self._model = SentenceTransformer(self._model_name, device=self._device)
+            self._model = _load_cached_first(SentenceTransformer, self._model_name, device=self._device)
             self._dim_cached = self._model.get_sentence_embedding_dimension()
 
     @property
