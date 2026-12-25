@@ -89,6 +89,15 @@ def test_every_file_and_every_table_of_the_earlier_index_is_still_there(two):
     assert before - marked(index) - marked(kept) == set()
 
 
+def pages(db, wal):
+    """The pages of a database with the rows of its -wal put in. SQLite may do that itself when it closes a file, also a
+    damaged one, and then empty or delete the -wal; which versions do it differs. So the pair is compared, not each file."""
+    found = {n: db[n * 4096:(n + 1) * 4096] for n in range(len(db) // 4096)}
+    for frame in range(32, len(wal), 24 + 4096):
+        found[int.from_bytes(wal[frame:frame + 4], "big") - 1] = wal[frame + 24:frame + 24 + 4096]
+    return found
+
+
 def record(root, *items):
     db = RecallDB(project_index_dir(root) / "recall.db")
     db.record_access([{"item_type": kind, "item_id": name} for kind, name in items], context="search")
@@ -153,7 +162,9 @@ def test_a_search_history_that_cannot_be_read_does_not_stop_the_import_and_is_ke
     assert history(root)[1] == 1, "a new history, and no damaged one in its place"
     kept = earlier(root)[0]
     if where == "the first page":
-        assert ((kept / "access.db").read_bytes(), (kept / "access.db-wal").read_bytes()) == (damaged, rows)
+        assert pages(damaged, rows) != pages(damaged, b""), "the case: rows that are only in the -wal"
+        left = kept / "access.db-wal"
+        assert pages((kept / "access.db").read_bytes(), left.read_bytes() if left.exists() else b"") == pages(damaged, rows)
     else:
         with contextlib.closing(sqlite3.connect(kept / "access.db")) as conn:
             assert conn.execute("SELECT COUNT(*) FROM access_log").fetchone()[0] == 4, "the last search is there too"
