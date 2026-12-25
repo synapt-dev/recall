@@ -5314,11 +5314,22 @@ class TranscriptIndex:
             )
             # One bound for the whole load: the schema wait and every shard's open share it.
             t_end = time.monotonic() + LOAD_BUSY_TIMEOUT_S
+
+            def store_reads() -> bool:
+                # The look reads a store with a half-copied log whole, which can take longer than the wait. It waits
+                # for nobody, so its time does not count against the bound.
+                nonlocal t_end
+                began = time.monotonic()
+                try:
+                    return _schema_reads_alone(db_path)
+                finally:
+                    t_end += time.monotonic() - began
+
             # A second pass opens the store another load put in place while this one waited on the quarantine lock.
             for _attempt in range(2):
                 db = None
                 try:
-                    if db_path.exists() and _schema_reads_alone(db_path):
+                    if db_path.exists() and store_reads():
                         # Only a main file that reads gets a plain connection: closing one on a damaged file drops its -wal.
                         wait_for_store(db_path, deadline=t_end)
                     elif db_path.exists() and not is_sharded(directory):
@@ -5355,7 +5366,7 @@ class TranscriptIndex:
                         st = os.stat(db_path)
                     except FileNotFoundError:
                         break
-                    if _schema_reads_alone(db_path):
+                    if store_reads():
                         # recall.db itself reads, so the error came from beside it; moving it aside would be wrong.
                         raise
                     if quarantine_recall_db(db_path, (st.st_dev, st.st_ino), exc) or not db_path.exists():
