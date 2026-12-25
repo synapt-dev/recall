@@ -252,7 +252,7 @@ These extras, `all-integrations` included, add the frameworks' client packages a
 
 ### Anthropic Memory Tool
 
-`SynaptMemoryTool` is a drop-in replacement for `BetaAbstractMemoryTool`. It presents recall's knowledge graph as a virtual filesystem that Claude can view, create and edit. All writes are persisted as durable recall knowledge nodes.
+`SynaptMemoryTool` implements Anthropic's memory tool on top of recall. Claude views, creates and edits files, and recall stores them, so a later session can read them. Deleting a file hides it and does not erase its text; see below.
 
 ```bash
 pip install "synapt[anthropic]"
@@ -289,19 +289,17 @@ response = client.beta.messages.run_tools(
 
 An async variant (`SynaptAsyncMemoryTool`) is available for `AsyncAnthropic` clients.
 
-What `create`, `str_replace` and `insert` write is saved to recall as knowledge that later sessions can see, under a new name. If you pass `project_root`, it must be the folder recall saves to: `SYNAPT_RECALL_ROOT` if that is set, then `GRIPSPACE_ROOT` if that is set, otherwise the current project. With any other folder, later sessions do not list the files.
+What `create`, `str_replace` and `insert` write is saved to recall, and later sessions list it under a new name. A write that recall cannot keep, such as an empty file or a file longer than 4,000 characters, comes back as an error. A later session lists the 200 records written last; an edit or `delete` there changes the same record, also when the record is a fact you saved another way.
 
-**Known limits in 0.31.0, fixed in the next release:**
+If you pass `project_root`, it must be the folder recall saves to (see [Recall data root](#recall-data-root)). With any other folder, later sessions do not list the files.
 
-- **Some writes are lost, although the tool answers that the file was created or edited:** an empty text, a text longer than 4,000 characters, any text at a path that was deleted or renamed before, and any text the store could not take, for example while another process was writing to it.
-- `create` at a path that an earlier session used replaces that session's text.
-- A later session may not list a file that was saved. It shows only the 200 records with the highest confidence, deleted ones counted, and it looks in another folder when `SYNAPT_RECALL_ROOT` or `GRIPSPACE_ROOT` is set and `project_root` is not.
-- In a later session, `delete`, `rename`, `str_replace` or `insert` leaves the earlier text in recall.
-- `delete` on a folder leaves the files in folders inside it, and `clear_all_memory` removes nothing from recall.
+**A deleted file is hidden, not erased.** `delete` and `clear_all_memory` take a file out of search and out of later sessions; its text stays in the store. `clear_all_memory` takes the files this tool wrote and keeps facts saved another way. If a password or another secret was saved, change the secret first. Then `synapt recall redact --id <id> --value-file <file>` takes it out of the records, one id at a time; the ids are in `.synapt/recall/knowledge.jsonl`. Do this also when you edited the secret out: the earlier text is still in that file. The command says the value is still held until you have run it for every id that has it. After that the value is out of the saved records and their search. It can still be elsewhere: for example in session transcripts, in recall's log of past searches, in backups or in other recall stores, which this command does not change, and as old bytes in the database file, which a later release will be able to clear.
 
-**From the next release after 0.31.0:** a later session lists the 200 records written last, each under a new name; an edit or `delete` there changes the same record, also when the record is a fact you saved another way. A write that recall refuses, such as an empty file or a text longer than 4,000 characters, comes back as an error. `clear_all_memory` removes the files this tool wrote and keeps facts saved another way. A deleted or cleared file is hidden from search and from later sessions; its text stays in the store.
+**If you used this tool before 0.31.1,** update. We tested 0.31.0, and the tool's own code is the same in every release since 0.24.2. There, some writes were lost although the tool answered that the file was created or edited: an empty text, a file longer than 4,000 characters (also after an edit), a text at a path that was deleted or renamed before, and a text the store could not take, for example while another process was writing. `create` at a path from an earlier session replaced that session's text. The update does not bring lost texts back. To check an important one, start a new session, open the file and read it.
 
-To search recall yourself, call `memory.get_context("your question")`; what kind of search that is depends on your install, see the note above.
+What you cleared with 0.31.0 is still listed and still found after the update. So are the files in subfolders of a folder you deleted, and anything you deleted, edited or renamed in a later session than the one that wrote it. Look through the list and delete the old text again; that hides it. After a rename the same text stands there twice, under two names: delete only the one you do not want.
+
+To search recall yourself, call `memory.get_context("your question")`. It matches by keyword; with an embedding provider installed it also matches by meaning.
 
 ### OpenAI Agents SDK
 
@@ -616,14 +614,14 @@ LOCOMO evaluates long conversational memory over 10 conversations and 1540 QA pa
 | Mem0 managed `[methodology-caveat]` | 92.5 (top 200) / 91.8 (top 50) | — | — | [mem0ai/memory-benchmarks](https://github.com/mem0ai/memory-benchmarks) README, read 2026-12-24; managed-platform optimizations not in OSS SDK |
 | Engram `[historical: ENGRAM paper]` | 77.55 ± 0.13 | 79.79 | 70.79 | ENGRAM paper Table 1 ([arXiv:2511.12960](https://arxiv.org/abs/2511.12960)); shared gpt-4o-mini backbone |
 | Zep\* (Memobase-team corrected) `[methodology-caveat]` | 75.14 | — | — | Memobase LOCOMO docs; supersedes the ENGRAM Zep row |
-| Memobase v0.0.37 `[methodology-caveat]` | 75.78 | — | **85.05** | Memobase LOCOMO docs; judge may be gpt-4o not gpt-4o-mini |
+| Memobase v0.0.37 `[methodology-caveat]` | 75.78 | — | 85.05 | Memobase LOCOMO docs; judge may be gpt-4o not gpt-4o-mini |
 | memOS `[historical: ENGRAM paper]` | 72.99 ± 0.14 | 63.70 | 72.68 | ENGRAM paper Table 1 |
 | Full-Context `[historical: ENGRAM paper]` | 72.60 ± 0.07 | — | — | ENGRAM paper Table 1; upper-bound control |
-| **synapt (audited)** | **72.4** | **70.92** | 59.19 | March 2026 audited rerun; gpt-4o-mini judge; Ministral 8B cloud enrich |
+| **synapt (audited)** | 72.4 | 70.92 | 59.19 | March 2026 audited rerun; gpt-4o-mini judge; Ministral 8B cloud enrich |
 | Mem0 `[historical: ENGRAM paper]` | 64.73 ± 0.17 | 57.85 | 53.34 | ENGRAM paper Table 1; Mem0's newer releases use different methodologies (see Mem0 managed row) |
 | Zep `[historical: ENGRAM paper]` | 42.29 ± 0.18 | 42.10 | 19.47 | ENGRAM paper Table 1; see Zep\* row for the Memobase-team corrected number |
 
-What matters for the pitch:
+How to read this table:
 - synapt's 72.4 was scored by gpt-4o-mini on the 1540 questions of LOCOMO's 10 conversations; the files of the audit's runs are not published
 - LOCOMO rankings shift with judge model, harness version, and OSS-versus-managed-platform scope. This table does not assert a leaderboard position
 
