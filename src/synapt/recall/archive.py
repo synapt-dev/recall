@@ -645,7 +645,7 @@ def _merge_chunks(local_chunks, imported_chunks):
 
 
 def _merge_pending_contradictions(local_items: list[dict], imported_items: list[dict]) -> list[dict]:
-    """Merge pending contradictions by semantic key."""
+    """Merge pending contradictions by semantic key. The local row wins; the archive's fills only what it leaves empty."""
     merged: dict[tuple, dict] = {}
     for item in local_items + imported_items:
         key = (
@@ -656,7 +656,7 @@ def _merge_pending_contradictions(local_items: list[dict], imported_items: list[
             tuple(item.get("source_sessions", [])),
             item.get("claim_text"),
         )
-        merged[key] = item
+        merged[key] = {**item, **{name: value for name, value in merged.get(key, {}).items() if value not in (None, "")}}
     return list(merged.values())
 
 
@@ -722,8 +722,56 @@ def _load_index_state(index_dir: Path, *, with_text: bool) -> tuple[list, dict, 
             index._db.close()
 
 
-def _swap_in_index(new_index: Path, index_dir: Path) -> None:
-    """Put a copy of *new_index* at *index_dir*. Call it with the build lock held.
+def _folder_bytes(folder: Path) -> int:
+    return sum(p.stat().st_size for p in folder.rglob("*") if p.is_file())
+
+
+def _carry_over(index_dir: Path, incoming: Path) -> bool:
+    """Take the search history and the packed transcripts of *index_dir* into *incoming*, where they still fit: a merge
+    keeps the names of the local turns. False when the history could not be read; it is then in the earlier index only.
+    """
+    from synapt.recall.transcript_pack import pack_dir
+
+    if pack_dir(index_dir).is_dir():
+        shutil.copytree(pack_dir(index_dir), pack_dir(incoming))
+    history, copy = index_dir / "access.db", incoming / "access.db"
+    if not history.is_file():
+        return True
+    try:
+        # SQLite's own copy: the last rows may still be in the -wal, and another program may be writing
+        with contextlib.closing(sqlite3.connect(history, timeout=30)) as src, contextlib.closing(sqlite3.connect(copy)) as dst:
+            src.backup(dst)
+            whole = dst.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
+    except sqlite3.OperationalError:  # a full disk, a lock: not the file's fault, so the import stops and changes nothing
+        raise
+    except sqlite3.DatabaseError:
+        whole = False
+    if not whole:
+        copy.unlink(missing_ok=True)
+        return False
+    shutil.copymode(history, copy)
+    return True
+
+
+def _has_history_or_packs(index_dir: Path) -> bool:
+    """True when *index_dir*, opened once by this version, holds recorded searches or packed transcripts."""
+    from synapt.recall.transcript_pack import read_idx
+
+    if read_idx(index_dir):
+        return True
+    if not (index_dir / "access.db").is_file():
+        return False
+    try:
+        with contextlib.closing(sqlite3.connect(index_dir / "access.db")) as conn:
+            return any(conn.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone()
+                       for t in ("access_log", "access_stats", "access_log_archive"))
+    except sqlite3.DatabaseError:
+        return False
+
+
+def _swap_in_index(new_index: Path, index_dir: Path) -> tuple[Path | None, bool]:
+    """Put a copy of *new_index* at *index_dir*. Return where the earlier index is kept, or None if it held no data, and
+    whether its search history came along. Call it with the build lock held.
 
     The copy is made beside the live index and swapped in by two renames, so a failed copy never touches the live
     one. A stop between the renames is repaired by ``core.repair_stopped_merge``. The new index takes over the modes
@@ -738,7 +786,8 @@ def _swap_in_index(new_index: Path, index_dir: Path) -> None:
             if live.exists():
                 shutil.copymode(live, path)
         incoming.mkdir(mode=0o700)  # closed while it is filled; copytree sets its mode last
-        shutil.copytree(new_index, incoming, dirs_exist_ok=True)
+        history_carried = _carry_over(index_dir, incoming)
+        shutil.copytree(new_index, incoming, dirs_exist_ok=True, ignore=shutil.ignore_patterns("access.db*"))
         if index_dir.exists():
             index_dir.rename(before)
         incoming.rename(index_dir)
@@ -747,7 +796,10 @@ def _swap_in_index(new_index: Path, index_dir: Path) -> None:
             repair_stopped_merge(index_dir.parent)
         shutil.rmtree(incoming, ignore_errors=True)
         raise
+    if any(_is_data(p) for p in before.rglob("*")):
+        return before, history_carried
     shutil.rmtree(before, ignore_errors=True)
+    return None, history_carried
 
 
 def _refuse_linked_index(index_dir: Path) -> None:
@@ -775,6 +827,9 @@ def _rebuild_merged_index(
     build_owed = not local_chunks and any(target_index_dir.parent.glob("worktrees/*/transcripts/*.jsonl"))
     imported_chunks, imported_manifest, imported_nodes, imported_pending = _load_index_state(
         imported_index_dir, with_text=True)
+    # A fact can be in the archive's file and not in its index. Where both have it, the index's row is used.
+    indexed = {n.get("id") for n in imported_nodes}
+    imported_nodes += [n.to_dict() for n in read_nodes(imported_index_dir.parent / "knowledge.jsonl") if n.id not in indexed]
 
     merged_chunks = _merge_chunks(local_chunks, imported_chunks)
     merged_nodes = _merge_knowledge_nodes(local_nodes, imported_nodes)
@@ -806,18 +861,25 @@ def _rebuild_merged_index(
                     source_sessions=item.get("source_sessions", []),
                     detected_by=item.get("detected_by", "archive-import"),
                     claim_text=item.get("claim_text"),
+                    valid_from=item.get("valid_from"),
+                    valid_until=item.get("valid_until"),
+                    new_node_id=item.get("new_node_id"),
                 )
             db.save_manifest(merged_manifest)
         finally:
             db.close()
 
-        _swap_in_index(tmp_index, target_index_dir)
+        kept, history_carried = _swap_in_index(tmp_index, target_index_dir)
 
     return {
         "chunk_count": len(merged_chunks),
         "knowledge_count": len(merged_nodes),
         "pending_contradiction_count": len(merged_pending),
         "build_owed": build_owed,
+        "kept_index": str(kept) if kept else None,
+        "kept_index_bytes": _folder_bytes(kept) if kept else 0,
+        "history_unread": not history_carried,
+        "archive_extras_left_out": _has_history_or_packs(imported_index_dir),
         "saved": saved,
     }
 
@@ -894,6 +956,18 @@ def import_notes(summary: dict) -> list[str]:
         notes.append(f"Your earlier store is kept at {summary['kept_store']} "
                      f"({summary.get('kept_bytes', 0) / 1e6:.1f} MB). Delete it when you no longer need it.")
         notes.append("Restart your agent so it opens the new store.")
+    if summary.get("kept_index"):
+        notes.append(f"Your earlier index is kept at {summary['kept_index']} "
+                     f"({summary.get('kept_index_bytes', 0) / 1e6:.1f} MB). It holds your earlier memory in full, and "
+                     "`synapt recall redact` does not change it. Delete it when you no longer need it.")
+        notes.append("Restart your agent so it opens the new index. Do not work in recall while an import runs: "
+                     "what is saved or searched then can be missing from the new index.")
+    if summary.get("history_unread"):
+        notes.append("Your search history could not be read, so the new index starts without it. "
+                     "The file is still in the earlier index.")
+    if summary.get("archive_extras_left_out"):
+        notes.append("The search history and packed transcripts of the archive were not merged in. "
+                     "They are still in the archive.")
     if summary.get("build_owed"):
         notes.append("Your index was missing or empty, so your earlier turns are not in the merged one. "
                      "Run `synapt recall build` to bring them back.")
@@ -912,7 +986,9 @@ def import_recall_archive(
     settings and sync state (``_LOCAL_FILES``). The earlier store is kept beside
     the new one; the summary carries it as ``kept_store`` and ``kept_bytes``.
     ``mode="merge"`` merges transcripts, journals, channels, reminders,
-    and reconstructs a merged monolithic recall index from both sources.
+    and reconstructs a merged monolithic recall index from both sources. This
+    store's own search history and packed transcripts stay in use; its earlier
+    index is kept beside the new one (``kept_index``, ``kept_index_bytes``).
 
     With no mode, an import into a store without data is a replace, and one into
     a store that holds data raises ValueError and changes nothing.
@@ -969,7 +1045,7 @@ def import_recall_archive(
             kept = _swap_in_store(extracted_dir, data_dir)
             summary = dict(manifest)
             summary["kept_store"] = str(kept) if kept else None
-            summary["kept_bytes"] = sum(p.stat().st_size for p in kept.rglob("*") if p.is_file()) if kept else 0
+            summary["kept_bytes"] = _folder_bytes(kept) if kept else 0
             source_store = summary.pop("data_dir", None)
             if source_store is not None:
                 summary["source_data_dir"] = source_store
