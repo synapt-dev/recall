@@ -9,6 +9,7 @@ import argparse
 import json
 import sqlite3
 import threading
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -274,6 +275,14 @@ def test_11_a_finished_change_is_not_written_again(store, tool, capsys, monkeypa
     """All but recall_correct stamp the file a moment after the index: the times alone would have each written again."""
     from synapt.recall import server
 
+    class ASecondLater(knowledge.datetime):
+        """The clock of the file's stamps. Two readings of the real clock can be equal, as on Windows."""
+
+        @classmethod
+        def now(cls, tz=None):
+            return super().now(tz) + timedelta(seconds=1)
+
+    monkeypatch.setattr(knowledge, "datetime", ASecondLater)
     monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(store.project))
     monkeypatch.setattr(server, "get_embedding_provider", lambda *a, **k: None)
     save_knowledge_node(fact("f1", "the harbour lamp is green"), store.file, store.index)
