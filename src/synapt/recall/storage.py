@@ -489,11 +489,16 @@ def _access_conn(index_path: Path | str, *, locked: bool = False) -> sqlite3.Con
                 if not path.exists():
                     _create_access_db(path)
     conn = sqlite3.connect(str(path), timeout=5.0)
-    conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.row_factory = sqlite3.Row
-    conn.executescript(_ACCESS_SCHEMA_SQL)
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(_ACCESS_SCHEMA_SQL)
+    except BaseException:
+        # A damaged file raises here. Windows does not rename a folder while a file in it is open.
+        conn.close()
+        raise
     return conn
 
 

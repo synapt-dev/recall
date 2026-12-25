@@ -5,6 +5,16 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **A stopped journal compaction no longer loses your journal.** Compaction rewrote
+  `journal.jsonl` in place, so a session-start hook or import that was killed partway
+  through left the journal cut short: the handoff and every checkpoint after the stop
+  were gone, with no error. Compaction now writes a second file and renames it over the
+  journal, so a stop leaves the old journal or the new one, never half. An entry written
+  while a compaction was running is kept too, and a journal that is a link stays a link.
+  An import that merges a journal now waits for a running compaction as well. On Windows
+  the journal is still rewritten in place, so a stop there can still cut it short.
+  Restart your agent after the update: a recall from before it that is still running
+  can write an entry to the old journal while a new one compacts, and that entry is lost.
 - **A build brings back saved facts that the index lacks.** Facts are kept in
   `knowledge.jsonl` and in the index. When the index was lost, moved aside or missed a
   write, search did not find those facts, most builds did not put them back, and nothing
@@ -63,6 +73,17 @@ All notable changes to synapt are documented here.
   earlier build said `ERROR` beside a transcript, or a Codex session lacks turns, run
   `synapt recall build --full` once.
   Codex files whose lines end in CR LF are now read at the right place too.
+- **`synapt recall import --merge` keeps your search history and your earlier index.**
+  Your own recorded searches, their counts and your packed transcripts stay in use after
+  a merge. The earlier index is kept beside the new one as `index.before-import-<time>`,
+  and the import prints where it is and how large. Nothing removes it but you:
+  it holds your earlier memory in full, `synapt recall redact` does not change it, and
+  each merge keeps one more. Topic groups are made again by `synapt recall build`.
+  The archive's own search history and packed transcripts are not merged in; the import says so.
+- An open contradiction keeps its dates and its proposed fact in a merge, so it can be
+  resolved afterwards. When both sides have the same one, yours wins, and the archive's
+  fills only what yours leaves empty.
+- A saved fact that is in the archive's file of facts but not in its index comes along in a merge.
 
 ## [0.31.0] - 2026-12-24
 
