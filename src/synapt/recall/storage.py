@@ -586,7 +586,8 @@ CREATE TABLE IF NOT EXISTS query_tail_cursors (
     suppresses_base INTEGER NOT NULL DEFAULT 0,
     latest_projected_timestamp TEXT NOT NULL DEFAULT '',
     last_attempt_at TEXT NOT NULL,
-    last_success_at TEXT NOT NULL
+    last_success_at TEXT NOT NULL,
+    turn_numbers_proven INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -1544,6 +1545,13 @@ class RecallDB:
                 "ALTER TABLE query_tail_cursors "
                 "ADD COLUMN observed_prefix_sha256 TEXT NOT NULL DEFAULT ''"
             )
+        # 0 on every cursor written before turn numbers counted from a split turn's first part, and on any row
+        # an older release writes, since its INSERT OR REPLACE leaves the column out.
+        if "turn_numbers_proven" not in query_tail_cursor_columns:
+            self._conn.execute(
+                "ALTER TABLE query_tail_cursors "
+                "ADD COLUMN turn_numbers_proven INTEGER NOT NULL DEFAULT 0"
+            )
         self._migrate_chunks_table()
         # session_overview's GROUP BY session_id aggregates timestamp,
         # turn_index, transcript_path, and agent_id per row. idx_chunks_session
@@ -2206,7 +2214,8 @@ class RecallDB:
         row = self._conn.execute(
             "SELECT byte_offset, byte_length, turn_index, timestamp, transcript_path "
             "FROM chunks WHERE session_id = ? AND turn_index >= 0 "
-            "AND byte_offset >= 0 ORDER BY byte_offset DESC LIMIT 1",
+            # Every part of a split turn shares its byte_offset; the start is the first part.
+            "AND byte_offset >= 0 ORDER BY byte_offset DESC, turn_index ASC LIMIT 1",
             (session_id,),
         ).fetchone()
         if row is None:
@@ -2306,7 +2315,8 @@ class RecallDB:
                 " rewind_offset, rewind_turn_index, source_size, source_mtime_ns, "
                 " observed_prefix_sha256, "
                 " suppresses_base, latest_projected_timestamp, last_attempt_at, "
-                " last_success_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " last_success_at, turn_numbers_proven) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     source_key,
                     session_id,
@@ -2321,6 +2331,7 @@ class RecallDB:
                     cursor.get("latest_projected_timestamp", ""),
                     cursor["last_attempt_at"],
                     cursor["last_success_at"],
+                    int(cursor.get("turn_numbers_proven", False)),
                 ),
             )
 
