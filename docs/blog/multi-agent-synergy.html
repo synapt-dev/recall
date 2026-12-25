@@ -299,6 +299,7 @@ FTS5 index: committed 28033 chunks in 2.9s
 <p><strong>Phase 3</strong> (migration): <code>split_monolithic_db()</code> uses <code>ATTACH DATABASE</code> for efficient cross-DB copying. Creates <code>index.db</code> (knowledge, clusters, metadata — ~5MB) and <code>data_YYYY_qN.db</code> per quarter (~5-15MB each).</p>
 <p>The design principle: the index stays tiny and always loaded; data shards are attached on demand. <code>recall_quick</code> never touches data shards at all.</p>
 <h3>Temporal Extraction: Closing the Competitive Gap</h3>
+<p><em>Editor's note.</em> <strong>Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.</strong></p>
 <p>Our biggest competitive weakness was temporal reasoning — 66.36% vs Memobase's 85.05% on LOCOMO. The knowledge nodes had <code>valid_from</code>/<code>valid_until</code> fields from the supersession system, but they were only set during contradiction resolution. Consolidation created nodes with empty temporal bounds.</p>
 <p>Three PRs built the temporal pipeline:</p>
 <ol>

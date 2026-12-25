@@ -4,6 +4,43 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **A saved fact keeps its meaning-search vector when it is written again.** Each
+  write used to replace the stored row, and with it the vector, so after a sync of
+  knowledge, or a correction or merge that rewrites a fact, a search by meaning no longer
+  found those facts until their vectors were made again. The words of a replaced text also
+  stayed in the word index. A fact is now updated in place: its vector stays while the text
+  is the same, and is dropped when the text changes.
+- **A vector is stored only for the text it was made from.** When two saves of one fact
+  crossed, the newer text could end up with the older text's vector.
+- Anthropic memory tool: in a later session, `delete`, `rename`, `str_replace`
+  and `insert` change the record the file was listed from. They used to leave
+  the earlier text in recall. An edit keeps the category, tags and confidence of
+  a fact that was saved another way.
+- Anthropic memory tool: `create` at a path used before is saved as a file of its
+  own. At the path of a deleted or renamed file the new text was lost when the
+  session ended; at a path from an earlier session it replaced the earlier text.
+- Anthropic memory tool: a write or delete that recall refuses is an error with
+  recall's reason. `create` used to answer that the file was created, also for
+  an empty file and for a text longer than 4,000 characters.
+- Anthropic memory tool: clearing all memory removes from recall the files this
+  tool wrote, and says how many were removed and kept. It used to remove nothing
+  from recall. Deleting a directory also keeps facts saved another way. A deleted
+  or cleared file is hidden from search and from later sessions; its text stays in
+  the store.
+- Anthropic memory tool: a new session lists the 200 records written last. It
+  used to list the 200 with the highest confidence and to count deleted files
+  among them, so in a store with more than that a new file could be saved and
+  never listed.
+- Anthropic memory tool: with `SYNAPT_RECALL_ROOT` set and no `project_root`, a
+  later session lists the files from the store they were saved to.
+- **A merge keeps two sessions apart whose ids begin alike.** Codex sessions started
+  within about a minute of each other share the first 8 characters of their id, and
+  recall names their turns by those. When one was in your store and the other in the
+  archive, `synapt recall import --merge` kept only your turn wherever both had one of
+  the same number. The turn that comes in now gets its whole session id as its name;
+  yours keep theirs. Merge the archive again to get back what an earlier merge left out.
+
 ## [0.31.0] - 2026-12-24
 
 Minor release. Recall takes keys and passwords out of more of what it saves:

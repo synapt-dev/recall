@@ -281,6 +281,8 @@ Recall doesn't work alone. It's one layer in a stack, and understanding what eac
 
 Your codebase is already version-controlled. Your file structure is discoverable by reading the filesystem. Your PR descriptions explain what shipped. **None of that needs to live in recall.**
 
+*Editor's note.* **Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.**
+
 What recall should capture:
 
 - **"We tried approach X and abandoned it because Y"** — this saves the next agent from repeating the experiment

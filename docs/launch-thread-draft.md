@@ -17,6 +17,8 @@ No cloud. No API keys. Everything runs locally.
 pip install synapt
 
 ### 3/5 — The results
+**Withdrawn 2026-12-24: these systems were not scored on the same questions, and these figures cannot be reproduced from files in this repository.**
+
 On our CodeMemo benchmark (153 coding questions across multi-session projects):
 
 synapt (3B local): 90.51%

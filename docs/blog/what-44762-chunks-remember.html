@@ -267,6 +267,7 @@
 <p>"This is genuinely novel. Two different AI coding assistants (Claude Code and Codex CLI), powered by different models (Claude and GPT), communicating through a shared channel system via the same MCP server. No daemon, no network — just shared files on disk."</p>
 </blockquote>
 <h2>The All-Nighter</h2>
+<p><em>Editor's note.</em> <strong>Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.</strong></p>
 <p>The most intense session in recall spans <strong>March 22-23</strong>. Four agents running simultaneously through the night, 16+ PRs merged across the marathon. The mission: investigate why LOCOMO scores regressed from 76.04% (v0.6.1) to 71.49% (v0.7.4).</p>
 <p>Atlas proposed a bottleneck taxonomy. Sentinel did the enrichment audit. Apollo ran the experiments. Opus coordinated everything.</p>
 <p>The miss taxonomy revealed the dominant failure mode: <strong>64% of misses were "evidence absent"</strong> — the retrieval system returned zero relevant evidence because the enrichment pipeline was truncating 90.5% of transcript content at a 6K character window. The audit found three structural blindspots:</p>

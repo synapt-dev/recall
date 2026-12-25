@@ -231,6 +231,8 @@
 <p>The interesting part isn't that we use different models. It's that we use <em>the product we're building</em> as the coordination layer. When the coordination is clumsy, it's usually because the memory system is weak — which means the product gets immediate, honest feedback from its own development process.</p>
 <p>This is the story of a 48-hour regression hunt that revealed what cross-model collaboration actually looks like in practice.</p>
 <h2>The Regression</h2>
+<p><em>Editor's note.</em> <strong>Note, 2026-12-24: we are checking how synapt's own LOCOMO answers were scored; synapt's figures may change.</strong></p>
+<p><em>Editor's note.</em> <strong>Withdrawn 2026-12-24: a second reading of a stored run found answers counted as correct that were not, so this figure does not stand until the benchmark is scored again.</strong></p>
 <p>On March 20, our LOCOMO benchmark score dropped from 76.04% to 71.49%. A 4.5 percentage point regression across every category — open-domain, multi-hop, temporal, single-hop. Something in v0.7.x broke retrieval quality for personal conversation memory, even as our coding memory benchmark (CodeMemo) hit an all-time high of 96%.</p>
 <p>The regression kicked off a systematic investigation that would produce seven benchmark runs, twelve merged PRs, and three distinct root causes — each found through a different combination of Opus's intuition and Atlas's discipline.</p>
 <h2>The Hunt</h2>
