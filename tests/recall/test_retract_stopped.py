@@ -143,6 +143,96 @@ def test_r4_correction_stopped_after_the_new_fact_leaves_both_active(root):
     assert [n["status"] for n in _new(index)] == ["active"]
 
 
+def _correct_again(root):
+    from synapt.recall import server
+    db = RecallDB(live_store_path(project_index_dir(root)))
+    try:
+        with patch.object(server, "get_embedding_provider", return_value=None), \
+             patch.object(server, "_invalidate_cache"):
+            return _correct(server, db)
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("stop_at,sync", [(1, True), (2, True), (1, False), (2, False), (3, False)])
+def test_r4_correction_stopped_then_corrected_again_holds_one_new_fact(root, stop_at, sync):
+    _stop(root, "correct", stop_at)
+    if sync:
+        _sync()
+    # The old fact is the first of its line: no lineage of its own, so its id stands for it.
+    assert _index(root)["old1"]["lineage_id"] == ""
+    assert _correct_again(root).startswith("Corrected:")
+    for store in (_file(), _index(root)):
+        new = _new(store)
+        assert [n["status"] for n in new] == ["active"], f"stop {stop_at}: {len(new)} new facts"
+        assert store["old1"]["status"] == "contradicted"
+        assert store["old1"]["superseded_by"] == new[0]["id"]
+
+
+def test_r4_correction_does_not_take_the_same_words_from_another_line(root):
+    from synapt.recall import server
+    with patch.object(server, "get_embedding_provider", return_value=None), \
+         patch.object(server, "_invalidate_cache"):
+        server.recall_save(content="The old fact", category="fact", node_id="old1")
+        server.recall_save(content="The new fact", category="fact", node_id="other1")
+    assert _correct_again(root).startswith("Corrected:")
+    for store in (_file(), _index(root)):
+        assert store["other1"]["status"] == "active"
+        successor = store["old1"]["superseded_by"]
+        assert successor != "other1"
+        assert store[successor]["content"] == "The new fact"
+
+
+SEARCH = """
+import sys
+from synapt.recall import server
+print(server.recall_search(sys.argv[1], include_historical=sys.argv[2] == "1"))
+"""
+
+
+def _search(root, query, include_historical=False):
+    env = dict(os.environ, SYNAPT_RECALL_ROOT=str(root), PYTHONIOENCODING="utf-8")
+    env.pop("GRIPSPACE_ROOT", None)
+    done = subprocess.run(
+        [sys.executable, "-c", SEARCH, query, "1" if include_historical else "0"],
+        capture_output=True, text=True, encoding="utf-8", timeout=120, env=env,
+    )
+    assert done.returncode == 0, done.stderr[-800:]
+    return done.stdout
+
+
+def test_r4_correction_stopped_then_corrected_with_other_words_keeps_both_new_facts(root):
+    """Other words find no fact to take: the first new fact stays active beside the second until retracted."""
+    _stop(root, "correct", 2)
+    from synapt.recall import server
+    db = RecallDB(live_store_path(project_index_dir(root)))
+    try:
+        with patch.object(server, "get_embedding_provider", return_value=None), \
+             patch.object(server, "_invalidate_cache"):
+            assert _correct(server, db, "The other claim").startswith("Corrected:")
+    finally:
+        db.close()
+    first = _new(_file())[0]["id"]
+    second = [i for i, n in _file().items() if n.get("content") == "The other claim"]
+    assert len(second) == 1
+    second = second[0]
+    for store in (_file(), _index(root)):
+        assert [i for i, n in store.items() if n.get("content") == "The other claim"] == [second]
+        assert store["old1"]["status"] == "contradicted"
+        assert store["old1"]["superseded_by"] == second
+        assert store[second]["status"] == "active"
+        assert store[first]["status"] == "active"
+    # "new" is a word only the first has, "claim" one only the second has.
+    assert "The new fact" in _search(root, "new")
+    assert "The other claim" in _search(root, "claim")
+    with patch.object(server, "_invalidate_cache"):
+        assert server.recall_save(node_id=first, retract=True).startswith("Knowledge node retracted")
+    for store in (_file(), _index(root)):
+        assert store[first]["status"] == "retracted"
+        assert store[second]["status"] == "active"
+    assert "The other claim" in _search(root, "claim")
+
+
 def test_r5_retract_of_a_node_the_file_lacks_still_retracts_the_index(root):
     db = RecallDB(live_store_path(project_index_dir(root)))
     db.upsert_knowledge_node({"id": "dbonly", "content": "Only in the index", "category": "fact", "status": "active"})

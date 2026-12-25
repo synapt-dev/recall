@@ -52,6 +52,13 @@ All notable changes to synapt are documented here.
   be written (another process holds it, or the disk is full), the reply now says the
   change is in `knowledge.jsonl` and that search can show the old state until the
   next sync, instead of saying the save failed.
+- **Confirming a queued contradiction that stops halfway no longer drops the change.**
+  The entry was marked confirmed before the correction was written, so a stop left the old
+  fact standing and the entry never asked again. The new fact is written first now, with an id
+  made from the entry, and the entry is marked last: confirming again finishes the change with
+  one new fact. If the index refuses the write, the reply says so and the entry stays pending.
+  A correction stopped the same way and corrected again with the same words now finishes
+  with that one new fact too, instead of leaving a second one beside it.
 - **On Windows with Python 3.11, an import that stops at a saved fact the index cannot hold
   gives the real error.** It said that a file was being used by another process, since the
   index it was building was still open when its folder was cleared away. The import still
