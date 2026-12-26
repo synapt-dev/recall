@@ -5,6 +5,21 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **Search no longer hides a saved fact because a fact already printed is worded much
+  like it.** The step that skips near-duplicate results compared whole printed blocks,
+  heading and date line included, so `recall_search` printed "feeds the cat two cups" and
+  left out "feeds the cat three cups", with no line saying so; the newer value saved second
+  was the one hidden. Now two saved facts that differ in any word both print, and a fact
+  saved twice in the same words (the test the build merges by) and the same standing (the
+  same status and `valid_until`) prints once, with a line
+  `[Also saved as #<id> in the same words; not shown]`; with history asked for, a retracted
+  fact and today's fact in the same words both print, each under its own heading. Pieces of talk are folded as before,
+  with the same thresholds. The cap on facts an answer goes from two to five by the kind of
+  question, and some kinds have none; a fact the old step would have skipped is printed beside
+  it without taking a place, so the facts that filled the cap before still fill it. Such a
+  fact does spend tokens, so near the token limit a later result can fall out. Not covered: the check that warns
+  of a contradiction between facts found together still looks only at pairs that share
+  few words, so it says nothing for these pairs.
 - **A proxy password no longer reaches recall's log when the embedding model cannot load.**
   With HTTPS_PROXY set to an address such as `http://user:pass#word@proxy.example:8080` (a
   '#', '/' or '?' in the password, a bad port, or a ':' where the '@' belongs), the model
