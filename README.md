@@ -1,11 +1,11 @@
 <!-- mcp-name: io.github.synapt-dev/recall -->
 <p align="center">
-  <img src="assets/banner.png" alt="Synapt" width="100%">
+  <img src="https://raw.githubusercontent.com/synapt-dev/recall/main/assets/banner.png" alt="synapt recall: persistent conversational memory for AI coding assistants" width="100%">
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/synapt/"><img src="https://img.shields.io/pypi/v/synapt?color=7c5cbf" alt="PyPI"></a>
-  <a href="https://pypi.org/project/synapt/"><img src="https://img.shields.io/pypi/pyversions/synapt?color=00e5cc" alt="Python"></a>
+  <a href="https://pypi.org/project/synapt/"><img src="https://img.shields.io/pypi/v/synapt?color=b5a8d1" alt="PyPI"></a>
+  <a href="https://pypi.org/project/synapt/"><img src="https://img.shields.io/pypi/pyversions/synapt?color=8dbfb3" alt="Python"></a>
   <a href="https://github.com/synapt-dev/recall/blob/main/LICENSE"><img src="https://img.shields.io/github/license/synapt-dev/recall" alt="License"></a>
 </p>
 
