@@ -22,15 +22,23 @@ from synapt.recall.knowledge import KnowledgeNode, append_node
 from synapt.recall.storage import RecallDB
 
 
+def _fresh_index_dir() -> Path:
+    # The tests take the parent as the project, so it must be a folder of its own: with a bare
+    # mkdtemp() the parent was the temp folder itself, and a sync left a store at its root.
+    d = Path(tempfile.mkdtemp()) / "index"
+    d.mkdir()
+    return d
+
+
 def _sharded_dir() -> Path:
-    d = Path(tempfile.mkdtemp())
+    d = _fresh_index_dir()
     (d / "index.db").touch()
     RecallDB(d / "index.db").close()  # real schema, not just an empty file
     return d
 
 
 def _monolithic_dir() -> Path:
-    d = Path(tempfile.mkdtemp())  # no index.db at all
+    d = _fresh_index_dir()  # no index.db at all
     RecallDB(d / "recall.db").close()  # matches a real monolithic store's own init
     return d
 
@@ -68,6 +76,21 @@ class TestSyncKnowledgeToDbRouting(unittest.TestCase):
             (index_dir / "recall.db").exists(),
             "sync must not create/write recall.db on a sharded store",
         )
+
+    def test_the_helpers_and_a_sync_through_them_leave_no_store_in_the_temp_root(self):
+        import shutil
+        from unittest.mock import patch
+
+        import synapt.recall.consolidate as consolidate_mod
+
+        temp_root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp_root, True)
+        with patch.object(tempfile, "tempdir", str(temp_root)):
+            for make in (_sharded_dir, _monolithic_dir):
+                index_dir = make()
+                with patch.object(consolidate_mod, "project_index_dir", return_value=index_dir):
+                    self._write_node_and_sync(index_dir.parent, index_dir)
+        self.assertFalse((temp_root / ".synapt").exists())
 
     def test_monolithic_store_still_writes_knowledge_into_recall_db(self):
         """Control: unaffected case. No index.db at all -- the node must

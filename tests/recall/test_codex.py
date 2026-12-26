@@ -1011,9 +1011,15 @@ class TestCodexCwdCacheWiredIntoCommands(unittest.TestCase):
     """
 
     def setUp(self):
+        from synapt.recall import cli
+
         self._store = owned_store()
         self._orig_cwd = os.getcwd()
         os.chdir(self._store.root)
+        # The build takes the host's lock under the home folder; keep it in the test's own store.
+        host = mock.patch.object(cli, "_host_synapt_dir", return_value=self._store.root / "host")
+        host.start()
+        self.addCleanup(host.stop)
 
     def tearDown(self):
         os.chdir(self._orig_cwd)

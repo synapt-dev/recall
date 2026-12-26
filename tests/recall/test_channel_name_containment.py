@@ -149,8 +149,10 @@ def test_legacy_colon_rename_does_not_move_a_file_outside_the_store(workdir):
     assert not (store.parent / "w--z.jsonl").exists()
 
 
-def test_direct_messages_and_attachments_still_write_under_the_store(workdir, tmp_path):
-    project, _ = workdir
+def test_direct_messages_and_attachments_still_write_under_the_store(workdir, tmp_path, monkeypatch):
+    project, home = workdir
+    # A direct message is written a second time under the home folder; keep it in the row's own.
+    monkeypatch.setattr(Path, "home", lambda: home)
     from synapt.recall.channel import channel_post
     from synapt.recall.direct import send_message
 
