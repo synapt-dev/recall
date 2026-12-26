@@ -64,6 +64,19 @@ All notable changes to synapt are documented here.
   find them. This change does not take them out, and no recall command does:
   `synapt recall redact` takes a value out of `knowledge.jsonl` and the index and can
   count the transcript chunks that still hold it, but leaves saved transcripts as they are.
+- **The memory sync counts a file as synced only when the save says it wrote it, not when its
+  reply holds the word "saved".** A save that failed answers "Knowledge save failed:" with the
+  error, and when that error named a path holding "saved" (a folder `saved-work`), as it does
+  when the store cannot be written, the sync counted the file as synced and said "complete"
+  while the store did not have it. The other way round, a re-sync of a file whose update got
+  its vector answered "updated ... embedded for vector search", with no "saved" in it, and the
+  sync called that good file an error. The save now hands the sync what it did, and the sync
+  counts by that; any other answer is an error that names the file and the first line of the
+  reply. What `recall_save` says is unchanged, word for word. If a sync of yours said
+  "complete" while the store could not be written, the files it could not write are not in
+  your store, or the store holds their older text: nothing records them as synced, so the next
+  sync that can write the store takes them up by itself, and until then search does not see
+  them, or sees the older text.
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is
   concerned; a store in one file has no `CURRENT` and was never affected. In a split store, recall keeps
