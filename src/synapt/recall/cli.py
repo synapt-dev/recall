@@ -1158,6 +1158,7 @@ def _archive_and_build(
     skip_clustering: bool = False,
     rescrub: bool = False,
     copy_budget: CopyBudget | None = None,
+    on_saved: Callable[[], None] | None = None,
 ) -> TranscriptIndex | None:
     """Archive transcripts and build the index. Shared by build/rebuild/setup.
 
@@ -1184,6 +1185,8 @@ def _archive_and_build(
     *rescrub*: this rebuild follows a scrub of the archived files. If it is stopped before the
     save, the notice names rescrub and not an ordinary build, which would keep the old text.
     *copy_budget*: how long the archive step may take, for a build that a hook started.
+    *on_saved*: called once the new index is live (a new reader searches it), before the steps that
+    follow. A caller uses it to tell an error after the save from one before it.
 
     Returns the final TranscriptIndex, or None if no chunks were found or the build did not
     finish. *progress* tells the two apart: its last phase is a BUILD_NOT_FINISHED key then.
@@ -1202,6 +1205,12 @@ def _archive_and_build(
     # Set only when a save stands or there was nothing to save; an error or a stop before the save leaves the marker.
     finished = False
     saved: list[bool] = []
+
+    def mark_saved() -> None:
+        saved.append(True)
+        if on_saved:
+            on_saved()
+
     watchdog: "_PressureWatchdog | None" = None
     try:
         # Inside the try: whatever fails from here on, the lock is released.
@@ -1211,7 +1220,7 @@ def _archive_and_build(
         with _PressureWatchdog() as watchdog:
             built = _archive_and_build_locked(
                 project_dir, source_dirs, use_embeddings, incremental, chatgpt_archive,
-                progress, skip_clustering=skip_clustering, on_saved=lambda: saved.append(True),
+                progress, skip_clustering=skip_clustering, on_saved=mark_saved,
                 copy_budget=copy_budget,
             )
         # THE WATCHDOG'S FLAG DECIDES THE OUTCOME, NOT THE EXCEPTION -- and the difference is

@@ -403,6 +403,21 @@ All notable changes to synapt are documented here.
   A damaged row stays damaged; logs, transcripts and build receipts that already hold such a text are not
   touched. Still
   open: the handlers inside tools, the command line's tracebacks, and logs.
+- **A build started with the `recall_build` tool is no longer reported failed when only a receipt write
+  failed after the index was saved.** The build writes a small progress receipt as it goes. When one of
+  those writes was refused after the save (a full disk; on Windows, a reader holding the receipt as it
+  was replaced), `recall_build_status` said the build failed with that error, though the new index was
+  saved and searched. Now a refused progress write is kept in the receipt's `warnings` and the build goes
+  on, and an error in a later step after the save gives `completed` with a warning naming the step; the
+  receipt also says `index_saved`, and only when it did save: a build with nothing new leaves the word out,
+  since nothing was lost. An error before the save, a stop for memory and an interrupt are
+  reported as before. When the last receipt write itself is refused, status says the outcome was not
+  recorded, not that the process exited, and then how this server saw the build end: failed with its
+  reason, or completed. If a build of yours was already
+  marked failed this way, its receipt stays marked failed for good: nothing rewrites a finished receipt.
+  To see that the index is there, run `recall_stats` or search for something from that session. Running
+  `recall_build` again is safe. An older recall reading a new
+  receipt ignores the two new fields.
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is
   concerned; a store in one file has no `CURRENT` and was never affected. In a split store, recall keeps
