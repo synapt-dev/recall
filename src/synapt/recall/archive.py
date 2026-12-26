@@ -536,6 +536,8 @@ def _merge_jsonl_lines(src_path: Path, dst_path: Path, *, journal: bool = False)
     The lines already there are read only once the lock is held: another writer may add a line between a read and the
     lock, and it would then be written twice. A *journal* is opened with the journal's own lock and second look: a
     compaction renames a new file over the journal, and what was read or written before is lost.
+
+    A line that is no UTF-8 is carried over as the bytes it is, and found again on the next merge.
     """
     if not src_path.exists():
         return 0
@@ -545,8 +547,9 @@ def _merge_jsonl_lines(src_path: Path, dst_path: Path, *, journal: bool = False)
         from synapt.recall.journal import _open_locked
 
         out = _open_locked(dst_path, "a+")
+        out.reconfigure(errors="surrogateescape")
     else:
-        out = open(dst_path, "a+", encoding="utf-8")
+        out = open(dst_path, "a+", encoding="utf-8", errors="surrogateescape")
 
     added = 0
     with out:
@@ -555,7 +558,7 @@ def _merge_jsonl_lines(src_path: Path, dst_path: Path, *, journal: bool = False)
         out.seek(0)
         existing = {line.rstrip("\n") for line in out if line.strip()}
         out.seek(0, 2)
-        with open(src_path, encoding="utf-8") as src:
+        with open(src_path, encoding="utf-8", errors="surrogateescape") as src:
             for line in src:
                 raw = line.rstrip("\n")
                 if not raw or raw in existing:

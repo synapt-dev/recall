@@ -424,6 +424,42 @@ def test_a_pointer_that_cannot_be_read_still_releases_the_build_lock(sharded, mo
     assert len(released) == 1
 
 
+def test_a_stop_whose_pointer_cannot_be_read_is_still_said_as_a_stop(sharded, stop_at, capsys, monkeypatch):
+    sharded.add("first")
+    assert sharded.build() is not None
+    sharded.add("second")
+    capsys.readouterr()
+    live, copies = generations.read_current_generation(sharded.index), sharded.copies()
+    real_read = generations.read_current_generation
+    stopped: list[bool] = []
+
+    def read(index_dir):
+        if stopped:
+            raise generations.PointerUnreadable(index_dir / generations.CURRENT_FILENAME, [])
+        return real_read(index_dir)
+
+    monkeypatch.setattr(generations, "read_current_generation", read)
+    undo = stop_at(RecallDB, "save_chunks", after=True, when=lambda *a: not stopped.append(True))
+    phases: list[str] = []
+    assert sharded.build(progress=phases.append) is None
+
+    assert stopped, "the build never reached the stop, so this row shows nothing"
+    err = capsys.readouterr().err
+    assert "Build STOPPED mid-run" in err and cli.BUILD_NOT_FINISHED["stopped_unsure_save"] in err
+    assert NOT_CHANGED not in err and SAVED not in err and "Traceback" not in err
+    assert phases[-1] == "stopped_unsure_save"
+    assert [r["saved"] for r in sharded.stops()] == [False]
+
+    # Its copy may have been the live one, so it stayed; it was not, and the next build that ends removes it.
+    part = sharded.copies() - copies
+    assert len(part) == 1 and real_read(sharded.index) == live
+    monkeypatch.setattr(generations, "read_current_generation", real_read)
+    undo()
+    assert sharded.build(full=True) is not None
+    assert not part & sharded.copies()
+    assert "second owl" in sharded.text()
+
+
 def test_a_stop_in_a_step_that_catches_errors_is_not_followed_by_up_to_date(sharded, stop_at, capsys):
     """The timeline step catches every ``Exception`` and goes on. The stop is not one, so it must still end the build."""
     from synapt.recall import timeline

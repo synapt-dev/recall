@@ -2123,6 +2123,7 @@ _BUILD_RUNNING_PHASES = {
     "stopped_before_save",
     "stopped_first_build",
     "stopped_after_save",
+    "stopped_unsure_save",
     "archiving",
     "parsing",
     "indexing",

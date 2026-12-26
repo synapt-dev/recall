@@ -610,7 +610,7 @@ def _read_cross_org_candidates(
 
     candidates: list[DirectMessage] = []
     seen: set[str] = set(local_ids)
-    with open(cross_inbox, encoding="utf-8") as f:
+    with open(cross_inbox, encoding="utf-8", errors="replace") as f:  # a line cut inside a letter fails as JSON below
         for raw in f:
             raw = raw.strip()
             if not raw:

@@ -1033,6 +1033,10 @@ BUILD_NOT_FINISHED = {
         "The new index is saved and searchable. Topic groups and links may be incomplete until "
         "the next build; run it again when more memory is free."
     ),
+    "stopped_unsure_save": (
+        "Could not tell whether the new index went live, because its pointer could not be read: "
+        "searches use it or the one from before. Run the same command again when more memory is free."
+    ),
 }
 
 
@@ -1130,9 +1134,17 @@ def _archive_and_build(
         # exception rather than an os._exit -- a killed holder leaves a lock no one clears.
         why = watchdog.stop_reason() if watchdog is not None else "pressure"
         # The pointer is asked too: a stop can land after the new index went live and before
-        # the save returned.
-        kept = bool(saved) or read_current_generation(index_dir) != live_before
-        if kept:
+        # the save returned. One that cannot be read leaves that unknown, and the stop is still
+        # what is reported, not the read's error.
+        kept, unsure = bool(saved), False
+        if not kept:
+            try:
+                kept = read_current_generation(index_dir) != live_before
+            except OSError:
+                unsure = True
+        if unsure:
+            phase_name = "stopped_unsure_save"
+        elif kept:
             phase_name = "stopped_after_save"
         else:
             phase_name = "stopped_before_save" if _has_saved_chunks(index_dir) else "stopped_first_build"
@@ -2318,20 +2330,27 @@ def cmd_search(args: argparse.Namespace) -> None:
     if max_tokens is None:
         max_tokens = min(500, load_config().get_max_tokens())
 
-    t0 = time.perf_counter()
-    index = TranscriptIndex.load(index_dir, use_embeddings=True)
-    t_load = time.perf_counter()
+    from synapt.recall.generations import PointerUnreadable
 
-    result = index.lookup(
-        args.query,
-        max_chunks=args.max_chunks,
-        max_tokens=max_tokens,
-        max_sessions=args.max_sessions,
-        after=args.after,
-        before=args.before,
-        detect_contradictions=not getattr(args, "no_detect_contradictions", False),
-    )
-    t_search = time.perf_counter()
+    try:
+        t0 = time.perf_counter()
+        index = TranscriptIndex.load(index_dir, use_embeddings=True)
+        t_load = time.perf_counter()
+
+        result = index.lookup(
+            args.query,
+            max_chunks=args.max_chunks,
+            max_tokens=max_tokens,
+            max_sessions=args.max_sessions,
+            after=args.after,
+            before=args.before,
+            detect_contradictions=not getattr(args, "no_detect_contradictions", False),
+        )
+        t_search = time.perf_counter()
+    except PointerUnreadable as exc:
+        # Its own sentence says what to do; a traceback would add nothing but noise.
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     if result:
         print(result)
