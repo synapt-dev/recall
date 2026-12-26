@@ -44,8 +44,9 @@ Security = "https://github.com/synapt-dev/recall/blob/main/SECURITY.md"
 # stacks to be present.
 [project.optional-dependencies]
 server = ["mcp[cli]==1.28.1"]
-# Source-result rendering is optional at install time, but fails closed when
-# invoked without its exact-token counter rather than reverting to chars/4.
+# Source-result rendering is optional at install time. Without its exact-token
+# counter the source part fails closed: a search leaves it out, with one line
+# saying why, rather than reverting to chars/4; the rest of the search stands.
 source-render = ["tiktoken>=0.12,<1"]
 full-runtime = [
     "sentence-transformers>=2.0",

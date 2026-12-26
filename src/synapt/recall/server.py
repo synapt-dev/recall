@@ -81,23 +81,136 @@ def _cap_tokens(requested: int) -> int:
     return min(requested, limit)
 
 
-@functools.cache
+# How long a search waits for the source token counter (tiktoken's o200k
+# encoding) before it leaves the source part out. tiktoken's first load fetches
+# a file with no time limit of its own (a dead network held it for as long as
+# we watched), so the load runs in a daemon thread and only the search that
+# started it waits, this long at most. A later search uses it once ready.
+SOURCE_COUNTER_WAIT_S = 5.0
+# A failed counter load is remembered this long, then tried again, for the same
+# reason and the same bound as a failed embedding model load: without it every
+# search would make a network attempt. A load still running after this long
+# counts as lost, and the next search starts one new load.
+SOURCE_COUNTER_RETRY_S = 600.0
+_source_clock = time.monotonic  # a test seam
+_source_counter_lock = threading.Lock()
+_source_counter: Any = None
+_source_counter_load: threading.Thread | None = None  # the current load; only it writes a failure or its end
+_source_counter_load_began_at = 0.0
+_source_counter_failed_at: float | None = None
+_source_counter_failed_reason = ""
+
+
+class SourceCounterUnavailable(RuntimeError):
+    """The source token counter cannot be had now; the message is the line a search shows instead of the source part."""
+
+
+def _note_source_counter_failure(reason: str) -> None:
+    """Remember a failed load of the current load; the caller holds _source_counter_lock.
+
+    The reason is the error's type name or a fixed sentence, never its text: a proxy address that requests cannot
+    parse goes into its error whole, password and all.
+    """
+    global _source_counter_load, _source_counter_failed_at, _source_counter_failed_reason
+    _source_counter_failed_at = _source_clock()
+    _source_counter_failed_reason = reason
+    _source_counter_load = None
+    logging.getLogger(__name__).warning(
+        "source token counter did not load (%s); source results are off for %.0fs, transcript search continues",
+        _source_counter_failed_reason, SOURCE_COUNTER_RETRY_S)
+
+
+def _load_source_counter(tiktoken: Any) -> None:
+    global _source_counter, _source_counter_load
+    load = threading.current_thread()
+    try:
+        # Not tiktoken.get_encoding: it holds tiktoken's module lock across the fetch, so a load lost in the fetch
+        # would hold every later load back with it.
+        from tiktoken_ext import openai_public
+
+        encoding = tiktoken.Encoding(**openai_public.o200k_base())
+    except BaseException as exc:  # a panic in a Rust extension is no Exception; the load must mark its end
+        with _source_counter_lock:
+            if _source_counter_load is load:  # a lost load's failure leaves the newer load's state alone
+                _note_source_counter_failure(type(exc).__name__)
+        return
+    with _source_counter_lock:
+        _source_counter = encoding  # taken even from a lost load that comes back
+        if _source_counter_load is load:
+            _source_counter_load = None
+
+
 def _source_token_encoding() -> Any:
+    """Return the o200k encoding, or raise SourceCounterUnavailable within SOURCE_COUNTER_WAIT_S.
+
+    A load that raises, or whose thread cannot start, is remembered for SOURCE_COUNTER_RETRY_S: within that bound
+    this raises at once instead of loading again. A load running for less than that bound is not started twice, and
+    a search that finds one running does not wait; once older, it counts as lost and this starts one new load.
+    """
+    global _source_counter_load, _source_counter_load_began_at, _source_counter_failed_at
     try:
         import tiktoken
-    except ModuleNotFoundError as exc:
-        raise RuntimeError(
-            "source rendering requires synapt[source-render] for exact o200k token budgeting"
+    except ImportError as exc:
+        raise SourceCounterUnavailable(
+            "their token counter is not installed. To get them, run: pip install \"synapt[source-render]\""
         ) from exc
-    return tiktoken.get_encoding("o200k_base")
+    with _source_counter_lock:
+        if _source_counter is not None:
+            return _source_counter
+        now = _source_clock()
+        if _source_counter_failed_at is not None:
+            age = now - _source_counter_failed_at
+            if age < SOURCE_COUNTER_RETRY_S:
+                raise SourceCounterUnavailable(_source_counter_failed_line(age))
+            _source_counter_failed_at = None
+        load = _source_counter_load
+        if load is not None and now - _source_counter_load_began_at >= SOURCE_COUNTER_RETRY_S:
+            load = None  # lost: its thread may still come back, but it no longer holds the state
+        started = load is None
+        if started:
+            load = threading.Thread(
+                target=_load_source_counter, args=(tiktoken,), name="synapt-source-counter", daemon=True)
+            _source_counter_load = load
+            _source_counter_load_began_at = now
+            try:
+                load.start()
+            except Exception:  # "can't start new thread" is a failed load too, and the search stands
+                _note_source_counter_failure("its loading thread could not start")
+                raise SourceCounterUnavailable(_source_counter_failed_line(0.0)) from None
+    if started:
+        load.join(SOURCE_COUNTER_WAIT_S)
+    with _source_counter_lock:
+        if _source_counter is not None:
+            return _source_counter
+        if _source_counter_failed_at is not None:
+            raise SourceCounterUnavailable(_source_counter_failed_line(_source_clock() - _source_counter_failed_at))
+        age = _source_clock() - _source_counter_load_began_at
+    raise SourceCounterUnavailable(
+        f"their token counter has been loading for {age:.0f}s, next try in {SOURCE_COUNTER_RETRY_S - age:.0f}s if it "
+        "is not ready by then; recall will use it by itself once it is ready, no command needed."
+    )
+
+
+def _source_counter_failed_line(age: float) -> str:
+    return (
+        f"their token counter load failed {age:.0f}s ago, next try in {SOURCE_COUNTER_RETRY_S - age:.0f}s: "
+        f"{_source_counter_failed_reason}; recall will try again by itself, no command needed."
+    )
 
 
 def _truncate_source_to_tokens(text: str, max_tokens: int) -> str:
-    """Return a source render whose o200k token count cannot exceed its share."""
-    tokens = _source_token_encoding().encode(text)
+    """Return a source render whose o200k token count cannot exceed its share.
+
+    Raises SourceCounterUnavailable when the counter cannot be had; the caller leaves the source part out.
+    """
+    tokens = _source_token_encoding().encode(text, disallowed_special=())
     if len(tokens) <= max_tokens:
         return text
     return _source_token_encoding().decode(tokens[:max_tokens])
+
+
+def _with_source_note(text: str, note: str) -> str:
+    return f"{text}\n\n{note}" if note else text
 
 # ---------------------------------------------------------------------------
 # MCP instructions — shared with the unified server (synapt.server)
@@ -1191,6 +1304,7 @@ def recall_search(
     effective_max_chunks = top_k if top_k > 0 else max_chunks
 
     source_result = ""
+    source_note = ""
     if max_tokens > 0 and effective_max_chunks > 0:
         from synapt.recall.source_index import (
             SourceSearchRequest,
@@ -1209,9 +1323,14 @@ def recall_search(
         )
         if source_results:
             source_budget = min(500, max_tokens // 3)
-            source_result = _truncate_source_to_tokens(
-                render_source_results(source_results), source_budget
-            )
+            try:
+                source_result = _truncate_source_to_tokens(
+                    render_source_results(source_results), source_budget
+                )
+            except SourceCounterUnavailable as exc:
+                # No guessed count: the source part is left out and says why. Its share was never taken from the
+                # transcript budget below, so the transcript results are the same as a search with no source.
+                source_note = f"[Note: Source results left out: {exc}]"
     index = _get_index()
 
     # Search the live transcript for current-session context.
@@ -1251,17 +1370,19 @@ def recall_search(
                 return _with_query_freshness(source_result, freshness_line)
             index_dir = project_index_dir()
             return _with_query_freshness(
-                _index_missing_message(index_dir, historical=True),
+                _with_source_note(_index_missing_message(index_dir, historical=True), source_note),
                 freshness_line,
             )
         if live_result or source_result:
             return _with_query_freshness(
-                "\n\n".join(part for part in (live_result, source_result) if part),
+                _with_source_note(
+                    "\n\n".join(part for part in (live_result, source_result) if part), source_note
+                ),
                 freshness_line,
             )
         index_dir = project_index_dir()
         return _with_query_freshness(
-            _index_missing_message(index_dir),
+            _with_source_note(_index_missing_message(index_dir), source_note),
             freshness_line,
         )
 
@@ -1316,7 +1437,7 @@ def recall_search(
             )
 
         if parts:
-            return _with_query_freshness("\n\n".join(parts), freshness_line)
+            return _with_query_freshness(_with_source_note("\n\n".join(parts), source_note), freshness_line)
         # Surface diagnostics explaining why search returned nothing
         diag = index._last_diagnostics
         if diag:
@@ -1327,15 +1448,15 @@ def recall_search(
                     f"{index._embedding_reason}]"
                 )
             return _with_query_freshness(
-                _label_empty_result(msg, _resolved_index_dir()),
+                _with_source_note(_label_empty_result(msg, _resolved_index_dir()), source_note),
                 freshness_line,
             )
         return _with_query_freshness(
-            _label_empty_result("No results found.", _resolved_index_dir()),
+            _with_source_note(_label_empty_result("No results found.", _resolved_index_dir()), source_note),
             freshness_line,
         )
     except Exception as exc:
-        return _with_query_freshness(f"Search failed: {exc}", freshness_line)
+        return _with_query_freshness(_with_source_note(f"Search failed: {exc}", source_note), freshness_line)
 
 
 @_memory_op_tap("mem_read")
