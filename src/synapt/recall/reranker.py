@@ -124,9 +124,11 @@ def _load_model(model_name: str) -> object | None:
     try:
         from sentence_transformers import CrossEncoder
 
+        from synapt.recall.embeddings import _load_cached_first
+
         device = get_reranker_device()
         logger.info("Loading cross-encoder: %s on %s", model_name, device)
-        model = CrossEncoder(model_name, device=device)
+        model = _load_cached_first(CrossEncoder, model_name, device=device)
         _reranker_cache[model_name] = model
         return model
     except ImportError:
@@ -135,8 +137,12 @@ def _load_model(model_name: str) -> object | None:
         _reranker_cache[model_name] = None
         return None
     except Exception as e:
-        # Transient failure (network, disk) — don't cache, allow retry
-        logger.warning("Failed to load cross-encoder %s: %s", model_name, e)
+        # Transient failure (network, disk) — don't cache, allow retry. Its kind, never its text: the text can hold a
+        # proxy address, password and all (see _load_failed_line in embeddings.py).
+        from synapt.recall.embeddings import _LOAD_HINT
+
+        logger.warning("Failed to load cross-encoder %s (%s); the results keep their order. %s",
+                       model_name, type(e).__name__, _LOAD_HINT)
         return None
 
 

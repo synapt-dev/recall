@@ -68,6 +68,84 @@ def vectors_by_chunk_id(conn: sqlite3.Connection) -> "dict[str, tuple[bytes, byt
     return {r[0]: (_chunk_text_digest(r[1], r[2], r[3], r[4], r[5], r[6]), r[7]) for r in rows}
 
 
+# The content hash reads the chunks newest first: ORDER BY timestamp DESC, rowid DESC. A flat store keeps its chunks
+# newest first by rowid, so that order is its order on disk. A publish writes each shard oldest first with new rowids,
+# and there the timestamp index walks the table backwards, which on a cold disk read at a fifth of the speed of a
+# forward walk. (A split keeps the flat store's rowids, newest first, and is read by the query, as before.)
+# The hash of such a store reads ranges of this many rowids from the last, each forward, and turns each range round.
+_HASH_RANGE = 256
+_HASH_COLUMNS = "timestamp, rowid, id, user_text, assistant_text, tool_content"
+_ROWID_MIN = -(2**63)
+
+
+class _ReadByQuery(Exception):
+    """The rowid ranges would not give the hash's order, or nothing to gain; the hash reads through the query."""
+
+
+def _walk_bounds(conn: sqlite3.Connection) -> "tuple[int, int] | None":
+    """The first and last rowid of a store kept oldest first, None for an empty one; raises ``_ReadByQuery`` for a
+    store kept newest first, a timestamp that is not text at either end, or a timestamp column with its own collation."""
+    table = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunks'").fetchone()
+    if table is None or "collate" in (table[0] or "").lower():
+        raise _ReadByQuery
+    low, high = conn.execute("SELECT min(rowid), max(rowid) FROM chunks").fetchone()
+    if low is None:
+        return None
+    first = conn.execute("SELECT timestamp FROM chunks WHERE rowid = ?", (low,)).fetchone()[0]
+    last = conn.execute("SELECT timestamp FROM chunks WHERE rowid = ?", (high,)).fetchone()[0]
+    if type(first) is not str or type(last) is not str or first > last:
+        raise _ReadByQuery
+    return low, high
+
+
+def _chunks_newest_first(conn: sqlite3.Connection, span: int | None = None):
+    """Yield ``(timestamp, rowid, id, user_text, assistant_text, tool_content)`` of a store kept oldest first.
+
+    The same rows in the same order as ``ORDER BY timestamp DESC, rowid DESC``, read in rowid ranges from the
+    last. Raises ``_ReadByQuery`` before the first range for a store kept newest first, a timestamp that is not
+    text at either end, or a timestamp column with its own collation; and as soon as a row would come out of
+    the query's order (a timestamp newer than the row after it, or not text). Rows already yielded are then
+    worthless to the caller.
+
+    All ranges are read in one read transaction, so they see one snapshot of the store, as one query does.
+    """
+    span = span or _HASH_RANGE
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")
+    try:
+        bounds = _walk_bounds(conn)
+        if bounds is None:
+            return
+        low, high = bounds
+        select = f"SELECT {_HASH_COLUMNS} FROM chunks WHERE rowid >= ? AND rowid <= ? ORDER BY rowid"
+        prev = None
+        end = high
+        while end is not None:
+            start = max(end - span + 1, _ROWID_MIN)
+            for row in reversed(conn.execute(select, (start, end)).fetchall()):
+                ts = row[0]
+                if type(ts) is not str or (prev is not None and ts > prev):
+                    raise _ReadByQuery
+                yield row
+                prev = ts
+            # The next range ends at the next rowid that is there, so a gap wider than a range is stepped over.
+            end = None if start == _ROWID_MIN else conn.execute(
+                "SELECT max(rowid) FROM chunks WHERE rowid < ?", (start,)).fetchone()[0]
+    finally:
+        if own:
+            conn.rollback()
+
+
+def _chunk_content_digest(rows) -> str:
+    """The content hash of chunk rows already in the hash's order; the last four columns are id and the texts."""
+    h = hashlib.sha256()
+    for row in rows:
+        chunk_id, user_text, assistant_text, tool_content = row[-4:]
+        h.update(f"{chunk_id}|{user_text or ''}|{assistant_text or ''}|{tool_content or ''}\n".encode())
+    return h.hexdigest()[:16]
+
+
 def pack_embedding(embedding: "list[float]") -> bytes:
     """Pack ONE embedding into the store's fixed-width blob.
 
@@ -418,6 +496,21 @@ CREATE TABLE IF NOT EXISTS access_move_stats (
 );"""
 
 _ACCESS_TABLES = ("access_log", "access_stats", "access_log_archive")
+
+# Two parts of one archive day meet on a second roll-up or a move: the counts
+# add, the average is weighted by count, and the query lists join. A list
+# that is not JSON counts as no list, so it never stops a store from opening.
+_ARCHIVE_DAY_JOIN = (
+    "ON CONFLICT(item_type, item_id, date) DO UPDATE SET "
+    "avg_score = (avg_score * access_count + excluded.avg_score * "
+    "excluded.access_count) / MAX(1, access_count + excluded.access_count), "
+    "access_count = access_count + excluded.access_count, "
+    "queries = (SELECT JSON_GROUP_ARRAY(DISTINCT value) FROM ("
+    "SELECT value FROM JSON_EACH(CASE WHEN JSON_VALID(access_log_archive.queries) "
+    "THEN access_log_archive.queries ELSE '[]' END) UNION ALL "
+    "SELECT value FROM JSON_EACH(CASE WHEN JSON_VALID(excluded.queries) "
+    "THEN excluded.queries ELSE '[]' END)))"
+)
 _STATS_COUNTS = ("access_count", "explicit_count", "weighted_count")
 _TIER_RANK = {"raw": 0, "clustered": 1, "summarized": 2, "promoted": 3, "knowledge": 4}
 
@@ -434,6 +527,13 @@ def _decay_from(last_accessed: str, half_life_days: float = 30.0) -> float:
         return min(1.0, 2.0 ** (-days_since / half_life_days))
     except (ValueError, TypeError, ZeroDivisionError, AttributeError):
         return 1.0
+
+
+def _inode(path: Path) -> int | None:
+    try:
+        return os.stat(path).st_ino
+    except OSError:
+        return None
 
 
 @contextlib.contextmanager
@@ -489,11 +589,16 @@ def _access_conn(index_path: Path | str, *, locked: bool = False) -> sqlite3.Con
                 if not path.exists():
                     _create_access_db(path)
     conn = sqlite3.connect(str(path), timeout=5.0)
-    conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.row_factory = sqlite3.Row
-    conn.executescript(_ACCESS_SCHEMA_SQL)
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(_ACCESS_SCHEMA_SQL)
+    except BaseException:
+        # A damaged file raises here. Windows does not rename a folder while a file in it is open.
+        conn.close()
+        raise
     return conn
 
 
@@ -566,7 +671,8 @@ CREATE TABLE IF NOT EXISTS query_tail_cursors (
     suppresses_base INTEGER NOT NULL DEFAULT 0,
     latest_projected_timestamp TEXT NOT NULL DEFAULT '',
     last_attempt_at TEXT NOT NULL,
-    last_success_at TEXT NOT NULL
+    last_success_at TEXT NOT NULL,
+    turn_numbers_proven INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -911,10 +1017,8 @@ LOAD_BUSY_TIMEOUT_S = 2.0
 QUARANTINE_LOCK_STALE_S = 60.0
 
 
-def _schema_reads_alone(db_path: Path) -> bool:
-    """Whether SQLite reads db_path's main file on its own: read-only and immutable, so nothing beside it is opened
-    or written (a plain mode=ro open creates a -shm). It reads the main file only, not the WAL: a store whose main
-    file reads is never named as the unreadable one."""
+def _main_file_reads(db_path: Path) -> bool:
+    """Whether the main file reads by itself: read-only and immutable, so nothing beside it is opened or written."""
     try:
         conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
     except sqlite3.Error:
@@ -926,6 +1030,56 @@ def _schema_reads_alone(db_path: Path) -> bool:
         return False
     finally:
         conn.close()
+
+
+def _schema_reads_alone(db_path: Path) -> bool:
+    """Whether SQLite reads the store at db_path: the main file by itself, or else together with its -wal.
+
+    False is the only answer that lets a load move the store aside, so it is given for damage and for nothing else.
+    While the -wal is copied into the main file, by another process or by one that was stopped, the main file alone is
+    malformed and the store is whole. The second look is read-only (mode=ro): it does not copy the -wal back and does
+    not remove it. It may create the -shm file. It checks the whole store, so it takes longer on a large one.
+    True therefore also means that the store could not be checked; it never means the store was checked healthy.
+    """
+    if _main_file_reads(db_path):
+        return True
+    try:
+        log_size = db_path.with_name(f"{db_path.name}-wal").stat().st_size
+    except FileNotFoundError:
+        log_size = 0
+    if not log_size:
+        # No log to read with. A copy by another process may have ended since the look above, so look once more.
+        return _main_file_reads(db_path)
+    conn = None
+    try:
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0)
+        # The schema alone is not enough here: with a log that was cut short it can read while other pages do not, or a
+        # table while its index lacks a row, and the plain open that follows a True would then remove the log.
+        # In SQLite 3.44 the check of a full-text table wants to write, and on this read-only connection it says so in a
+        # row of its own. That is no damage, and it may stand before a row that is, so every row is read.
+        rows = [row[0] for row in conn.execute("PRAGMA integrity_check")]
+        return all(_no_sign_of_damage(row) for row in rows)
+    except sqlite3.OperationalError:
+        # A lock, no room, or a folder where the -shm cannot be made: no sign of damage. The caller's own open names it.
+        return True
+    except sqlite3.DatabaseError as exc:
+        # The same words may come as an error instead of a row ("unable to validate ...: database is locked").
+        return _no_sign_of_damage(str(exc))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _no_sign_of_damage(text: str) -> bool:
+    """Whether one answer of the check shows no damage: "ok", or a check that could not be made (never "healthy").
+
+    SQLite says "unable to validate ...: <reason>" when it could not check a full-text table. The reason may be a lock,
+    no memory, or a read-only connection; only a reason that names damage (malformed, corrupt) counts as damage.
+    """
+    if text == "ok" or text.endswith("attempt to write a readonly database"):
+        return True
+    lowered = text.lower()
+    return lowered.startswith("unable to validate") and "malformed" not in lowered and "corrupt" not in lowered
 
 
 def _busy_seconds(deadline: float | None, default: float) -> float:
@@ -1075,6 +1229,8 @@ class RecallDB:
 
     # This connection's data_version when it opened (None until it has); see data_version().
     data_version_at_open: int | None = None
+    # The inode of the file this connection opened (None if unknown); see _open_with_race_retry.
+    inode_at_open: int | None = None
     first_chunk_row_at_open: int | None = None
 
     def __init__(self, db_path: Path | str, deadline: float | None = None):
@@ -1164,11 +1320,7 @@ class RecallDB:
         for r in archive:
             acc.execute(
                 "INSERT INTO access_log_archive (item_type, item_id, date, access_count, "
-                "avg_score, queries) VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(item_type, item_id, date) DO UPDATE SET "
-                "avg_score = (avg_score * access_count + excluded.avg_score * "
-                "excluded.access_count) / MAX(1, access_count + excluded.access_count), "
-                "access_count = access_count + excluded.access_count",
+                "avg_score, queries) VALUES (?, ?, ?, ?, ?, ?) " + _ARCHIVE_DAY_JOIN,
                 (r["item_type"], r["item_id"], r["date"], r["access_count"],
                  r["avg_score"], r["queries"]),
             )
@@ -1386,10 +1538,16 @@ class RecallDB:
             with open(lock_path, "a+") as lock_file:
                 lock_exclusive(lock_file)
                 try:
+                    before = _inode(self._path)
                     self._conn = self._connect()
                     # Read before anything else on this connection: a commit by another connection after
                     # this point moves data_version(), so a reader that keeps this value sees it.
                     self.data_version_at_open = self.data_version()
+                    # The file this connection opened, looked at before and after the connect: if a file was
+                    # put under the name between the two, which one it holds is unknown, and None never
+                    # matches a later stat, so a reader keeping it treats the file as replaced.
+                    after = _inode(self._path)
+                    self.inode_at_open = after if before == after else None
                     self._ensure_schema()
                     self.first_chunk_row_at_open = self.first_chunk_row()
                     return
@@ -1493,6 +1651,13 @@ class RecallDB:
             self._conn.execute(
                 "ALTER TABLE query_tail_cursors "
                 "ADD COLUMN observed_prefix_sha256 TEXT NOT NULL DEFAULT ''"
+            )
+        # 0 on every cursor written before turn numbers counted from a split turn's first part, and on any row
+        # an older release writes, since its INSERT OR REPLACE leaves the column out.
+        if "turn_numbers_proven" not in query_tail_cursor_columns:
+            self._conn.execute(
+                "ALTER TABLE query_tail_cursors "
+                "ADD COLUMN turn_numbers_proven INTEGER NOT NULL DEFAULT 0"
             )
         self._migrate_chunks_table()
         # session_overview's GROUP BY session_id aggregates timestamp,
@@ -2156,7 +2321,8 @@ class RecallDB:
         row = self._conn.execute(
             "SELECT byte_offset, byte_length, turn_index, timestamp, transcript_path "
             "FROM chunks WHERE session_id = ? AND turn_index >= 0 "
-            "AND byte_offset >= 0 ORDER BY byte_offset DESC LIMIT 1",
+            # Every part of a split turn shares its byte_offset; the start is the first part.
+            "AND byte_offset >= 0 ORDER BY byte_offset DESC, turn_index ASC LIMIT 1",
             (session_id,),
         ).fetchone()
         if row is None:
@@ -2217,9 +2383,30 @@ class RecallDB:
         rewind_offset: int,
         chunks: list[TranscriptChunk],
         cursor: dict,
+        retire_other_generations: bool = False,
+        retire_source_keys: tuple[str, ...] = (),
     ) -> None:
-        """Atomically replace one reparsed tail and advance its cursor."""
+        """Atomically replace one reparsed tail and advance its cursor.
+
+        ``retire_other_generations`` also takes away the session's rows and cursors under every other source key,
+        in the same transaction, so a replaced source never leaves a moment with neither generation searchable.
+        ``retire_source_keys`` does the same for the named keys only.
+        """
         with self._conn:
+            for old_key in retire_source_keys:
+                if old_key == source_key:
+                    continue
+                self._conn.execute("DELETE FROM query_tail_chunks WHERE source_key = ?", (old_key,))
+                self._conn.execute("DELETE FROM query_tail_cursors WHERE source_key = ?", (old_key,))
+            if retire_other_generations:
+                self._conn.execute(
+                    "DELETE FROM query_tail_chunks WHERE session_id = ? AND source_key != ?",
+                    (session_id, source_key),
+                )
+                self._conn.execute(
+                    "DELETE FROM query_tail_cursors WHERE session_id = ? AND source_key != ?",
+                    (session_id, source_key),
+                )
             self._conn.execute(
                 "DELETE FROM query_tail_chunks "
                 "WHERE source_key = ? AND byte_offset >= ?",
@@ -2256,7 +2443,8 @@ class RecallDB:
                 " rewind_offset, rewind_turn_index, source_size, source_mtime_ns, "
                 " observed_prefix_sha256, "
                 " suppresses_base, latest_projected_timestamp, last_attempt_at, "
-                " last_success_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " last_success_at, turn_numbers_proven) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     source_key,
                     session_id,
@@ -2271,6 +2459,7 @@ class RecallDB:
                     cursor.get("latest_projected_timestamp", ""),
                     cursor["last_attempt_at"],
                     cursor["last_success_at"],
+                    int(cursor.get("turn_numbers_proven", False)),
                 ),
             )
 
@@ -3559,19 +3748,18 @@ class RecallDB:
         Streams rows in timestamp-descending order to match the ordering
         used by TranscriptIndex (sorted newest-first).  This ensures the
         hash is identical to the old _materialize_all_chunks() path.
+        A store kept oldest first is read in rowid ranges instead, for the
+        same digest (see ``_chunks_newest_first``).
         """
-        import hashlib
-        h = hashlib.sha256()
-        cursor = self._conn.execute(
+        try:
+            return _chunk_content_digest(_chunks_newest_first(self._conn))
+        except _ReadByQuery:
+            pass
+        # From nothing: whatever the ranges fed before a break is dropped with their hash object.
+        return _chunk_content_digest(self._conn.execute(
             "SELECT id, user_text, assistant_text, tool_content "
             "FROM chunks ORDER BY timestamp DESC, rowid DESC"
-        )
-        for row in cursor:
-            h.update(
-                f"{row[0]}|{row[1] or ''}|{row[2] or ''}|{row[3] or ''}\n"
-                .encode()
-            )
-        return h.hexdigest()[:16]
+        ))
 
     def get_all_embeddings(self) -> dict[int, list[float]]:
         """Load ALL chunk embeddings into memory for embedding-only search.
@@ -3623,47 +3811,59 @@ class RecallDB:
         REPLACE made a new row each time: every vector was lost, and the delete it does fires no trigger,
         so the words of the old text stayed in the word index.)
         """
-        cur = self._conn.cursor()
-        for node in nodes:
-            cur.execute(
-                "INSERT INTO knowledge "
-                "(id, content, category, confidence, source_sessions, "
-                " created_at, updated_at, status, superseded_by, "
-                " contradiction_note, tags, "
-                " valid_from, valid_until, version, lineage_id, "
-                " source_turns, source_offsets) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET "
-                "embedding = CASE WHEN knowledge.content IS excluded.content THEN knowledge.embedding END, "
-                "content = excluded.content, category = excluded.category, "
-                "confidence = excluded.confidence, source_sessions = excluded.source_sessions, "
-                "created_at = excluded.created_at, updated_at = excluded.updated_at, "
-                "status = excluded.status, superseded_by = excluded.superseded_by, "
-                "contradiction_note = excluded.contradiction_note, tags = excluded.tags, "
-                "valid_from = excluded.valid_from, valid_until = excluded.valid_until, "
-                "version = excluded.version, lineage_id = excluded.lineage_id, "
-                "source_turns = excluded.source_turns, source_offsets = excluded.source_offsets",
-                (
-                    node["id"],
-                    node["content"],
-                    node.get("category", ""),
-                    node.get("confidence", 0.5),
-                    json.dumps(node.get("source_sessions", [])),
-                    node.get("created_at", ""),
-                    node.get("updated_at", ""),
-                    node.get("status", "active"),
-                    node.get("superseded_by", ""),
-                    node.get("contradiction_note", ""),
-                    json.dumps(node.get("tags", [])),
-                    node.get("valid_from"),
-                    node.get("valid_until"),
-                    node.get("version", 1),
-                    node.get("lineage_id", ""),
-                    json.dumps(node.get("source_turns", [])),
-                    json.dumps(node.get("source_offsets", [])),
-                ),
-            )
+        # Python 3.11 keeps the file open after a refused write until its cursor is closed; Windows cannot delete it then.
+        with contextlib.closing(self._conn.cursor()) as cur:
+            for node in nodes:
+                cur.execute(
+                    "INSERT INTO knowledge "
+                    "(id, content, category, confidence, source_sessions, "
+                    " created_at, updated_at, status, superseded_by, "
+                    " contradiction_note, tags, "
+                    " valid_from, valid_until, version, lineage_id, "
+                    " source_turns, source_offsets) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    "embedding = CASE WHEN knowledge.content IS excluded.content THEN knowledge.embedding END, "
+                    "content = excluded.content, category = excluded.category, "
+                    "confidence = excluded.confidence, source_sessions = excluded.source_sessions, "
+                    "created_at = excluded.created_at, updated_at = excluded.updated_at, "
+                    "status = excluded.status, superseded_by = excluded.superseded_by, "
+                    "contradiction_note = excluded.contradiction_note, tags = excluded.tags, "
+                    "valid_from = excluded.valid_from, valid_until = excluded.valid_until, "
+                    "version = excluded.version, lineage_id = excluded.lineage_id, "
+                    "source_turns = excluded.source_turns, source_offsets = excluded.source_offsets",
+                    (
+                        node["id"],
+                        node["content"],
+                        node.get("category", ""),
+                        node.get("confidence", 0.5),
+                        json.dumps(node.get("source_sessions", [])),
+                        node.get("created_at", ""),
+                        node.get("updated_at", ""),
+                        node.get("status", "active"),
+                        node.get("superseded_by", ""),
+                        node.get("contradiction_note", ""),
+                        json.dumps(node.get("tags", [])),
+                        node.get("valid_from"),
+                        node.get("valid_until"),
+                        node.get("version", 1),
+                        node.get("lineage_id", ""),
+                        json.dumps(node.get("source_turns", [])),
+                        json.dumps(node.get("source_offsets", [])),
+                    ),
+                )
         self._conn.commit()
+
+    @contextlib.contextmanager
+    def write_lock(self):
+        """Hold the store's write lock from the first read to the write, so what was read is still true when written."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
 
     def upsert_knowledge_node(self, node: dict) -> None:
         """Insert a single knowledge node, or update it in place."""
@@ -5293,23 +5493,23 @@ class RecallDB:
         if count == 0:
             return 0
 
-        # Roll up into daily aggregates
-        self._access.execute(
-            "INSERT OR REPLACE INTO access_log_archive "
-            "(item_type, item_id, date, access_count, avg_score, queries) "
-            "SELECT item_type, item_id, DATE(created_at), COUNT(*), "
-            "       AVG(score), JSON_GROUP_ARRAY(DISTINCT query) "
-            "FROM access_log "
-            "WHERE DATE(created_at) < ? "
-            "GROUP BY item_type, item_id, DATE(created_at)",
-            (cutoff,),
-        )
-        # Delete compacted entries
-        self._access.execute(
-            "DELETE FROM access_log WHERE DATE(created_at) < ?",
-            (cutoff,),
-        )
-        self._access.commit()
+        # Roll up into daily aggregates, added to any earlier roll-up of the
+        # same day, and delete the rolled-up entries in the same transaction
+        with self._access:
+            self._access.execute(
+                "INSERT INTO access_log_archive "
+                "(item_type, item_id, date, access_count, avg_score, queries) "
+                "SELECT item_type, item_id, DATE(created_at), COUNT(*), "
+                "       AVG(score), JSON_GROUP_ARRAY(DISTINCT query) "
+                "FROM access_log "
+                "WHERE DATE(created_at) < ? "
+                "GROUP BY item_type, item_id, DATE(created_at) " + _ARCHIVE_DAY_JOIN,
+                (cutoff,),
+            )
+            self._access.execute(
+                "DELETE FROM access_log WHERE DATE(created_at) < ?",
+                (cutoff,),
+            )
         return count
 
     def decay_distribution(self) -> dict[str, int]:

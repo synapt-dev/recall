@@ -4,7 +4,489 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-26
+
+After the update, restart your agents: a recall from before it that is still running can
+lose a journal entry or a saved fact. If an earlier build said `ERROR` beside a transcript,
+or a Codex session lacks turns, run `synapt recall build --full` once. `synapt recall hidden`
+lists facts an earlier build hid although their words differ. If you ran `synapt recall
+redact` before, stop your agents and run the same
+command again with `--clean-file`.
+
 ### Fixed
+- **A proxy password no longer reaches recall's log, screen or answers when a model call, a model download or an
+  index load fails.** With HTTPS_PROXY set to an address whose password holds a '#', '/' or '?', or a ':' where the
+  '@' belongs, the HTTP library puts part or all of the address into its error, and recall passed that text on: into
+  the log and onto the screen when consolidation could not reach its model, into the recall_consolidate answer, into
+  the prompt consolidation sends the model when it asks again, into the log when a llama.cpp model download failed,
+  into the reason `recall build` prints when embeddings are unavailable or their background build fails, and into
+  the error a search meets when the index cannot be read. Each of these now names the kind of error (such as
+  `InvalidURL`) with one fixed sentence on what to check. A missing module's message, an error SQLite reports
+  (such as "database or disk is full") and recall's own messages are still shown whole, but the one SQLite error
+  that quotes a stored text is cut before the quote; an embedding child's reply that is not recall's own line is
+  left out. Still open: enrichment, clustering and three other consolidation steps log whatever their model backend
+  raised; a llama.cpp download error is now safe there, but another backend that puts an address into its errors would
+  still reach those lines. sentence-transformers itself still logs a line holding the address ("Could not resolve the
+  revision of ..."); and some commands and tool replies, `recall build` among
+  them, can still show the start of a damaged stored text when they stop on it or could not finish.
+  **A store that already has this fault:** if your proxy setting holds such a password, an earlier run could have
+  written the password, or the part of it before that sign, wherever a failed model call or index load was
+  reported: the terminal where you ran recall; the log your MCP host keeps of the recall server's output;
+  `.synapt/dashboard.log`, if you started the dashboard in the background; your agent's chat transcript, which holds
+  the recall_consolidate answer and search replies; and recall's own copy of that transcript under `.synapt/recall`
+  and its search index, which a later search can return. One more place lies outside this machine: the text went
+  into the prompt of consolidation's second try, so where that model does not run on this machine the text left it,
+  and whoever hosts the model may hold it. This change stops new copies; it removes none of these.
+  The sure step is to change the proxy's password. A new password with the same signs fails the same way again: '#',
+  '/' and '?' break the address as they are. They can stay when written in percent form: `%23`, `%2F`, `%3F`, and
+  the percent sign itself as `%25` (a bare '%' changes the password with no error). A ':' or an '@' inside the
+  password parses as it is; the ':' that breaks the address is one typed in the place of the '@'.
+- **A reminders file that cannot be read is no longer taken as empty and saved over.** When
+  `reminders.json` was not JSON (an editor dropped a bracket), was JSON but not a list, or
+  held a byte that is not UTF-8, `remind --list` said "No reminders." and the next
+  `remind <text>` wrote a list of one over it, with no word. Now a read (`--list`,
+  `--pending`, the session start, `recall_remind`) says the file cannot be read and changes
+  nothing; the session start says it in one line and still starts. An add first copies the
+  file beside itself as `reminders.json.damaged-<time>`, with its mode and never over an
+  earlier copy, then saves the new reminder and says where the copy is; if no copy can be
+  made, the reminder is not saved. For scripts: when the file cannot be read, `--list` and
+  `--clear` now end with exit code 1, and so does an add that saved nothing; `--pending` and
+  the session start still end with 0. An entry that is not a reminder, or has a wrong kind of
+  value in one of its fields, and a key this version does not know, now go back into the file
+  as they were (they used to be dropped by the next save; an entry that was no object at all
+  stopped every reminder command, and one with a count written as text stopped `--list` and
+  `--pending` and hid every reminder from the session start); `--list` says how many there
+  are. `import --merge` keeps an unreadable reminders file the same way,
+  and names an archive's reminders file it cannot read instead of passing over it (one that
+  was not UTF-8 failed the import). `--clear <id>` with an id nobody has says so and how many
+  stand, and writes nothing. `recall redact` names the kept copies. A file that was already
+  written over before this change cannot be brought back.
+- **On Windows, a search that runs while a build makes its new index live no longer fails.**
+  A sharded store names its live index in a small pointer file, and the build swaps that file
+  in one step. On Windows the swap holds the file for a moment, and a search that read it in
+  that moment failed with "Permission denied". A search now tries again for up to 1.11
+  seconds over 10 tries, as the build already did on its side, and goes on with what it
+  reads. A pointer that still cannot be read is said in one sentence that names the file and
+  what to do, at the prompt with exit code 1 and no traceback, and in the reply of the MCP
+  server; it is never taken for an empty store. Linux and macOS do not wait: a refused read
+  there is a real permission problem and is said at once. A build stopped for memory while
+  the pointer cannot be read now says it cannot tell whether the new index went live, instead
+  of ending in a traceback, and keeps its new copy, which the next build removes if it was
+  not made live.
+- **Search no longer hides a saved fact because a fact already printed is worded much
+  like it.** The step that skips near-duplicate results compared whole printed blocks,
+  heading and date line included, so `recall_search` printed "feeds the cat two cups" and
+  left out "feeds the cat three cups", with no line saying so; the newer value saved second
+  was the one hidden. Now two saved facts that do not say the same words both print while
+  the answer still has room for facts, and a fact
+  saved twice in the same words (the test the build merges by, in its entry below) and the
+  same standing (the same status and `valid_until`) prints once, with a line
+  `[Also saved as #<id> in the same words; not shown]`; with history asked for, a retracted
+  fact and today's fact in the same words both print, each under its own heading. Pieces of talk are folded as before,
+  with the same thresholds. In a store that reads as code, the cap on facts in an answer is
+  two to five by the kind of question asked (about time, an error, a decision and so on), and
+  some kinds have none; in a store of mixed talk the cap is at least five, and a store of
+  personal talk shows facts only for the kinds that have a cap. A fact the old step would
+  have skipped, met before the cap is full, is printed beside it without taking a place, so
+  the facts that filled the cap before still fill it; once the cap is full, a lower fact is
+  left out with no line, as before. Such a
+  fact does spend tokens, so near the token limit a later result can fall out. Not covered: the check that warns
+  of a contradiction between facts found together still looks only at pairs that share
+  few words, so it says nothing for these pairs.
+- **A proxy password no longer reaches recall's log when the embedding model cannot load.**
+  With HTTPS_PROXY set to an address such as `http://user:pass#word@proxy.example:8080` (a
+  '#', '/' or '?' in the password, a bad port, or a ':' where the '@' belongs), the model
+  load fails with an error that holds part or all of the address, and recall wrote that text
+  into its log at every search, including the server's log through the embed child. Now the
+  log and the error a search meets name the kind of error only (such as `InvalidURL`), with
+  one sentence on what to check, and still say that semantic search is off for how long while
+  keyword search goes on. The line on a reranker that did not load (only with
+  SYNAPT_RERANKER set) names the kind as well. A search that fails as a whole ("Search failed: ...") shows the
+  text only of store faults and recall's own lines; any other error shows its kind. On the
+  command line, sentence-transformers itself still logs a line holding the address.
+- **Recall run in a git worktree beside its main folder uses the main folder's store, not one
+  it happens to find above.** A worktree made beside its main folder (`projects/repo-feat`
+  next to `projects/repo`) never passes the main folder on the way up, so recall looked on
+  to the home folder, or to the top of the disk outside it, and used the first `.synapt`
+  store it met: one in a shared projects folder, or one left at the temp folder's root. It
+  now looks no further than the workspace the worktree lies in, or the worktree itself, and
+  with no store there uses the main folder's, as a worktree inside its main folder always
+  did. `GRIPSPACE_ROOT`, `SYNAPT_RECALL_ROOT` and the saved root marker are read as before.
+  Transcripts and journal entries written from such a worktree before stay where they are, in
+  `.synapt/recall/worktrees/<worktree folder name>/` in the store above, and facts it saved
+  stay in that store's `knowledge.jsonl`; recall run in
+  the worktree no longer sees them; nothing is moved or deleted. That folder is filed by
+  name only, so in a shared folder it can as well hold the entries of another project's
+  worktree of the same name. When a store above holds a folder of this worktree's name,
+  recall says so on stderr, once in each process (each command, or a server once while it
+  runs), and says that the entries there are this worktree's only
+  if recall was run here before.
+- **A server building vectors starts a second embedding helper only when free memory reads
+  enough for it.** When a store needed vectors, the server started a helper of the build's
+  own, at a lower priority, beside the one searches use, whatever the memory: on a laptop,
+  a second model's worth of memory right after one search. Now the build takes its own
+  helper only when at least 2 GB read as free (4 GB when the search's helper is not loaded
+  yet, as when the build starts with the store opening); else, or when the memory cannot be
+  read, it builds with the search's helper, and a search may wait for the batch in flight.
+  While it holds its own, it reads again every 15 seconds and gives it back, once, if memory
+  runs short, losing nothing it has built. The first `recall_search` reply during
+  such a build says so in one line, with the free memory it read; on a Mac that reports memory
+  pressure the line says 0.0 GB, whatever is free. 2 GB is a chosen number, not a measured one;
+  `RECALL_EMBED_SECOND_HELPER_MIN_MB` changes it, and `RECALL_EMBED_BUILD_NICE=0` still
+  means always share. Memory is read from `/proc/meminfo` and the container's memory
+  limit on Linux, `vm_stat` and the kernel's pressure level on a Mac, and
+  `GlobalMemoryStatusEx` on Windows. A running server keeps the helpers it has until it is
+  started again. Several servers still keep a search helper each, the first search still
+  loads one whatever the memory, and a resting helper still holds its memory for 600
+  seconds.
+- **A split store answers its first search after a rest much sooner; a store that was never
+  split sees no change.** Before the first search answers, the load reads the text of every
+  chunk to decide whether vectors need building. A store split into shards with
+  `synapt recall split`, once a build has written it again, keeps each shard oldest first
+  on disk, and that read walked it backwards, which with the disk cache empty is slow. It
+  now reads each shard in ranges in the order it lies on disk, for the same result, and on
+  made-up split stores with the cache empty the first search came much sooner. A
+  store that was never split, which is what the usual build makes, is read as before. A much
+  larger store was not measured.
+- **A large transcript replaced by a new file under the same name is indexed as the new text
+  alone.** When a file over the size limit is put in place of an older one, as a rename over
+  it does, the first part of the new file replaces the older file's rows in the same write, and
+  a new file with nothing to read (empty, one line with no end, a line too big or a broken first
+  line) still takes them away. The older file is found by its path, so two files of one session
+  in two places keep their own rows. A store in which a transcript was already replaced before
+  this change is not cleaned by it: the older file's text stays searchable there until that
+  transcript is replaced once more by one over the limit.
+- **A transcript written over again stays searchable until its new text is in.** When a
+  large transcript or the current session's file was rewritten, its old rows were taken
+  out of search first and the new text was read after. If another build held the lock,
+  the time ran out or the process was stopped in between, search found nothing of that
+  session until a later catch-up. Now the old rows stay until the first part of the new
+  text replaces them, in one write; until then search answers from the older text. A
+  rewritten file that gives nothing to read (empty, one line with no end, a line too big
+  or a broken first line) still loses its old rows, by a write of its own. When a large
+  transcript's catch-up meets a rewrite but finds the lock held, its freshness line now
+  says that none of the new text is indexed yet and that search still answers from the
+  earlier text.
+- **Consolidate no longer drops a new fact, or hides a saved one, because the words of one
+  stand inside the other.** "Deploy to staging in web-api v2.1" was dropped beside a saved
+  "do not deploy to staging in web-api v2.1", and the saved fact gained sources and
+  confidence from its own opposite; "use tabs only in Makefiles" hid "use tabs". Now, when
+  the model that reads your journal offers a new fact, it is dropped, and the saved one
+  given its sources and more confidence, only when the two say the same words in the same
+  order, by the rule in the build's entry below. If two saved facts come close, the one with
+  the same words is the match. Every other close pair stays, both in search. So a newer
+  "never deploy ..." no longer takes the place of an older "deploy ...": both stay until you
+  retract one. When the model instead names a saved fact that the new one backs, that fact
+  is given the sources and confidence and the new words are not kept, as before, with no
+  look at the words. A question and a statement in the same words are now one fact here,
+  as they already were in the clean-up at the end of the same run. With
+  `SYNAPT_USE_EXTRACT` on (it is off unless you set it), such a kept pair goes to the
+  conflict check, one model call each, when both facts record the journal entry they came
+  from; a pair where either does not is kept with no call. If the check finds a conflict,
+  both leave search and wait for your review. Your store is not gone back over: a fact
+  dropped before this was never written, one that was hidden stays hidden until consolidate
+  meets its words again, and credit given wrongly stays. `synapt recall hidden` does not
+  list such a fact; to bring one back now, save it again by its id with
+  `recall_save(node_id="<id>", content="<the fact>", restore=true)`.
+- **Consolidate no longer writes a new fact over a saved one that has other words.** A fact's
+  id comes from its first 300 characters, so a new fact that began like a long saved one took
+  its id and replaced it, words and sources. A short fact you had corrected in place was
+  written over too, when old notes said its first wording again. Now the new fact gets an id
+  of its own, and the saved one stays as it was. Ids already in your store do not change. A
+  fact already written over is not brought back: its old words are still a line in
+  `knowledge.jsonl`, but only until the next `synapt recall build` that finds new input
+  to read (one that says "Up to date" leaves the file as it is). `recall_correct` still makes
+  ids the old way; `recall_save` makes them from the whole text.
+- **A search keeps its answer when the source results cannot be counted.** When a search
+  matched a memory file (such as a Claude Code `memory/` folder), it needed tiktoken and its
+  o200k file to cut that part to size. Without tiktoken (a plain `pip install synapt`), or
+  when the file could not be fetched, `recall_search` failed and the transcript results went
+  with it; `recall_code` lost its code hits the same way. With no network the search could
+  wait without end. Now the source part is left out and one line says why: without tiktoken
+  it says to run `pip install "synapt[source-render]"`; when the fetch fails or is slow it
+  says how long ago, and when recall will try again by itself. The line names the kind of
+  error and not its text, since that text can hold a proxy address. A search waits at most 5
+  seconds for the first load. A failed load, or one still hanging, is tried again after 10
+  minutes, so a connection that died during the first fetch no longer needs a restart, and
+  the rest of the answer is as it would be with no memory files. A memory file that quotes a
+  special token such as `<|endoftext|>` no longer fails the search either. With a working
+  counter nothing changes.
+- **A retraction or a correction that stops halfway no longer loses what you said.**
+  A retraction (`recall_save` with `retract=true`) and a correction made with
+  `recall_contradict(action="correct", ...)` both write `knowledge.jsonl` and the index, and
+  they wrote the index first. If the
+  process stopped between the two (killed, out of memory), a
+  retracted fact came back into search after the next sync, and a correction could
+  leave the old fact superseded by a new fact that neither store held. Now the file is
+  written first, and the new fact is written before the old one is marked, so a sync
+  finishes what was started. A correction stopped after the new fact and before the
+  old one is marked leaves both facts active; nothing is lost. When the index cannot
+  be written (another process holds it, or the disk is full), the reply now says the
+  change is in `knowledge.jsonl` and that search can show the old state until the
+  next sync, instead of saying the save failed. A retracted fact that came back before this
+  update stays in search; retract it again with `recall_save(node_id="<id>", retract=true)`.
+- **Confirming a queued contradiction that stops halfway no longer drops the change.**
+  The entry was marked confirmed before the correction was written, so a stop left the old
+  fact standing and the entry never asked again. The new fact is written first now, with an id
+  made from the entry, and the entry is marked last: confirming again finishes the change with
+  one new fact. If the index refuses the write, the reply says so and the entry stays pending.
+  A correction stopped the same way and corrected again with the same words now finishes
+  with that one new fact too, instead of leaving a second one beside it.
+  Dismissing an entry whose confirm stopped halfway now says the change is already written
+  and changes nothing, unless the new fact has been retracted since; then the dismiss goes
+  through and the old fact stays, and confirming it instead changes nothing and says so.
+  A confirmed claim that names no saved fact is now written to
+  `knowledge.jsonl` too, so it is no longer lost when the index is lost and built again.
+  An entry that a stop before this update left confirmed with the old fact standing is not
+  asked again; make the change by hand with
+  `recall_contradict(action="correct", old_node_id="<id>", new_content="<the new fact>")`.
+- **Answering a contested pair that stops halfway no longer leaves a fact the person took down
+  standing, or one they kept hidden.** The answer now goes to `knowledge.jsonl` before the index,
+  the fact that stays before the one taken down, and answering again after a stop, the same way
+  or another, finishes it with nothing written twice; a refused index leaves the entry pending.
+- **On Windows with Python 3.11, an import that stops at a saved fact the index cannot hold
+  gives the real error.** It said that a file was being used by another process, since the
+  index it was building was still open when its folder was cleared away. The import still
+  stops there, and the saved facts stay as they were.
+- **The catch-up a session start sets off reads each waiting transcript once, not once
+  for each transcript folder.** On a project with several folders it ran far longer than
+  needed: each folder's journal run read again every session that had given no journal
+  entry, since there was nothing in it worth one, so with four folders such a session was
+  read whole four times at every start. Now every
+  folder is copied first and the journal runs once over all of them.
+- **On Windows with Python 3.13, the journal leaves other projects' files out again.** The
+  journal lists the files a session changed and skips those outside the project. From
+  Python 3.13 on, Windows no longer calls a path absolute when it has a leading slash and
+  no drive letter, such as `/c/Users/me/x.py` from Git Bash, so such a file of another
+  project was listed. Entries already written are not changed. A file of the project itself
+  is now listed too when its path is written `/c/...`, `/c:/...` or with a small drive letter.
+- **The build no longer hides a saved fact because another one looks like it.** It
+  merged two facts when their keywords or their meaning were close enough, and hid the
+  older one. Keywords drop numbers, short words and "not", so "client 14" and "client 27",
+  "owned by Alice" and "owned by Robert", "Team A" and "Team B", "dark mode is on" and
+  "off", or "use X" and "do not use X" counted as one fact, and one of each pair left
+  search without a word. Now a fact is hidden by itself only when both say the same words
+  in the same order; case, the marks . , ; : ! ? at the end of a word, quote marks (but
+  not the ' and " of 5' and 5") and a small-letter "the", "a" or "an" do not count. Close
+  keywords or a close meaning now only find look-alikes: the build says how many pairs it
+  found, shows the first five and leaves both in search, so near-doubles stay until somebody
+  merges them. To find facts an earlier build hid this way, run
+  `synapt recall hidden`; `synapt recall hidden --restore <id>` brings one back. The build
+  says in one line when there are any. The clean-up at the end of `synapt recall
+  consolidate` follows the same rule; so does the check it makes on each new fact, which
+  has an entry of its own above.
+- **Turn numbers stay right while a long session is indexed live.** A long reply is
+  stored in several parts, each with a turn number of its own. When the live refresh
+  read such a turn again, it counted from its last part, so every turn after it got a
+  number too high, and more so with each long reply. A turn number shown during the
+  session could then open another turn, or none, after the next full build. The refresh
+  now counts from the turn's first part. A session indexed live by an older version is
+  read again from its start the next time it is refreshed, if the transcript is no longer
+  than 2 MiB and that refresh still has time left when it begins; the read is kept even
+  when it runs past the refresh's time limit. Nothing is cleared first, and search finds
+  what it found before at every step. A longer one goes on from where it was and keeps its
+  numbers until the next full build mends them, and a transcript too long for the full
+  build as well keeps them. A turn number shown before the upgrade may name another turn
+  after it.
+- **Old search history keeps every search of a day.** Searches older than 90 days are
+  rolled up into one line per result per day. When a day was rolled up a second time
+  (a search of that day recorded late, as an older version can), the second roll-up
+  replaced the first: the count fell to the late searches alone and the earlier queries
+  were gone. Moving history out of an older store kept the count but dropped the queries
+  it brought. Both now add the counts, weight the average score by them, and keep each
+  query of the day once. A roll-up that is stopped partway leaves the log as it was.
+  History already lost this way does not come back.
+- **A store SQLite could not check is no longer moved aside as damaged.** When the check of a
+  full-text table said "unable to validate ...: database is locked" (or out of memory), as a row
+  or as an error, a load took the whole store for damaged and moved it aside. Now an "unable
+  to validate" answer counts as damage only when its reason names damage (malformed, corrupt);
+  a store that could not be checked stays where it is. This is for the "unable to validate"
+  answer only.
+- **A running assistant sees an import right away.** After `synapt recall import`, an
+  assistant that was already running kept searching the old index for up to five minutes,
+  so it could miss what was just imported, and a contradiction flagged in that time was
+  written to the old index, which the import had moved aside, and lost. Recall now notices
+  that the index it holds was replaced and opens the new one on the next call. A store
+  that only grew still waits as before, and so does one whose file is only gone for a
+  moment while an import puts the new one in place. Restarting your agent after an import is still the
+  surest way, and an assistant from before this update still needs it.
+- **`synapt recall pack repair` mends a damaged transcript pack index.** Without `--write` it
+  only reads and reports. With `--write` it holds the index lock for the whole run, sets
+  the old index aside under a new name it prints, and renames a new index over it. A lost
+  row is made again only when whole, its session named by the loose transcript with the
+  same sha256 or by a remote the person names. While one packed session has no name,
+  nothing changes. It never writes the pack, deletes a transcript or touches a remote.
+  Seal and fetch now append to the index that is at its path once they hold the lock.
+  The repair reads the whole pack, going on past a session that was cut short, so a row
+  after it is made again too; a missing or empty pack index is said, and `--write` makes
+  every row again. A damaged line beside a session cut short stops the run with nothing
+  changed by default, since the line may be that session's row, and the message names the
+  step that goes on, as a line to copy: `synapt recall pack repair --drop-damaged --write`,
+  with the remote and `--index` you gave. Without `--write`, `--drop-damaged` changes nothing
+  and says how many lines it would drop and which bytes of the pack they may be the rows of.
+  With `--write` it sets the old index aside under a new name it prints, never deleted, drops
+  the lines and says the same again with where the old index lies. A packed session with no
+  name still stops the run, and the message says that is what is left. Afterwards
+  `synapt recall pack` packs again, once, a session whose loose transcript is still there and
+  whose row was dropped. On Windows `--write` is refused, so a stop there names no step. A
+  refused run leaves no new file in the folder. A seal running beside a
+  repair leaves one row for its session. When a whole row has no whole session of its
+  sha256 at its place in the pack (the pack cut before or inside it, missing, empty, or
+  bytes that hash to another sha256, or a raw or compressed length that is not the one
+  there), and its session is not made again in the same run, the repair names that
+  session, says where a whole copy is (its loose transcript, or the remote with a quoted
+  `gunzip -c` line that never writes over a file, for a session name a file can have) or
+  which folders and remote were looked at, names a loose file of
+  that session's name with another sha256 and whether its start holds the session, and
+  exits 1. `synapt recall pack --verify` says such a session in one line (`UNREADABLE` when
+  its bytes are cut short or damaged, `SHA_MISMATCH` or `LENGTH_MISMATCH` when they read
+  but are not the session of that row), checks the rest and exits 1;
+  `synapt recall pack fetch` refuses a damaged segment in its own words where it stopped
+  with a traceback. On Python 3.10 and 3.11
+  every pack verb now takes its options before, after or between its words: an option
+  before the remote, as in `synapt recall pack repair --write REMOTE`, left the remote
+  "unrecognized", and the same held for `synapt recall pack push` and `synapt recall pack fetch`.
+- **A damaged transcript pack index now says so in one line.** When a line of the pack
+  index could not be read, or lacked one of its five fields (session, sha256, offset and
+  the two lengths, each of its own type, the offset below 2**63), `synapt recall pack`, `synapt recall pack --verify`, `synapt recall pack push` and
+  `synapt recall pack fetch` stopped with a Python traceback. They now print the one sentence
+  that names the line and the file and points to `synapt recall pack repair`, and exit with
+  code 1. Nothing in the pack folder is changed.
+- **Tidying the journal no longer deletes a line it cannot read, and such a line no longer
+  stops reading the journal.** At every session start recall tidies `journal.jsonl`: when it
+  finds copies, it removes them and sorts the rest by time.
+  A line it could not read (cut short, not JSON, JSON
+  but no entry, or missing its time) was left out of the tidied file, so it was gone for
+  good. A line that was no UTF-8, JSON that was a list or a number, or an entry whose time
+  was not text, a text holding half of an emoji alone (recall writes one, as `\ud83d`,
+  when a focus or a done item was cut inside an emoji), or a list such as `done` holding
+  an item that is not text (`[5]`, `[null]`, an object) stopped the tidy or a reading of
+  the journal with an error: the
+  handoff at session start, `synapt recall build`, the enrichment, and an import of an
+  archive whose journal held a line that was no UTF-8. Two lines that read the same
+  counted as copies even when one held a field this version does not know or a value of
+  the wrong type, so one of them was removed. Now every reader in recall skips a line it
+  cannot read, the build and the enrichment included, and the tidy keeps it exactly as it
+  was, after the readable entries, in its own order. An import carries such a line over
+  byte for byte, and once however often it runs; channel files and dedup decisions are
+  merged the same way. Any other field of the
+  wrong type is read as empty (a text where a list belongs as a list of that text), and
+  an item of a list that is not text is dropped while the text items stay, so its entry
+  is no longer skipped, and every kept line is written back with its own bytes. A flag
+  (`auto`, `enriched`, `repair`) is true only when it is `true`: an entry whose `auto` was
+  the text `"false"`, a number, a list or an object counted as written by recall, so the
+  tidy removed it beside a manual entry of its session, and now it is read as false and
+  kept, by the enrichment too. Half of
+  an emoji alone is read as the replacement sign U+FFFD, as in a transcript, so its entry
+  is shown at session start and found by search; the line on disk keeps it.
+  Two lines are copies only when reading lost nothing that tells them apart.
+  A damaged line alone never makes the journal rewrite, tidying twice gives the same
+  file, and this holds on Windows too, where the journal is rewritten in place. A line or
+  an entry that an earlier tidy removed is gone, and nothing here brings it back. Not yet
+  covered: the session start does not say that it kept a line it could not read, and the
+  dashboard's memento pages read the journal on their own, so a JSON list there, or a
+  time that is a number, can still fail those pages.
+- **A stopped journal compaction no longer loses your journal.** Compaction rewrote
+  `journal.jsonl` in place, so a session-start hook or import that was killed partway
+  through left the journal cut short: the handoff and every checkpoint after the stop
+  were gone, with no error. Compaction now writes a second file and renames it over the
+  journal, so a stop leaves the old journal or the new one, never half. An entry written
+  while a compaction was running is kept too, and a journal that is a link stays a link.
+  An import that merges a journal now waits for a running compaction as well. On Windows
+  the journal is still rewritten in place, so a stop there can still cut it short. What a
+  stop cut off before this update does not come back.
+  Restart your agent after the update: a recall from before it that is still running
+  can write an entry to the old journal while a new one compacts, and that entry is lost.
+- **A save written after a cut last line is no longer lost.** recall keeps saved facts,
+  journal entries, corrections, direct messages, merged channel posts and build notes one
+  per line. When a full disk or a stopped writer left the last line cut short, the next
+  write joined that line, neither could be read back, and recall still said it had saved.
+  Each of these writes now takes the file's lock, ends a cut line first, then adds its
+  own line. A damaged line in the transcript pack index now stops with the file and line
+  named; the packed sessions are not touched.
+- **A downloaded embedding or reranker model can load without asking Hugging Face again.**
+  Recall meant to skip the network once a model was cached, but the switch it set was read
+  too late, so every load still checked the hub and, with no network, waited for it. A model
+  now loads from the cache when the cache holds its config files, its tokenizer config, a
+  weight file and a vocabulary file, and the hub's cache records which other files the repo
+  lacks. sentence-transformers 6.3.0 asks for those files, so the records are there; with an
+  older one, such as 5.2.3, they are not and the load is as before. A cache that lacks any of
+  these loads the old way, which downloads what is missing.
+- **A saved fact holding the wrong kind of value no longer stops the others.** If a line of
+  `knowledge.jsonl` was edited by hand or written by another program so that a field held
+  the wrong kind of value (a confidence that is a word, a date that is a number, a list of
+  objects where a list of words belongs), `synapt recall consolidate --show` failed, the
+  session start showed no saved facts at all, compact stopped (and with it the look-alike
+  pass of every build), `synapt recall import --merge` failed in either direction, and a
+  search that met that fact failed whole. Now such a line is treated like a line that
+  cannot be read: every rewrite keeps it as it is, nothing read from the file uses it, and
+  one warning names the file and the first line. When it is the newest line of its fact,
+  the whole fact is left out of what is read from the file (the listing, the session start,
+  compact, the import), and every rewrite keeps the fact's older lines as they are. Search
+  and `recall_quick` read the index, where a row written before the line went bad still
+  answers, through `build --full` too. Saving that fact again brings it back. A merge
+  import carries every line of a fact that such a line names, from both stores, as it is,
+  and its index holds what those lines show together, or nothing: a save made after the
+  bad line, in either store, is shown and found after the import. If the line's own
+  revision is of the wrong kind, recall cannot tell what is newer, and the fact stays out
+  until the line is mended by hand. A field that is missing, as in lines from older
+  releases, still reads as its default, and so does one that is null.
+- **`recall_save` refuses a confidence of "nan" or "inf", and one word given as tags.** A
+  confidence of "nan" or "inf" was saved as 1.00, fully sure, and "-inf" as 0.00; now the
+  save is refused with a plain message and nothing is written. Called from Python with one
+  word where a list belongs (`tags`, `source_sessions` or `source_turns`), the save split
+  the word into its letters; now it is refused and the message shows the list to give.
+  The tool's own door already refused one word there. A list holding an item that is no
+  word, such as a number, is refused too: from Python, earlier releases saved it as a
+  source, and such a fact is now left out of the listing until it is saved again. Saving it
+  again without naming the list keeps the words of the stored list and drops the rest.
+  `recall_sync_memory` now counts a file whose fact is refused as an error and names it.
+  Before, a refusal that ends "Nothing was saved" was counted as synced: a memory file over
+  the length limit was reported as synced and was not in the store. The next sync names
+  such a file; it is stored once it is short enough.
+- **A fact taken back while a damaged line hides it stays taken back.** When the newest line
+  of a fact holds the wrong kind of value, `recall_save` with `retract` and
+  `recall_contradict` with `forget` also write the retracted or archived fact into
+  `knowledge.jsonl`, after the damaged line. In the index alone it would have been active
+  again once that line was put right. If the damaged line's own revision is no number, the
+  answer says so and names the status to give the line when you put it right.
+- **One damaged line in the saved facts no longer stops saving.** A line of
+  `knowledge.jsonl` that was not UTF-8 made every save, list, update, compact and merge
+  import fail; a line that was not a fact was deleted the next time the file was
+  compacted or merged. Now such a line is passed over, recall warns once how many lines
+  it could not read, and a compact or a merge that rewrites the file keeps them as they were.
+  Importing the same archive twice adds its unreadable lines once. `synapt recall redact`
+  still stops with a Python error when the file holds a line that is not UTF-8.
+- **A fact saved while the saved facts are tidied is no longer lost.** Compact, the dedup
+  pass and a merge import rewrote `knowledge.jsonl` under a lock on another file, so a
+  save that landed between their read and their replace was dropped without a word. Now
+  each holds the lock a save takes, on the file itself, from its read to its replace, and
+  a save that waited writes to the new file. Restart your agent after the update: a recall
+  from before it that is still running can still lose a save this way.
+- **A line cut inside a letter no longer hides every correction.** Corrections and messages
+  from another workspace are saved with their letters as written; a save cut short inside a
+  letter of more than one byte made the whole file unreadable, new saves too. Now that line
+  alone is skipped, as other damaged lines are, and the bytes on disk are left as they were.
+- **A build brings back saved facts that the index lacks.** Facts are kept in
+  `knowledge.jsonl` and in the index. When the index was lost, moved aside or missed a
+  write, search did not find those facts, most builds did not put them back, and nothing
+  said so. Every build now compares the two, also in a store that holds only facts, writes
+  only the difference, and prints how many facts it brought in. A retracted or forgotten
+  fact stays hidden. A damaged line in the file is left out and counted, and the other
+  facts still come in.
+- **When a new save is close to an earlier note, the reply names that note, quotes its words
+  and says it may conflict; it says "already says this" only when the words are the same.** A
+  long rule with "does not run" for "runs" was called a copy, with the advice to save over the
+  old rule; with an embedding model, a rule with one number changed got no line at all. Now
+  the closest note that is not the same words is named as one that may conflict, with the
+  `recall_contradict` call that flags it; one note at most is named. With a model it is the
+  note closest in meaning, if it is close enough, and otherwise nothing is said. Without a
+  model it is the note that shares the most
+  words, if it shares 35% or more; otherwise the reply says that a rule changed in other
+  words is not found. Only notes of the same category, with a confidence of 0.4 or more, are
+  compared, as before. How many of the notes named truly conflict is not known. Rules saved
+  before this are not looked at again: one that was written over is gone after the next
+  `synapt recall build` that finds new input to read, and two that disagree both stay.
 - **A saved fact keeps its meaning-search vector when it is written again.** Each
   write used to replace the stored row, and with it the vector, so after a sync of
   knowledge, or a correction or merge that rewrites a fact, a search by meaning no longer
@@ -13,10 +495,20 @@ All notable changes to synapt are documented here.
   is the same, and is dropped when the text changes.
 - **A vector is stored only for the text it was made from.** When two saves of one fact
   crossed, the newer text could end up with the older text's vector.
-- Anthropic memory tool: in a later session, `delete`, `rename`, `str_replace`
-  and `insert` change the record the file was listed from. They used to leave
-  the earlier text in recall. An edit keeps the category, tags and confidence of
-  a fact that was saved another way.
+- **A whole index is no longer moved aside as corrupt.** SQLite keeps new pages in
+  `recall.db-wal` and copies them into `recall.db` later. If that copy was stopped halfway,
+  by a kill or a full disk, the next build or search read `recall.db` without its log,
+  called it corrupt, moved it aside and started with an empty index. The two files are now
+  read together before anything is moved. If you have files named `recall.db.corrupt-*`
+  from an earlier version, keep them: they can be a whole store.
+- Anthropic memory tool: in a later session, `delete`, `str_replace` and `insert`
+  change the record the file was listed from. They used to leave the earlier text
+  in recall. `rename` writes nothing to recall: the next session lists the file
+  under a name made from its words again. An edit keeps the category, tags and
+  confidence of a fact that was saved another way. What was cleared with an
+  earlier release, or deleted or edited in a later session than the one that
+  wrote it, is still listed after the update; delete the old text again, which
+  now hides it.
 - Anthropic memory tool: `create` at a path used before is saved as a file of its
   own. At the path of a deleted or renamed file the new text was lost when the
   session ended; at a path from an earlier session it replaced the earlier text.
@@ -40,6 +532,59 @@ All notable changes to synapt are documented here.
   archive, `synapt recall import --merge` kept only your turn wherever both had one of
   the same number. The turn that comes in now gets its whole session id as its name;
   yours keep theirs. Merge the archive again to get back what an earlier merge left out.
+- **One odd line in a transcript no longer costs the whole session.** A line that is not
+  an object, an empty text, or a byte that is not UTF-8 made recall leave out the
+  session, say `ERROR` once, and pass over the file from then on. Now only that line is
+  left out, for Claude Code and for Codex sessions. Half an emoji, as a program leaves
+  that cuts a text to length, stopped the build of every session; it no longer does. A
+  transcript that was copied but still fails while it is read is named by every build and
+  tried again; a Codex file like that used to count as read, with nothing said. If an
+  earlier build said `ERROR` beside a transcript, or a Codex session lacks turns, run
+  `synapt recall build --full` once.
+  Codex files whose lines end in CR LF are now read at the right place too.
+- **`synapt recall import --merge` keeps your search history and your earlier index.**
+  Your own recorded searches, their counts and your packed transcripts stay in use after
+  a merge. The earlier index is kept beside the new one as `index.before-import-<time>`,
+  and the import prints where it is and how large. Nothing removes it but you:
+  it holds your earlier memory in full, `synapt recall redact` does not change it, and
+  each merge keeps one more. Topic groups are made again by `synapt recall build`.
+  The archive's own search history and packed transcripts are not merged in; the import says so.
+- An open contradiction keeps its dates and its proposed fact in a merge, so it can be
+  resolved afterwards. When both sides have the same one, yours wins, and the archive's
+  fills only what yours leaves empty.
+- A saved fact that is in the archive's file of facts but not in its index comes along in a merge.
+- **`synapt recall redact` can take the old bytes out of the index file.** It took a value
+  out of the rows of the fact named by `--id`, out of the queue of contradictions and out of
+  the word index, and answered that nothing was left, while the
+  file itself could still hold it, for example in small letters. With `--clean-file` it then
+  rewrites the file and says whether the value is still in it. Stop your agents first: the
+  step gives up when another program uses the index, needs free space of two and a quarter
+  times the file and 32 MiB more (split between two disks when SQLite's temporary folder is
+  on another), and writes the whole file twice. Without the flag the
+  command now says that old bytes can stay. If you ran `synapt recall redact` before, run
+  the same command again with `--clean-file` added. It also names what it does not touch:
+  the transcript text in the index, journals, saved transcripts, channel messages,
+  compaction summaries, reminders, past searches in `access.db`, shards, the `recall.db`
+  that `synapt recall split` keeps (it says not to delete that file when recall still reads
+  your transcripts from it), a folder
+  left by a split that was stopped, any earlier store or index kept from an import, and
+  any store that a load set aside as damaged.
+- `synapt recall redact` says so when another program holds the index, where it ended in a
+  traceback.
+
+### Tests
+
+- **The four source rows that count real o200k tokens skip on a machine that cannot
+  fetch tiktoken's o200k_base file,** and say so, instead of failing every run there.
+  They ask tiktoken once per run and stop waiting after 20 seconds. Any other error
+  still fails them, and in CI (`CI=true`) the missing file fails them too.
+- **Six tests no longer leave files outside their own folders.** Two left a store
+  (`.synapt/recall/knowledge.jsonl`) at the root of the temp folder, where tests run later
+  under that folder could find it; one wrote a direct message from "a" to "b" under the
+  home folder's `.synapt/channels`; two took the build lock `recall-build.lock` in the home
+  folder's `.synapt`; one left a `build.lock` in the folder that all tests of a run share.
+  Files that earlier runs left there stay until they are removed by hand; nothing here
+  removes them.
 
 ## [0.31.0] - 2026-12-24
 

@@ -27,9 +27,11 @@ from __future__ import annotations
 import atexit
 import contextlib
 import functools
+import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -61,7 +63,8 @@ from synapt.recall.core import (
     project_data_dir,
     project_index_dir,
 )
-from synapt.recall.embeddings import get_embedding_provider
+from synapt._models._utils import STORE_HINT, KindOnlyError, error_kind_line, sqlite_error_text
+from synapt.recall.embeddings import EmbeddingUnavailable, get_embedding_provider
 from synapt.recall.hybrid import classify_query_intent, intent_search_params
 from synapt.recall.session_start import _pid_alive
 
@@ -81,23 +84,136 @@ def _cap_tokens(requested: int) -> int:
     return min(requested, limit)
 
 
-@functools.cache
+# How long a search waits for the source token counter (tiktoken's o200k
+# encoding) before it leaves the source part out. tiktoken's first load fetches
+# a file with no time limit of its own (a dead network held it for as long as
+# we watched), so the load runs in a daemon thread and only the search that
+# started it waits, this long at most. A later search uses it once ready.
+SOURCE_COUNTER_WAIT_S = 5.0
+# A failed counter load is remembered this long, then tried again, for the same
+# reason and the same bound as a failed embedding model load: without it every
+# search would make a network attempt. A load still running after this long
+# counts as lost, and the next search starts one new load.
+SOURCE_COUNTER_RETRY_S = 600.0
+_source_clock = time.monotonic  # a test seam
+_source_counter_lock = threading.Lock()
+_source_counter: Any = None
+_source_counter_load: threading.Thread | None = None  # the current load; only it writes a failure or its end
+_source_counter_load_began_at = 0.0
+_source_counter_failed_at: float | None = None
+_source_counter_failed_reason = ""
+
+
+class SourceCounterUnavailable(RuntimeError):
+    """The source token counter cannot be had now; the message is the line a search shows instead of the source part."""
+
+
+def _note_source_counter_failure(reason: str) -> None:
+    """Remember a failed load of the current load; the caller holds _source_counter_lock.
+
+    The reason is the error's type name or a fixed sentence, never its text: a proxy address that requests cannot
+    parse goes into its error whole, password and all.
+    """
+    global _source_counter_load, _source_counter_failed_at, _source_counter_failed_reason
+    _source_counter_failed_at = _source_clock()
+    _source_counter_failed_reason = reason
+    _source_counter_load = None
+    logging.getLogger(__name__).warning(
+        "source token counter did not load (%s); source results are off for %.0fs, transcript search continues",
+        _source_counter_failed_reason, SOURCE_COUNTER_RETRY_S)
+
+
+def _load_source_counter(tiktoken: Any) -> None:
+    global _source_counter, _source_counter_load
+    load = threading.current_thread()
+    try:
+        # Not tiktoken.get_encoding: it holds tiktoken's module lock across the fetch, so a load lost in the fetch
+        # would hold every later load back with it.
+        from tiktoken_ext import openai_public
+
+        encoding = tiktoken.Encoding(**openai_public.o200k_base())
+    except BaseException as exc:  # a panic in a Rust extension is no Exception; the load must mark its end
+        with _source_counter_lock:
+            if _source_counter_load is load:  # a lost load's failure leaves the newer load's state alone
+                _note_source_counter_failure(type(exc).__name__)
+        return
+    with _source_counter_lock:
+        _source_counter = encoding  # taken even from a lost load that comes back
+        if _source_counter_load is load:
+            _source_counter_load = None
+
+
 def _source_token_encoding() -> Any:
+    """Return the o200k encoding, or raise SourceCounterUnavailable within SOURCE_COUNTER_WAIT_S.
+
+    A load that raises, or whose thread cannot start, is remembered for SOURCE_COUNTER_RETRY_S: within that bound
+    this raises at once instead of loading again. A load running for less than that bound is not started twice, and
+    a search that finds one running does not wait; once older, it counts as lost and this starts one new load.
+    """
+    global _source_counter_load, _source_counter_load_began_at, _source_counter_failed_at
     try:
         import tiktoken
-    except ModuleNotFoundError as exc:
-        raise RuntimeError(
-            "source rendering requires synapt[source-render] for exact o200k token budgeting"
+    except ImportError as exc:
+        raise SourceCounterUnavailable(
+            "their token counter is not installed. To get them, run: pip install \"synapt[source-render]\""
         ) from exc
-    return tiktoken.get_encoding("o200k_base")
+    with _source_counter_lock:
+        if _source_counter is not None:
+            return _source_counter
+        now = _source_clock()
+        if _source_counter_failed_at is not None:
+            age = now - _source_counter_failed_at
+            if age < SOURCE_COUNTER_RETRY_S:
+                raise SourceCounterUnavailable(_source_counter_failed_line(age))
+            _source_counter_failed_at = None
+        load = _source_counter_load
+        if load is not None and now - _source_counter_load_began_at >= SOURCE_COUNTER_RETRY_S:
+            load = None  # lost: its thread may still come back, but it no longer holds the state
+        started = load is None
+        if started:
+            load = threading.Thread(
+                target=_load_source_counter, args=(tiktoken,), name="synapt-source-counter", daemon=True)
+            _source_counter_load = load
+            _source_counter_load_began_at = now
+            try:
+                load.start()
+            except Exception:  # "can't start new thread" is a failed load too, and the search stands
+                _note_source_counter_failure("its loading thread could not start")
+                raise SourceCounterUnavailable(_source_counter_failed_line(0.0)) from None
+    if started:
+        load.join(SOURCE_COUNTER_WAIT_S)
+    with _source_counter_lock:
+        if _source_counter is not None:
+            return _source_counter
+        if _source_counter_failed_at is not None:
+            raise SourceCounterUnavailable(_source_counter_failed_line(_source_clock() - _source_counter_failed_at))
+        age = _source_clock() - _source_counter_load_began_at
+    raise SourceCounterUnavailable(
+        f"their token counter has been loading for {age:.0f}s, next try in {SOURCE_COUNTER_RETRY_S - age:.0f}s if it "
+        "is not ready by then; recall will use it by itself once it is ready, no command needed."
+    )
+
+
+def _source_counter_failed_line(age: float) -> str:
+    return (
+        f"their token counter load failed {age:.0f}s ago, next try in {SOURCE_COUNTER_RETRY_S - age:.0f}s: "
+        f"{_source_counter_failed_reason}; recall will try again by itself, no command needed."
+    )
 
 
 def _truncate_source_to_tokens(text: str, max_tokens: int) -> str:
-    """Return a source render whose o200k token count cannot exceed its share."""
-    tokens = _source_token_encoding().encode(text)
+    """Return a source render whose o200k token count cannot exceed its share.
+
+    Raises SourceCounterUnavailable when the counter cannot be had; the caller leaves the source part out.
+    """
+    tokens = _source_token_encoding().encode(text, disallowed_special=())
     if len(tokens) <= max_tokens:
         return text
     return _source_token_encoding().decode(tokens[:max_tokens])
+
+
+def _with_source_note(text: str, note: str) -> str:
+    return f"{text}\n\n{note}" if note else text
 
 # ---------------------------------------------------------------------------
 # MCP instructions — shared with the unified server (synapt.server)
@@ -159,7 +275,8 @@ _own_refresh_in_flight: bool = False
 # each write used to make every server reload the whole index (about 1 GB) on its next call, 183-210 s under swap;
 # a lookup of the team record minutes old is right far more often than a three-minute wait for the newest line.
 # It reloads at once only when THIS server wrote (its own save, build or journal: _note_own_write), the caller
-# asks for fresh results (recall_quick fresh=True), or a full build was published (_new_build_published).
+# asks for fresh results (recall_quick fresh=True), a full build was published (_new_build_published), or a file
+# the index holds was replaced under its name, as an import does (_index_replaced).
 RELOAD_MIN_AGE_S = 300.0
 # Every registered tool is one of these two, and a test holds the lists equal to what register_tools registers,
 # so a new tool cannot be added without deciding whether it writes the index.
@@ -239,12 +356,18 @@ def _own_write(index_dir: Path):
     global _cached_mtime, _cached_token
     before = _index_cache_stamp(index_dir)
     matched = _cache_matches(index_dir)
+    held = _cached_token
     try:
         yield
     finally:
         if matched:
-            _cached_mtime = _index_cache_stamp(index_dir)
-            _cached_token = _cache_token(_cached_index)
+            token = _cache_token(_cached_index)
+            # The token asks the NAME for the inode. A file an import put there while we wrote, or a name that is
+            # gone just now, is not the file the index holds: the old token stays, and _index_replaced sees the
+            # other file at the next call. An index with no connection has no token and goes by the stamp alone.
+            if not held or (token and _token_files(token) == _token_files(held)):
+                _cached_mtime = _index_cache_stamp(index_dir)
+                _cached_token = token
         elif index_dir == _cached_dir and before == _cached_mtime:
             _cached_mtime = _index_cache_stamp(index_dir)
 
@@ -278,13 +401,19 @@ def _cache_token(index: TranscriptIndex | None, *, at_open: bool = False):
         if version is None:
             return None
         try:
-            inode = os.stat(db.path).st_ino
+            # At open, the file the connection opened: a file put under the name during a long load is not it.
+            inode = db.inode_at_open if at_open else os.stat(db.path).st_ino
         except OSError:
             return None
         parts.append((str(db.path), inode, version))
     from synapt.recall.generations import read_current_generation
 
     return read_current_generation(Path(dbs[0].path).parent), tuple(parts)
+
+
+def _token_files(token) -> list:  # noqa: ANN001
+    """The files a cache token names, each as (path, inode), without their data_version."""
+    return [(path, inode) for path, inode, _version in token[1]]
 
 
 def _unheld(stamp, index: TranscriptIndex | None):  # noqa: ANN001, ANN201
@@ -330,6 +459,36 @@ def _new_build_published(index_dir: Path) -> bool:
     return None not in (first, main.first_chunk_row_at_open) and first != main.first_chunk_row_at_open
 
 
+def _index_replaced() -> bool:
+    """A file the cached index holds is now another file (an import moved the folder aside or renamed over it).
+
+    An index that only grew keeps its inode and keeps the RELOAD_MIN_AGE_S wait; a replaced one reloads at once,
+    or the server would search the old store and write into it. Two stats must agree: some network and FUSE
+    mounts give a new inode at every stat (journal._LOOKS), and there the wait holds instead of a reload per call.
+    A file that is only gone is not replaced: an import may not have put the new one there yet, and a load now
+    would make an empty database in its place. But a split or a merge of shards takes the old name away for
+    good, so a main file (recall.db, index.db) the index does not hold, standing in the folder, reloads too.
+    """
+    if not _cached_token:
+        return False
+    held = [Path(path) for path, _inode, _version in _cached_token[1]]
+    for path, inode, _version in _cached_token[1]:
+        looks = []
+        for _ in range(2):
+            try:
+                looks.append(os.stat(path).st_ino)
+            except OSError:
+                looks.append(None)
+        if looks[0] == looks[1] and looks[0] not in (None, inode):
+            return True
+        if looks[0] is None and any(
+            (held[0].parent / name) not in held and (held[0].parent / name).exists()
+            for name in ("recall.db", "index.db")
+        ):
+            return True
+    return False
+
+
 def _get_index(use_embeddings: bool = True) -> TranscriptIndex | None:
     """Load per-project index with caching. Reloads if recall.db was modified.
 
@@ -355,6 +514,7 @@ def _get_index(use_embeddings: bool = True) -> TranscriptIndex | None:
                 not _own_refresh_in_flight
                 and (
                     _new_build_published(index_dir)
+                    or _index_replaced()
                     or not _cache_matches(index_dir)
                     and (
                         _reload_requested
@@ -409,26 +569,72 @@ def _get_index(use_embeddings: bool = True) -> TranscriptIndex | None:
         return _cached_index
     except Exception as e:
         # Nothing is cached for an error: _cached_index None makes the next call load again.
-        logging.getLogger("synapt.recall").warning("Index load failed: %s", e)
         _cached_index = None
-        raise _store_unavailable(index_dir, e) from e
+        unavailable = _store_unavailable(index_dir, e)
+        # The log says what the caller gets, so a text left out of the one is left out of the other.
+        logging.getLogger("synapt.recall").warning("Index load failed: %s", unavailable)
+        if unavailable.keeps_cause:
+            raise unavailable from e
+    # Past the except block: an error whose text is left out is not chained either, as a traceback would print it.
+    raise unavailable
 
 
 def _store_unavailable(index_dir: Path, e: Exception) -> "RecallStoreUnavailable":
     """Name the store (and for a stale quarantine lock, the lock file, which e's message names) a load failed on."""
+    from synapt.recall.generations import PointerUnreadable
     from synapt.recall.storage import QuarantineLockStale
 
-    if isinstance(e, sqlite3.OperationalError) and ("locked" in str(e) or "busy" in str(e)):
-        return RecallStoreUnavailable(f"recall store {index_dir} is locked ({e}); try again in a moment")
+    if isinstance(e, sqlite3.Error):
+        # Cut first, so no branch reads or shows a stored text the error quotes (one holding "busy" would look locked),
+        # and the error is not chained where it was cut, as a traceback would print it whole.
+        text = sqlite_error_text(e)
+        unavailable = _sqlite_store_unavailable(index_dir, e, text)
+        unavailable.keeps_cause = text == str(e)
+        return unavailable
     if isinstance(e, QuarantineLockStale):
         return RecallStoreUnavailable(f"recall store {index_dir} was not moved aside: {e}")
+    # An unreadable index pointer is shown whole: its text is ours alone (the pointer's path and the counts the retry
+    # used) and tells a person to search again in a moment. Any other error shows its kind only (its text can hold a
+    # proxy address), unless the text is recall's own.
+    if isinstance(e, PointerUnreadable):
+        return RecallStoreUnavailable(f"recall store {index_dir} could not be read ({e})")
+    unavailable = RecallStoreUnavailable(f"recall store {index_dir} could not be read ({error_kind_line(e, STORE_HINT)})")
+    unavailable.keeps_cause = isinstance(e, KindOnlyError)
+    return unavailable
+
+
+def _sqlite_store_unavailable(index_dir: Path, e: sqlite3.Error, text: str) -> "RecallStoreUnavailable":
+    """The store reply for a sqlite3 error, from text, what sqlite_error_text gives of it.
+
+    SQLite's words (such as a full disk) say what to do; the one error known to quote a stored text is cut before the
+    quote.
+    """
+    if isinstance(e, sqlite3.OperationalError) and ("locked" in text or "busy" in text):
+        return RecallStoreUnavailable(f"recall store {index_dir} is locked ({text}); try again in a moment")
     if isinstance(e, sqlite3.DatabaseError) and not isinstance(e, sqlite3.OperationalError):
-        return RecallStoreUnavailable(f"recall store {index_dir} is damaged ({e}); nothing was moved or deleted")
-    return RecallStoreUnavailable(f"recall store {index_dir} could not be read ({e})")
+        return RecallStoreUnavailable(f"recall store {index_dir} is damaged ({text}); nothing was moved or deleted")
+    return RecallStoreUnavailable(f"recall store {index_dir} could not be read ({text})")
 
 
 class RecallStoreUnavailable(RuntimeError):
     """The store at the named path is locked or damaged; the server stays up and the next call loads again."""
+
+    # Whether the error it was made from may be chained to it: not where that error's text was left out.
+    keeps_cause = True
+
+
+def _failure_text(exc: Exception) -> str:
+    """What a failed search shows of its error: the whole text where it is ours or the store's, else the kind alone.
+
+    A library that cannot parse a proxy address puts the address into its error whole, password and all, and such a
+    text cannot be told from a harmless one. A store fault (sqlite3, or the store named unavailable) and recall's own
+    fixed lines tell a person what to do; the one sqlite3 error known to quote a stored text is cut before the quote.
+    """
+    if isinstance(exc, sqlite3.Error):
+        return sqlite_error_text(exc)
+    if isinstance(exc, (RecallStoreUnavailable, EmbeddingUnavailable, SourceCounterUnavailable)):
+        return str(exc)
+    return f"{type(exc).__name__} (its text is left out, as it can hold a network address)"
 
 
 def _invalidate_cache() -> None:
@@ -1147,6 +1353,7 @@ def recall_search(
     effective_max_chunks = top_k if top_k > 0 else max_chunks
 
     source_result = ""
+    source_note = ""
     if max_tokens > 0 and effective_max_chunks > 0:
         from synapt.recall.source_index import (
             SourceSearchRequest,
@@ -1165,9 +1372,14 @@ def recall_search(
         )
         if source_results:
             source_budget = min(500, max_tokens // 3)
-            source_result = _truncate_source_to_tokens(
-                render_source_results(source_results), source_budget
-            )
+            try:
+                source_result = _truncate_source_to_tokens(
+                    render_source_results(source_results), source_budget
+                )
+            except SourceCounterUnavailable as exc:
+                # No guessed count: the source part is left out and says why. Its share was never taken from the
+                # transcript budget below, so the transcript results are the same as a search with no source.
+                source_note = f"[Note: Source results left out: {exc}]"
     index = _get_index()
 
     # Search the live transcript for current-session context.
@@ -1207,17 +1419,19 @@ def recall_search(
                 return _with_query_freshness(source_result, freshness_line)
             index_dir = project_index_dir()
             return _with_query_freshness(
-                _index_missing_message(index_dir, historical=True),
+                _with_source_note(_index_missing_message(index_dir, historical=True), source_note),
                 freshness_line,
             )
         if live_result or source_result:
             return _with_query_freshness(
-                "\n\n".join(part for part in (live_result, source_result) if part),
+                _with_source_note(
+                    "\n\n".join(part for part in (live_result, source_result) if part), source_note
+                ),
                 freshness_line,
             )
         index_dir = project_index_dir()
         return _with_query_freshness(
-            _index_missing_message(index_dir),
+            _with_source_note(_index_missing_message(index_dir), source_note),
             freshness_line,
         )
 
@@ -1270,9 +1484,12 @@ def recall_search(
                 f"\n[Note: Search is using keyword matching only (BM25). "
                 f"{index._embedding_reason}]"
             )
+        build_note = getattr(index, "take_embedding_build_note", lambda: None)()
+        if build_note and parts:
+            parts.append(f"\n[Note: {build_note}]")
 
         if parts:
-            return _with_query_freshness("\n\n".join(parts), freshness_line)
+            return _with_query_freshness(_with_source_note("\n\n".join(parts), source_note), freshness_line)
         # Surface diagnostics explaining why search returned nothing
         diag = index._last_diagnostics
         if diag:
@@ -1282,16 +1499,20 @@ def recall_search(
                     f"\n[Note: Embeddings unavailable — semantic search disabled. "
                     f"{index._embedding_reason}]"
                 )
+            if build_note:
+                msg += f"\n[Note: {build_note}]"
             return _with_query_freshness(
-                _label_empty_result(msg, _resolved_index_dir()),
+                _with_source_note(_label_empty_result(msg, _resolved_index_dir()), source_note),
                 freshness_line,
             )
+        empty = "No results found." + (f"\n[Note: {build_note}]" if build_note else "")
         return _with_query_freshness(
-            _label_empty_result("No results found.", _resolved_index_dir()),
+            _with_source_note(_label_empty_result(empty, _resolved_index_dir()), source_note),
             freshness_line,
         )
     except Exception as exc:
-        return _with_query_freshness(f"Search failed: {exc}", freshness_line)
+        return _with_query_freshness(
+            _with_source_note(f"Search failed: {_failure_text(exc)}", source_note), freshness_line)
 
 
 @_memory_op_tap("mem_read")
@@ -1486,7 +1707,7 @@ def _recall_quick_impl(
             return _with_query_freshness(diag.format_message(), freshness_line)
         return _with_query_freshness("No results found.", freshness_line)
     except Exception as exc:
-        return _with_query_freshness(f"Search failed: {exc}", freshness_line)
+        return _with_query_freshness(f"Search failed: {_failure_text(exc)}", freshness_line)
 
 
 def no_chunk_search_message(query: str, held: str) -> str:
@@ -1675,7 +1896,7 @@ def _recall_code_members(query: str, root: Path, members, max_symbols: int, max_
     try:
         memories = recall_search(query, max_chunks=max_chunks)
     except Exception as exc:
-        memories = f"Memory search failed: {exc}"
+        memories = f"Memory search failed: {_failure_text(exc)}"
 
     lines = [f"Code hits for \"{query}\" across the {len(cloned)} declared members of {root.name}:"]
     lines.extend(f"  ({n})" for n in notes)
@@ -1944,6 +2165,7 @@ _BUILD_RUNNING_PHASES = {
     "stopped_before_save",
     "stopped_first_build",
     "stopped_after_save",
+    "stopped_unsure_save",
     "archiving",
     "parsing",
     "indexing",
@@ -2943,12 +3165,20 @@ def recall_contradict(
                 # regardless, so the false no-op still reported "resolved". A resolution that
                 # cannot complete must FAIL LOUD, never report success, and must leave the
                 # pending row genuinely retryable (still 'pending'), not silently discarded.
-                applied = _apply_contest_resolution(
-                    index._db,
-                    old_node_id=pending_row["old_node_id"],
-                    new_node_id=pending_row["new_node_id"],
-                    resolution=resolution,
-                )
+                try:
+                    applied = _apply_contest_resolution(
+                        index._db,
+                        old_node_id=pending_row["old_node_id"],
+                        new_node_id=pending_row["new_node_id"],
+                        resolution=resolution,
+                    )
+                except _IndexBehind as exc:
+                    return (
+                        f"Contradiction #{contradiction_id} answered ({resolution}) in "
+                        f"knowledge.jsonl, but the index could not be written ({exc}), so "
+                        "search can still show the old state until the next sync. The queue "
+                        f"still lists #{contradiction_id} as pending; answer it again to finish."
+                    )
                 if not applied:
                     return (
                         f"Error: contradiction #{contradiction_id} could not be resolved -- "
@@ -2991,11 +3221,38 @@ def recall_contradict(
                 except ValueError as exc:
                     return f"Error: {exc} Contradiction #{contradiction_id} stays pending."
 
-            ok = index._db.resolve_contradiction(contradiction_id, resolution)
-            if not ok:
-                return f"Contradiction #{contradiction_id} not found or already resolved."
+            written = _written_fact(index._db, pending_row)
+            if resolution == "confirmed" and written == "retracted":
+                keep = "to keep the old fact" if pending_row["old_node_id"] else "to close it"
+                return (
+                    f"Contradiction #{contradiction_id} was not confirmed: its new fact was "
+                    f"retracted after a confirm stopped. Dismiss it {keep}. Nothing changed."
+                )
 
-            if resolution == "confirmed":
+            if resolution != "confirmed":
+                # A confirm that stopped after its write leaves the entry pending
+                # with the new fact already standing; "dismissed, old node
+                # retained" would then be false, so look for the fact first.
+                # A fact retracted since is gone again, so the dismiss goes through.
+                if written == "written":
+                    return (
+                        f"Contradiction #{contradiction_id} was not dismissed: its change is "
+                        "already written. Confirm it again to finish, then use correct or "
+                        "retract to undo it. Nothing changed."
+                    )
+                ok = index._db.resolve_contradiction(contradiction_id, resolution)
+                if not ok:
+                    return f"Contradiction #{contradiction_id} not found or already resolved."
+                if not pending_row["old_node_id"]:
+                    return f"Contradiction #{contradiction_id} dismissed — no fact changed."
+                return f"Contradiction #{contradiction_id} dismissed — old node retained."
+
+            # The new fact is written BEFORE the entry is marked confirmed, so a
+            # stop between them leaves the entry pending and the person can
+            # confirm again. Its id comes from the entry, so confirming again (or
+            # two calls at once) finds the fact already there and writes no second one.
+            new_id = _contradiction_node_id(pending_row)
+            try:
                 if pending_row["old_node_id"]:
                     _apply_supersession(
                         index._db,
@@ -3009,12 +3266,29 @@ def recall_contradict(
                         # queue payload only matters if confirm actually reads it.
                         valid_from=pending_row["valid_from"],
                         valid_until=pending_row["valid_until"],
+                        new_id=new_id,
                     )
-                    return f"Contradiction #{contradiction_id} confirmed — old node superseded."
-                # Free-text claim confirmed — create a new knowledge node
-                _create_knowledge_from_claim(index._db, pending_row)
-                return f"Contradiction #{contradiction_id} confirmed — new knowledge node created from claim."
-            return f"Contradiction #{contradiction_id} dismissed — old node retained."
+                else:
+                    # Free-text claim confirmed — create a new knowledge node
+                    _create_knowledge_from_claim(index._db, pending_row, new_id)
+            except _IndexBehind as exc:
+                behind = (
+                    "search can still show the old fact"
+                    if pending_row["old_node_id"]
+                    else "search may not find the new fact"
+                )
+                return (
+                    f"Contradiction #{contradiction_id} confirmed in knowledge.jsonl, but the "
+                    f"index could not be written ({exc}), so {behind} "
+                    f"until the next sync. The queue still lists #{contradiction_id} as pending; "
+                    "confirm it again to finish."
+                )
+            ok = index._db.resolve_contradiction(contradiction_id, resolution)
+            if not ok:
+                return f"Contradiction #{contradiction_id} not found or already resolved."
+            if pending_row["old_node_id"]:
+                return f"Contradiction #{contradiction_id} confirmed — old node superseded."
+            return f"Contradiction #{contradiction_id} confirmed — new knowledge node created from claim."
 
         if action == "forget":
             if not old_node_id:
@@ -3022,12 +3296,15 @@ def recall_contradict(
             node = index._db.get_knowledge_node(old_node_id)
             if not node:
                 return f"Knowledge node '{old_node_id}' not found."
-            from synapt.recall.knowledge import update_node, _knowledge_path
-            update_node(old_node_id, {"status": "archived"}, _knowledge_path())
+            from synapt.recall.knowledge import _knowledge_path
+            _mark_in_file(node, {"status": "archived"}, _knowledge_path())
             # Same status in the knowledge DB (index.db when sharded, recall.db when monolithic):
             # search and quick read it there, so a jsonl-only archive left the node still being served.
             index._db.upsert_knowledge_node({**node, "status": "archived"})
-            return f"Forgotten: node '{old_node_id}' archived. Content was: {scrub_text(node['content'])[:100]}"
+            return (
+                f"Forgotten: node '{old_node_id}' archived. Content was: {scrub_text(node['content'])[:100]}"
+                f"{_still_hidden_note(old_node_id, _knowledge_path(), 'archived')}"
+            )
 
         if action == "correct":
             if not old_node_id:
@@ -3082,6 +3359,11 @@ def recall_contradict(
             return f"Corrected: '{old_node_id}' superseded with: {corrected[:100]}{taken_out}"
 
         return f"Unknown action: {action}. Use 'list', 'resolve', 'flag', 'forget', or 'correct'."
+    except _IndexBehind as exc:
+        return (
+            f"Corrected in knowledge.jsonl, but the index could not be written ({exc}), "
+            f"so search can still show the old fact until the next sync.{taken_out}"
+        )
     except Exception as exc:
         return f"Contradiction management failed: {exc}"
     finally:
@@ -3207,14 +3489,62 @@ def _handle_flag(
     return "\n".join(lines)
 
 
-def _create_knowledge_from_claim(db, pending_row) -> None:
-    """Create a new knowledge node from a confirmed free-text claim."""
-    from synapt.recall.knowledge import KnowledgeNode
+def _contradiction_node_id(pending_row) -> str:
+    """The id of the fact a queue entry becomes: the same for every confirm of that entry."""
+    basis = f"contradiction:{pending_row['id']}:{pending_row['detected_at']}:{pending_row['new_content']}"
+    return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:12]
 
-    content = pending_row["new_content"]
-    category = pending_row["category"] or "workflow"
-    node = KnowledgeNode.create(content, category)
-    db.upsert_knowledge_node(node.__dict__)
+
+def _written_fact(db, pending_row) -> str | None:
+    """What a stopped confirm left of this entry's fact: None, "written", or "retracted".
+
+    "retracted" is a fact taken back since, while the old fact is not yet marked
+    superseded by it in either store; the entry can then still keep the old fact.
+    """
+    from synapt.recall.knowledge import _knowledge_path, read_nodes
+
+    written_id = _contradiction_node_id(pending_row)
+    in_file = {n.id: n.to_dict() for n in read_nodes(_knowledge_path())}
+    held = [r for r in (db.get_knowledge_node(written_id), in_file.get(written_id)) if r]
+    if not held:
+        return None
+    if not any(r.get("status") == "retracted" for r in held):
+        return "written"
+    old_id = pending_row["old_node_id"]
+    if old_id and any(
+        r and r.get("superseded_by") == written_id
+        for r in (db.get_knowledge_node(old_id), in_file.get(old_id))
+    ):
+        return "written"
+    return "retracted"
+
+
+def _create_knowledge_from_claim(db, pending_row, node_id: str | None = None) -> None:
+    """Create a new knowledge node from a confirmed free-text claim.
+
+    FILE FIRST, then the index, as `_apply_supersession` does: the fact once
+    lived in the index only, so losing the index and building it again lost
+    a fact the person had confirmed. A refused index raises `_IndexBehind`.
+    """
+    from synapt.recall.knowledge import KnowledgeNode, _knowledge_path, append_node, read_nodes
+
+    kn_path = _knowledge_path()
+    in_file = None
+    if node_id:
+        in_file = next((n for n in read_nodes(kn_path) if n.id == node_id), None)
+    if in_file is None:
+        content = pending_row["new_content"]
+        category = pending_row["category"] or "workflow"
+        node = KnowledgeNode.create(content, category, node_id=node_id)
+        append_node(node, kn_path)
+    else:
+        node = in_file
+    if node_id and db.get_knowledge_node(node_id) is not None:
+        return
+    try:
+        db.upsert_knowledge_node(node.__dict__)
+    except sqlite3.Error as exc:
+        raise _IndexBehind(exc) from exc
 
 
 def _apply_supersession(
@@ -3226,8 +3556,12 @@ def _apply_supersession(
     source_sessions: list[str],
     valid_from: str | None = None,
     valid_until: str | None = None,
+    new_id: str | None = None,
 ) -> None:
     """Execute a confirmed supersession: mark old node, create replacement.
+
+    *new_id* names the replacement for a caller that may run again (a queue
+    entry confirmed twice); a write that is already done is not made twice.
 
     *valid_from*/*valid_until* are the queued contradiction's candidate bounds (BLOCKER 2 fix,
     Sentinel 2026-07-15) — the candidate's bound is preferred over the confirm-time ``now()``
@@ -3275,18 +3609,24 @@ def _apply_supersession(
     # change survive dedup by construction rather than by append position: the
     # contradicted record is a strictly newer version of this node id, so no
     # ordering question arises even if the records are ever read out of order.
-    new_id = uuid.uuid4().hex[:12]
-    _mark_superseded(
-        db, old_node, successor_id=new_id, lineage_id=lineage_id, reason=reason, now=now,
-    )
-
     from synapt.recall.knowledge import (
         KnowledgeNode,
         _knowledge_path,
         append_node,
+        read_nodes,
     )
 
     kn_path = _knowledge_path()
+    if new_id is None and old_node.get("status", "active") == "active":
+        # A correction stopped before the old fact was marked left its new fact
+        # standing; the same words in the same line are that fact, not a new one.
+        new_id = next(
+            (n.id for n in read_nodes(kn_path)
+             if n.status == "active" and n.content == new_content
+             and n.lineage_id == lineage_id and n.id != old_node_id),
+            None,
+        )
+    new_id = new_id or uuid.uuid4().hex[:12]
 
     # Create replacement node
     new_node = {
@@ -3306,20 +3646,57 @@ def _apply_supersession(
         "version": old_version + 1,
         "lineage_id": lineage_id,
     }
-    db.upsert_knowledge_node(new_node)
     # The replacement is a NEW node the jsonl has never carried, so it needs an
     # append rather than an update. Leaving it db-only would repeat the defect
     # from the other direction: the sync would not carry it, and the successor
     # would be invisible to every jsonl-derived reader.
-    append_node(KnowledgeNode.from_dict(new_node), kn_path)
+    #
+    # ORDER: the new fact goes into both stores BEFORE the old one is marked,
+    # and each file write comes before its index write. Marking first meant a
+    # stop left the old fact superseded by a fact no store held, and marking the
+    # old one in the index before the new one is there hid both from search
+    # until a sync. A stop after the new fact and before the mark leaves both
+    # facts active; nothing is lost, and correcting it again with the same words
+    # finishes the change with that one new fact.
+    #
+    # If the index refuses the new fact, the old one is still marked in the
+    # file but left active in the index, so search shows the old state until
+    # the next sync, as the reply says.
+    #
+    # A run again (the same *new_id*, or a correction again with the same words)
+    # takes the record the file already has, and leaves the old fact alone if the
+    # index already shows it superseded by it.
+    in_file = next((n for n in read_nodes(kn_path) if n.id == new_id), None)
+    if in_file is None:
+        append_node(KnowledgeNode.from_dict(new_node), kn_path)
+    else:
+        new_node = in_file.__dict__
+    index_error = None
+    try:
+        if db.get_knowledge_node(new_id) is None:
+            db.upsert_knowledge_node(new_node)
+    except sqlite3.Error as exc:
+        index_error = exc
+    if old_node.get("superseded_by") == new_id and index_error is None:
+        return
+    _mark_superseded(
+        db, old_node, successor_id=new_id, lineage_id=lineage_id, reason=reason, now=now,
+        index=index_error is None,
+    )
+    if index_error is not None:
+        raise _IndexBehind(index_error) from index_error
 
 
-def _mark_superseded(db, old_node: dict, successor_id: str, lineage_id: str | None, reason: str, now: str) -> None:
+def _mark_superseded(
+    db, old_node: dict, successor_id: str, lineage_id: str | None, reason: str, now: str,
+    index: bool = True,
+) -> None:
     """Mark *old_node* contradicted and superseded by *successor_id*, in both stores.
 
     The one update dict for both supersession paths (a minted replacement, or an
     existing successor named by ``recall_contradict(action="correct",
-    successor_node_id=...)``), so the two cannot drift.
+    successor_node_id=...)``), so the two cannot drift. ``index=False`` writes
+    the file only, for a successor the index refused.
     """
     from synapt.recall.knowledge import KnowledgeNode, _knowledge_path, append_node, update_node
 
@@ -3339,12 +3716,15 @@ def _mark_superseded(db, old_node: dict, successor_id: str, lineage_id: str | No
     # lineage would read A v2, B v3, C v3 instead of 1, 2, 3. The newest-record
     # question is `revision`'s job, and `update_node` owns that bump.
     old_node.update(updates)
-    db.upsert_knowledge_node(old_node)
 
+    # FILE FIRST, then the index: a stop between them leaves the file ahead, and
+    # the next sync copies it over the index.
     kn_path = _knowledge_path()
     if not update_node(old_node["id"], updates, kn_path):
         # `update_node` returns False for a node the jsonl does not carry — a
-        # db-only node (`_create_knowledge_from_claim` produces them). Ignoring
+        # db-only node. A confirmed claim is now written to the file first, so
+        # new ones should not arise; this stays for the db-only facts older
+        # indexes already hold. Ignoring
         # that return silently left the transition in SQLite only, where the next
         # sync decides by the jsonl and cannot see the node at all. Append the
         # full record instead of returning False's version of success.
@@ -3352,6 +3732,16 @@ def _mark_superseded(db, old_node: dict, successor_id: str, lineage_id: str | No
         # `append_node` stamps the revision from the file, so this transition
         # does not set one itself.
         append_node(KnowledgeNode.from_dict(old_node), kn_path)
+    if not index:
+        return
+    try:
+        db.upsert_knowledge_node(old_node)
+    except sqlite3.Error as exc:
+        raise _IndexBehind(exc) from exc
+
+
+class _IndexBehind(Exception):
+    """knowledge.jsonl holds the change but the index write failed; a sync finishes it."""
 
 
 def _apply_contest_resolution(
@@ -3396,22 +3786,16 @@ def _apply_contest_resolution(
     tolerance is correct there because that path never claims a mutation succeeded when it
     didn't; this path's caller used to make exactly that false claim).
 
-    DUAL-STORE (Sentinel r2, PR#903 issuecomment-5037168639 -- blocking): persists to BOTH
-    SQLite (``db.upsert_knowledge_node``, immediate query-path correctness) AND
-    ``knowledge.jsonl`` (``update_node``, the consolidation source-of-truth). The first
-    version of this function wrote SQLite only, matching ``_apply_supersession``'s own
-    SQLite-only shape -- but ``_apply_supersession`` isn't consolidation's own write path
-    the way contest resolution effectively is: ``_sync_knowledge_to_db`` treats
-    ``knowledge.jsonl`` as authoritative and writes every node over the stored one
-    from it into SQLite for every node present. Writing SQLite alone meant the very next
-    sync silently reverted every valid resolution back to both-contested — deterministic,
-    not crash-dependent (Opus's r1 under-rated this as a rare crash-mid-sequence risk;
-    Sentinel's r2 found it fires on any ordinary sync). The update dicts below are computed
-    once per branch and applied identically to both stores so the two writes can't drift
-    apart from each other.
+    BOTH STORES, FILE FIRST: ``_sync_knowledge_to_db`` copies ``knowledge.jsonl`` over the
+    index, so an index-only answer was reverted by the next sync, and a stop between an
+    index write and its file write did the same. Both facts go to the file, then both to the
+    index, each from one update dict; the fact that stays or becomes active goes before the
+    one taken down, so no stop hides both. A write a store already holds is not made again,
+    so answering again after a stop finishes the change. A refused index raises
+    ``_IndexBehind``; the caller leaves the queue entry pending.
     """
     from synapt.recall.consolidate import compute_confidence
-    from synapt.recall.knowledge import update_node, _knowledge_path
+    from synapt.recall.knowledge import KnowledgeNode, _knowledge_path, append_node, read_nodes, update_node
 
     candidate = db.get_knowledge_node(new_node_id)
     existing = db.get_knowledge_node(old_node_id)
@@ -3429,13 +3813,17 @@ def _apply_contest_resolution(
         existing_updates = {
             "status": "superseded", "superseded_by": new_node_id, "updated_at": now,
         }
+        order = [(candidate, candidate_updates), (existing, existing_updates)]
     elif resolution == "existing_wins":
+        # superseded_by is cleared: a candidate_wins stopped halfway may have set it.
         existing_updates = {
             "status": "active",
             "confidence": compute_confidence(len(existing.get("source_sessions", []))),
+            "superseded_by": "",
             "updated_at": now,
         }
         candidate_updates = {"status": "stale", "updated_at": now}
+        order = [(existing, existing_updates), (candidate, candidate_updates)]
     elif resolution == "false_positive":
         candidate_updates = {
             "status": "active",
@@ -3445,19 +3833,34 @@ def _apply_contest_resolution(
         existing_updates = {
             "status": "active",
             "confidence": compute_confidence(len(existing.get("source_sessions", []))),
+            "superseded_by": "",
             "updated_at": now,
         }
+        order = [(candidate, candidate_updates), (existing, existing_updates)]
     else:
         return False  # unknown resolution -- caller already validated, defensive only
 
-    candidate.update(candidate_updates)
-    existing.update(existing_updates)
-    db.upsert_knowledge_node(candidate)
-    db.upsert_knowledge_node(existing)
+    def holds(record, updates):
+        return record is not None and all(
+            record.get(k) == v or (not record.get(k) and not v)
+            for k, v in updates.items() if k != "updated_at"
+        )
 
     kn_path = _knowledge_path()
-    update_node(new_node_id, candidate_updates, kn_path)
-    update_node(old_node_id, existing_updates, kn_path)
+    in_file = {n.id: n.to_dict() for n in read_nodes(kn_path)}
+    for node, updates in order:
+        if holds(in_file.get(node["id"]), updates):
+            continue
+        if not update_node(node["id"], updates, kn_path):
+            # A fact the file lacks is appended whole, as _mark_superseded does.
+            append_node(KnowledgeNode.from_dict({**node, **updates}), kn_path)
+    try:
+        for node, updates in order:
+            if not holds(node, updates):
+                node.update(updates)
+                db.upsert_knowledge_node(node)
+    except sqlite3.Error as exc:
+        raise _IndexBehind(exc) from exc
     return True
 
 
@@ -3852,13 +4255,46 @@ def recall_journal(
 
 
 def _stored_list(value) -> list[str]:
-    """A list field as read back from a stored node (it may be JSON text)."""
+    """The words of a list field as read back from a stored node (it may be JSON text).
+
+    An item that is no word is dropped, and so is a value that is no list: written again, either would keep the fact
+    out of every listing.
+    """
     if isinstance(value, str):
         try:
             value = json.loads(value) if value else []
         except ValueError:
             return []
-    return [v for v in (value or []) if v]
+    return [v for v in value if v and isinstance(v, str)] if isinstance(value, list) else []
+
+
+def _mark_in_file(row: dict, updates: dict, path: Path) -> bool:
+    """Write *updates* for the fact of the index row *row* to the facts file. True when the file has a line of them.
+
+    ``update_node`` does not find a fact that a line of the wrong kind leaves out. The state would then be in the index
+    alone, and the fact would be back once that line is put right. The row is written whole for it, at a higher
+    revision than the bad line. A fact the file has no line of stays in the index alone, as before.
+    """
+    from synapt.recall.knowledge import KnowledgeNode, _max_revision_for_id, append_node, update_node
+
+    if update_node(row["id"], updates, path):
+        return True
+    if _max_revision_for_id(row["id"], path) is None:
+        return False
+    lists = {name: _stored_list(row.get(name)) for name in ("tags", "source_sessions", "source_turns")}
+    now = datetime.now(timezone.utc).isoformat()
+    append_node(KnowledgeNode.from_dict({**row, **lists, "updated_at": now, **updates}), path)
+    return True
+
+
+def _still_hidden_note(node_id: str, path: Path, status: str) -> str:
+    """What to say when a bad line whose revision is no number goes on hiding the fact, or ""."""
+    from synapt.recall.knowledge import left_out
+
+    if not path.exists() or left_out(path).get(node_id) != math.inf:
+        return ""
+    return (f" A line of it in {path.name} holds a revision that is no number: if you put that line right by hand, "
+            f"set its status to {status} too, or it can show the fact again.")
 
 
 @_memory_op_tap("mem_write")
@@ -3909,7 +4345,12 @@ def recall_save(
         import hashlib
         from datetime import datetime, timezone
 
-        from synapt.recall.knowledge import VALID_CATEGORIES, KnowledgeNode, save_knowledge_node
+        from synapt.recall.knowledge import (
+            VALID_CATEGORIES,
+            KnowledgeNode,
+            field_the_reader_refuses,
+            save_knowledge_node,
+        )
         from synapt.recall.sharding import live_store_path
         from synapt.recall.storage import RecallDB
 
@@ -3918,6 +4359,17 @@ def recall_save(
                 f"Error: unrecognized category {category!r}. "
                 f"Valid categories: {', '.join(sorted(VALID_CATEGORIES))}."
             )
+        # A number that is no number ("nan", "inf") was clamped to 1.0 and saved as fully sure.
+        if not retract and isinstance(confidence, float) and not math.isfinite(confidence):
+            return f"Error: confidence {confidence!r} is not a number from 0.0 to 1.0. Nothing was saved."
+        # One word given where a list is asked for was split into its letters.
+        for name, given in (("tags", tags), ("source_sessions", source_sessions), ("source_turns", source_turns)):
+            if not retract and isinstance(given, str):
+                return f"Error: {name} must be a list of words, like [{given!r}], not one word. Nothing was saved."
+            # An item that is no word was written, and the fact was then left out of every listing.
+            for item in () if retract else given or ():
+                if item and not isinstance(item, str):
+                    return f"Error: {name} must be a list of words; {item!r} is not one. Nothing was saved."
 
         # None => resolve via SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT + inference.
         # Forwarding Path.cwd() would suppress the override, same pattern as
@@ -3949,12 +4401,28 @@ def recall_save(
                     "updated_at": now,
                 }
                 existing.update(updates)
-                db.upsert_knowledge_node(existing)
-                from synapt.recall.knowledge import update_node, _knowledge_path
-                update_node(node_id, updates, _knowledge_path())
+                # FILE FIRST. The sync copies knowledge.jsonl over the index, so a
+                # process stopped between the two writes must leave the file ahead:
+                # index first meant the next sync made the fact active again.
+                from synapt.recall.knowledge import _knowledge_path
+                in_file = _mark_in_file(existing, updates, _knowledge_path())
+                try:
+                    db.upsert_knowledge_node(existing)
+                except sqlite3.Error as exc:
+                    if not in_file:
+                        # A node the file lacks: nothing was written, as before.
+                        raise
+                    return (
+                        f"Knowledge node {node_id} is retracted in knowledge.jsonl, but the "
+                        f"index could not be written ({exc}), so search can still show it "
+                        f"until the next sync."
+                    )
                 # db.close() handled by finally below
                 _invalidate_cache()
-                return f"Knowledge node retracted: {node_id}. Hidden from search, preserved for audit."
+                return (
+                    f"Knowledge node retracted: {node_id}. Hidden from search, preserved for audit."
+                    f"{_still_hidden_note(node_id, _knowledge_path(), 'retracted')}"
+                )
 
             # --- Create/update path ---
             from synapt.recall.scrub import scrub_text, scrub_to_save
@@ -4051,6 +4519,10 @@ def recall_save(
                     node.status = existing.get("status") or "active"
                     node.superseded_by = existing.get("superseded_by") or ""
                     node.contradiction_note = existing.get("contradiction_note") or ""
+            # Before anything is written: a fact the readers would leave out is refused, not saved out of sight.
+            wrong = field_the_reader_refuses(node)
+            if wrong:
+                return f"Error: {wrong} holds the wrong kind of value ({getattr(node, wrong)!r}). Nothing was saved."
             # COMPUTE AND PACK THE VECTOR BEFORE THE NODE IS COMMITTED.
             # The operation that FAILS is the PACK, not the embed: on a width
             # mismatch embed() SUCCEEDS and returns a vector of the wrong width,
@@ -4127,10 +4599,11 @@ def recall_save(
                 backfill_knowledge_embeddings(
                     db, provider, limit=KNOWLEDGE_BACKFILL_PER_SAVE
                 )
-            # A NEW node gets one line naming its closest earlier node and the call that flags it, so the
-            # writer (who holds the context) can judge a conflict now. Nothing is queued or held. An
-            # update of an existing node is not checked. Best-effort: the helper never raises, and a save
-            # with no vector says the check was skipped.
+            # A NEW node gets one line naming its closest earlier node as one that may conflict, with its
+            # words and the call that flags it, so the writer (who holds the context) can judge now; only a
+            # node with the same words is called a repeat. Nothing is queued or held. An update of an
+            # existing node is not checked. Best-effort: the helper never raises, and a save with no
+            # vector says what a words-only check cannot see.
             conflict_note = ""
             if not existing:
                 from synapt.recall.core import closest_save_neighbor_note
@@ -4272,7 +4745,8 @@ def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
                     node_id=stable_id,
                 )
 
-                if "saved" in result.lower() or "Knowledge node saved" in result:
+                # A refusal can end "Nothing was saved": it is an error before any word is looked for.
+                if not result.startswith("Error") and "saved" in result.lower():
                     synced += 1
                 else:
                     failures.append(f"{md_file}: {result.strip().splitlines()[0] if result.strip() else 'recall_save returned nothing'}")
@@ -4311,36 +4785,38 @@ def recall_remind(
     try:
         from synapt.recall.reminders import (
             add_reminder,
-            clear_reminder,
-            load_reminders,
+            clear_and_say,
+            read_reminders,
             pop_pending,
             format_for_session_start,
+            unread_sentence,
         )
 
         if action == "add":
             if not text:
                 return "Error: text is required for 'add' action."
-            reminder = add_reminder(text, sticky=sticky)
+            said: list[str] = []
+            reminder = add_reminder(text, sticky=sticky, said=said)
             sticky_label = " (sticky)" if sticky else ""
             from synapt.recall.scrub import TAKEN_OUT
 
             taken_out = f" {TAKEN_OUT}" if reminder.text != text else ""
-            return f"Added reminder{sticky_label}: {reminder.text} (id: {reminder.id}){taken_out}"
+            kept = "".join(f" {line}" for line in said)
+            return f"Added reminder{sticky_label}: {reminder.text} (id: {reminder.id}){taken_out}{kept}"
 
         if action == "list":
-            reminders = load_reminders()
-            if not reminders:
-                return "No reminders."
-            lines = []
-            for r in reminders:
+            got = read_reminders()  # a file that cannot be read raises, and is said below
+            lines = [] if got.reminders else ["No reminders."]
+            for r in got.reminders:
                 s = " [sticky]" if r.sticky else ""
                 shown = f" (shown {r.shown_count}x)" if r.shown_count > 0 else ""
                 lines.append(f"  {r.id}  {r.text}{s}{shown}")
+            if got.unread:
+                lines.append(unread_sentence(len(got.unread)))
             return "\n".join(lines)
 
         if action == "clear":
-            count = clear_reminder(reminder_id)
-            return f"Cleared {count} reminder(s)." if count else "No reminders to clear."
+            return clear_and_say(reminder_id)
 
         if action == "pending":
             pending = pop_pending()  # Single load-save cycle

@@ -31,6 +31,18 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from evaluation.enriched_work import (
+        clear_unfinished_part, copy_notes, judge_named, mark_part, remove_mark, require_finished, write_mark,
+    )
+    from evaluation.judge_label import count_unread, read_label
+except ModuleNotFoundError:  # run by file path, as the usage above shows
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from enriched_work import (
+        clear_unfinished_part, copy_notes, judge_named, mark_part, remove_mark, require_finished, write_mark,
+    )
+    from judge_label import count_unread, read_label
+
 # ---------------------------------------------------------------------------
 # Category names (following LOCOMO paper)
 # ---------------------------------------------------------------------------
@@ -394,12 +406,15 @@ def setup_full_pipeline_index(
     conv_idx: int,
     conv_dir: Path,
     enrich_model: str = "",
+    only_finished: bool = False,
 ) -> tuple:
     """Set up full synapt pipeline for one LOCOMO conversation.
 
     Creates the directory structure, writes transcripts, creates journal
     stubs, runs enrich + consolidate via MLX, builds RecallDB-backed
     index with knowledge graph.
+
+    only_finished: use earlier notes only if this model and code version finished them; else make them anew.
 
     Returns (index, db) — caller must close db when done.
     """
@@ -415,6 +430,9 @@ def setup_full_pipeline_index(
     wt_dir = data_dir / "worktrees" / conv_name
     archive_dir = wt_dir / "transcripts"
     index_dir = data_dir / "index"
+
+    if only_finished:
+        clear_unfinished_part(conv_dir, enrich_model)
 
     # Check if enrichment data already exists (cache from previous run)
     kn_path = data_dir / "knowledge.jsonl"
@@ -480,6 +498,8 @@ def setup_full_pipeline_index(
         print(f"    Knowledge: {con_result.nodes_created} created, "
               f"{con_result.nodes_corroborated} corroborated, "
               f"{con_result.clusters_found} clusters")
+        if only_finished:
+            mark_part(conv_dir, data_dir, enrich_model)
 
     # Create/recreate RecallDB and populate with chunks for FTS5
     # (Always rebuild — retrieval params may have changed)
@@ -783,26 +803,30 @@ Just return the label CORRECT or WRONG in a json format with the key \
 as "label"."""
 
 
-def judge_answer(question: str, gold_answer: str, generated_answer: str, client) -> int:
-    """Judge whether the generated answer is correct. Returns 1 or 0."""
+def _judge_model() -> str:
+    """The judge named in eval_config.json; gpt-4o-mini when the file or the name is missing."""
+    try:
+        return judge_named("locomo")
+    except (OSError, ValueError, KeyError):
+        return "gpt-4o-mini"
+
+
+def judge_reply(question: str, gold_answer: str, generated_answer: str, client) -> tuple[str | None, str]:
+    """The judge's label (None when its reply gives no one label) and the reply itself."""
     prompt = JUDGE_PROMPT.format(
         question=question,
         gold_answer=str(gold_answer),
         generated_answer=generated_answer,
     )
     text = _api_call_with_retry(
-        client, [{"role": "user", "content": prompt}], max_tokens=100,
+        client, [{"role": "user", "content": prompt}], max_tokens=100, model=_judge_model(),
     )
+    return read_label(text), text
 
-    # Parse JSON response
-    try:
-        result = json.loads(text)
-        label = result.get("label", "").upper()
-    except json.JSONDecodeError:
-        # Fallback: look for CORRECT/WRONG in text
-        label = "CORRECT" if "CORRECT" in text.upper() else "WRONG"
 
-    return 1 if label == "CORRECT" else 0
+def judge_answer(question: str, gold_answer: str, generated_answer: str, client) -> int:
+    """1 when the judge calls the answer correct, else 0."""
+    return int(judge_reply(question, gold_answer, generated_answer, client)[0] == "CORRECT")
 
 
 # ---------------------------------------------------------------------------
@@ -927,6 +951,8 @@ def run_evaluation(
     knowledge_boost: float | None = None,
     max_knowledge: int | None = None,
     question_order: str = "forward",
+    work_dir: str = "",
+    enriched_from: str = "",
 ) -> dict:
     """Run the full LOCOMO evaluation.
 
@@ -940,6 +966,8 @@ def run_evaluation(
         full_pipeline: Use RecallDB + enrich + consolidate + knowledge graph.
         recalldb: Use RecallDB + FTS5 + embeddings (fast, no MLX).
         enrich_model: MLX model for enrichment/consolidation (default: Ministral-3B).
+        work_dir: Folder that keeps the enriched work, with a mark once it is finished.
+        enriched_from: Such a folder of an earlier run: read, never written.
 
     Returns:
         Summary dict with scores per category and overall.
@@ -968,6 +996,8 @@ def run_evaluation(
 
     end = conv_offset + (max_conversations or len(full_data))
     data_with_idx = list(enumerate(full_data))[conv_offset:end]
+    if enriched_from:
+        require_finished(enriched_from, enrich_model, [f"conv_{i:02d}" for i, _ in data_with_idx])
 
     # Extract date ranges per conversation for temporal prompt injection
     conv_date_ranges: dict[int, str] = {}
@@ -987,7 +1017,15 @@ def run_evaluation(
             print("Falling back to retrieval-only mode.")
             retrieval_only = True
 
-    work_dir = _resolve_work_dir(output_path)
+    kept_dir = Path(work_dir) if work_dir else None
+    if kept_dir:
+        kept_dir.mkdir(parents=True, exist_ok=True)
+        remove_mark(kept_dir)
+        work_dir = kept_dir
+    elif enriched_from:
+        work_dir = Path(tempfile.mkdtemp(prefix="synapt_locomo_"))
+    else:
+        work_dir = _resolve_work_dir(output_path)
 
     # Track RecallDBs that need closing (full pipeline only)
     open_dbs: list = []
@@ -1008,11 +1046,14 @@ def run_evaluation(
         for conv_idx, item in data_with_idx:
             conv_dir = work_dir / f"conv_{conv_idx:02d}"
 
+            if enriched_from:
+                copy_notes(Path(enriched_from) / conv_dir.name / ".synapt" / "recall", conv_dir / ".synapt" / "recall")
             if full_pipeline:
                 print(f"  Conv {conv_idx}: setting up full pipeline...")
                 index, db = setup_full_pipeline_index(
                     item, conv_idx, conv_dir,
                     enrich_model=enrich_model,
+                    only_finished=bool(kept_dir),
                 )
                 open_dbs.append(db)
             elif recalldb:
@@ -1109,7 +1150,8 @@ def run_evaluation(
 
                 # Judge
                 t0 = time.time()
-                j_score = judge_answer(question, gold, generated, client)
+                label, judge_text = judge_reply(question, gold, generated, client)
+                j_score = int(label == "CORRECT")
                 judge_time = time.time() - t0
                 total_judge_time += judge_time
 
@@ -1118,6 +1160,8 @@ def run_evaluation(
                 result_entry.update({
                     "generated_answer": generated,
                     "j_score": j_score,
+                    "judge_label": label,
+                    "judge_reply": judge_text,
                     "f1": round(f1, 4),
                     "generate_time_ms": round(generate_time * 1000, 1),
                     "judge_time_ms": round(judge_time * 1000, 1),
@@ -1148,6 +1192,7 @@ def run_evaluation(
             "dataset": str(dataset_path),
             "pipeline": pipeline_name,
             "enrichment_model": enrich_model_name,
+            "judge_model": _judge_model(),
             "conversations": len(data_with_idx),
             "questions_evaluated": len(all_qa),
             "question_order": question_order,
@@ -1189,6 +1234,7 @@ def run_evaluation(
             all_j = [s for scores in category_scores.values() for s in scores]
             overall_j = sum(all_j) / len(all_j) * 100
             summary["j_score_overall"] = round(overall_j, 2)
+            summary["judge_replies_unread"] = count_unread(results)
 
             # F1 by category
             for cat in sorted(EVAL_CATEGORIES):
@@ -1219,6 +1265,10 @@ def run_evaluation(
             json.dump(results, f, indent=2)
         print(f"\nResults saved to {output_path}/")
 
+        if kept_dir and full_pipeline:
+            write_mark(kept_dir, {f"conv_{i:02d}": kept_dir / f"conv_{i:02d}" / ".synapt" / "recall"
+                                  for i, _ in data_with_idx}, enrich_model)
+
         _audit_finish(audit_ts, summary)
         return summary
 
@@ -1234,7 +1284,7 @@ def run_evaluation(
             except Exception:
                 pass
         # Clean up temp dir
-        if not output_path:
+        if enriched_from or not (output_path or kept_dir):
             shutil.rmtree(work_dir, ignore_errors=True)
 
 
@@ -1243,13 +1293,13 @@ def run_evaluation(
 # ---------------------------------------------------------------------------
 
 def _build_batch_request(custom_id: str, prompt: str, max_tokens: int = 50) -> dict:
-    """Build one JSONL line for OpenAI Batch API."""
+    """Build one JSONL line for OpenAI Batch API. A judge_ line goes to the judge, an answer to gpt-4o-mini."""
     return {
         "custom_id": custom_id,
         "method": "POST",
         "url": "/v1/chat/completions",
         "body": {
-            "model": "gpt-4o-mini",
+            "model": _judge_model() if custom_id.startswith("judge_") else "gpt-4o-mini",
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.0,
             "max_tokens": max_tokens,
@@ -1623,6 +1673,7 @@ def run_batch_evaluation(
         judge_batch_ids = [state["judge_batch_id"]]
     if not judge_batch_ids:
         print("Phase 3: Submitting judging batch...")
+        state["judge_model"] = _judge_model()
         with open(judge_batch_path, "w") as f:
             for r in retrieval_results:
                 prompt = JUDGE_PROMPT.format(
@@ -1638,6 +1689,12 @@ def run_batch_evaluation(
         state["judge_batch_ids"] = judge_batch_ids
         with open(state_path, "w") as f:
             json.dump(state, f)
+
+    # Who judged is who the batch asked, not who the settings name now. A state file from before the name was
+    # kept was always judged by gpt-4o-mini.
+    judge_model = state.get("judge_model", "gpt-4o-mini")
+    if judge_model != _judge_model():
+        print(f"  Reusing the judging batch of {judge_model}; eval_config.json now names {_judge_model()}.")
 
     # Poll for judge batch(es)
     judge_results: dict[str, str] = state.get("judge_results", {})
@@ -1667,12 +1724,8 @@ def run_batch_evaluation(
 
         # Parse judge response
         judge_text = judge_results.get(f"judge_{r['idx']}", "")
-        try:
-            j_result = json.loads(judge_text)
-            label = j_result.get("label", "").upper()
-        except (json.JSONDecodeError, ValueError):
-            label = "CORRECT" if "CORRECT" in judge_text.upper() else "WRONG"
-        j_score = 1 if label == "CORRECT" else 0
+        label = read_label(judge_text)
+        j_score = int(label == "CORRECT")
 
         f1 = token_f1(r["generated_answer"], r["gold_answer"])
 
@@ -1690,6 +1743,8 @@ def run_batch_evaluation(
             "retrieval_recall": r.get("retrieval_recall", 0),
             "generated_answer": r["generated_answer"],
             "j_score": j_score,
+            "judge_label": label,
+            "judge_reply": judge_text,
             "f1": round(f1, 4),
         })
 
@@ -1699,6 +1754,7 @@ def run_batch_evaluation(
         "dataset": str(dataset_path),
         "pipeline": pipeline_name,
         "enrichment_model": enrich_model_name,
+        "judge_model": judge_model,
         "mode": "batch",
         "question_order": question_order,
         "conversations": max_conversations or len(retrieval_results),
@@ -1724,6 +1780,7 @@ def run_batch_evaluation(
 
     all_j = [s for scores in category_scores.values() for s in scores]
     summary["j_score_overall"] = round(sum(all_j) / len(all_j) * 100, 2) if all_j else 0
+    summary["judge_replies_unread"] = count_unread(results)
 
     for cat in sorted(EVAL_CATEGORIES):
         if category_f1[cat]:
@@ -1824,7 +1881,19 @@ def main():
         choices=["forward", "reverse"],
         help="Evaluate questions in forward or reverse order within each conversation.",
     )
+    parser.add_argument(
+        "--work-dir", type=str, default="",
+        help="With --full-pipeline: keep the enriched work here, for --use-enriched.",
+    )
+    parser.add_argument(
+        "--use-enriched", type=str, default="", metavar="DIR",
+        help="With --full-pipeline: take the finished notes of an earlier --work-dir run. "
+             "Enriches nothing and writes nothing in that folder.",
+    )
     args = parser.parse_args()
+    if args.work_dir or args.use_enriched:
+        if not args.full_pipeline or args.batch or (args.work_dir and args.use_enriched):
+            parser.error("--work-dir or --use-enriched, not both, with --full-pipeline and without --batch")
 
     if not args.dataset.exists():
         print(f"Dataset not found at {args.dataset}")
@@ -1873,6 +1942,8 @@ def main():
             knowledge_boost=args.knowledge_boost,
             max_knowledge=args.max_knowledge,
             question_order=args.question_order,
+            work_dir=args.work_dir,
+            enriched_from=args.use_enriched,
         )
 
 

@@ -485,34 +485,43 @@ def test_a_waiting_builder_gets_the_lock_within_two_lock_cycles_of_a_chunked_cat
     # thread-scheduling and machine-load noise cannot make this borderline,
     # and enough chunks (~5800) that the loop is nowhere near finishing when
     # the waiter registers a few hundred ms in.
-    _write_synthetic_transcript(transcript, turns=20_000)
+    #
+    # A host whose disk stalls on some commits can be many times slower than
+    # that, and by a different amount on each run. So the turn count is fitted
+    # to this host's own measured indexing speed: ~10s of work at that speed,
+    # at least 1,000 and at most the original 20,000 turns. No bound below
+    # leans on that speed: once the waiter has been served the indexer is
+    # refused the lock, so its call ends at its next cycle however much of
+    # the file is left.
+    calib_speed_dir = tmp_path / "calib-speed"
+    (calib_speed_dir / "index").mkdir(parents=True)
+    calib_transcript = calib_speed_dir / "calib.jsonl"
+    calib_turns = 2_000
+    calib_size = _write_synthetic_transcript(calib_transcript, turns=calib_turns)
+    calib_result = index_oversize_source(
+        calib_speed_dir / "index",
+        _source(calib_transcript),
+        policy=QueryFreshnessPolicy(
+            age_threshold_seconds=0,
+            byte_trigger=0,
+            step_bytes=4096,
+            byte_cap=10**9,
+            wall_seconds=2.0,
+        ),
+    )
+    indexed_bytes_per_second = calib_result.indexed_now_bytes / max(calib_result.wall_seconds, 1e-3)
+    turns = int(min(20_000, max(1_000, indexed_bytes_per_second * 10.0 / (calib_size / calib_turns))))
+    _write_synthetic_transcript(transcript, turns=turns)
     index_dir = tmp_path / "index"
     index_dir.mkdir()
     data_dir = index_dir.parent
-
-    # Calibrate this host's own lock-cycle rate before running the real
-    # scenario: 50 raw acquire/release round trips on the exact primitive
-    # the indexer's tight release-then-reacquire loop uses, timed directly.
-    # A fixed "< 3.0s" literal here measured Windows' 3.078s for real
-    # (recall CI run 34385340671, windows-latest 3.12) -- Windows file-lock
-    # syscalls are measurably slower than macOS/Linux for this exact
-    # primitive, so the promptness bound below must scale with what THIS
-    # host can actually do, the same way the wall_cap fix's throughput
-    # calibration does, not assume a fixed rate.
-    calib_lock_dir = tmp_path / "calib-lock"
-    calib_lock_dir.mkdir()
-    calib_started = time_module.monotonic()
-    for _ in range(50):
-        calib_fd = _acquire_build_lock(calib_lock_dir, timeout=0)
-        _release_build_lock(calib_fd)
-    per_cycle_seconds = (time_module.monotonic() - calib_started) / 50
 
     policy = QueryFreshnessPolicy(
         age_threshold_seconds=0,
         byte_trigger=0,
         step_bytes=4096,  # small: thousands of lock-cycle iterations
         byte_cap=10**9,  # effectively unbounded: byte_cap must not be the stop reason
-        wall_seconds=60.0,  # generous: wall_cap must not be the stop reason either
+        wall_seconds=600.0,  # generous: wall_cap must not be the stop reason either
     )
 
     waiter_result: dict = {}
@@ -539,12 +548,11 @@ def test_a_waiting_builder_gets_the_lock_within_two_lock_cycles_of_a_chunked_cat
         waiter_result["acquired_at"] = time_module.monotonic()
         waiter_result["fd"] = fd
         if fd is not None:
+            waiter_result["served"] = True
             _release_build_lock(fd)
 
     def _run_indexer():
-        started = time_module.monotonic()
         indexer_result["value"] = index_oversize_source(index_dir, _source(transcript), policy=policy)
-        indexer_result["elapsed"] = time_module.monotonic() - started
 
     # Wait for real evidence the indexer has started its acquire/release
     # cycle, rather than a blind sleep(0.15) assuming that's enough head
@@ -565,6 +573,9 @@ def test_a_waiting_builder_gets_the_lock_within_two_lock_cycles_of_a_chunked_cat
     cycles_with_waiter = [0]
 
     def _acquire_and_signal(*args, **kwargs):
+        if "served" in waiter_result:
+            # The contract is met; the rest of the file is not this test's business.
+            return None
         fd = _real_acquire_build_lock(*args, **kwargs)
         if fd is not None:
             lock_cycle_started.set()
@@ -578,9 +589,9 @@ def test_a_waiting_builder_gets_the_lock_within_two_lock_cycles_of_a_chunked_cat
     try:
         indexer_thread = threading.Thread(target=_run_indexer)
         indexer_thread.start()
-        if not lock_cycle_started.wait(timeout=10.0):
+        if not lock_cycle_started.wait(timeout=60.0):
             raise AssertionError(
-                "indexer never acquired the build lock within 10s of starting"
+                "indexer never acquired the build lock within 60s of starting"
             )
         waiter_thread.start()
         waiter_thread.join(timeout=17.0)
@@ -590,7 +601,7 @@ def test_a_waiting_builder_gets_the_lock_within_two_lock_cycles_of_a_chunked_cat
 
     assert "acquired_at" in waiter_result, "waiter never returned from _acquire_build_lock"
     assert waiter_result["fd"] is not None, "waiter timed out without acquiring the lock"
-    assert "value" in indexer_result, "indexer thread never finished"
+    assert "value" in indexer_result, f"indexer thread never finished ({turns} turns)"
     # At most the cycle already past its marker check when the marker
     # landed, plus one more if the marker landed between that check and
     # the next acquire; without the yield this is thousands.
@@ -615,7 +626,10 @@ def test_a_waiting_builder_gets_the_lock_within_two_lock_cycles_of_a_chunked_cat
     #    the indexer never notices anything happened and completes its
     #    whole call on its own (reproduced locally with 8 added
     #    CPU-spinning processes, and once at 4). This does not violate the
-    #    contract under test -- the waiter was still served in time.
+    #    contract under test -- the waiter was still served in time. Since
+    #    the indexer is refused the lock once the waiter is served, a call
+    #    that has not reached the end of the file by then ends as
+    #    'build_lock' instead.
     # Only byte_cap/wall_cap firing (PARTIAL, but neither lock reason)
     # would mean the fix under test isn't working; that shape still fails
     # below by falling through to the REFRESHED-only assertion.
@@ -624,20 +638,9 @@ def test_a_waiting_builder_gets_the_lock_within_two_lock_cycles_of_a_chunked_cat
     if result.reason == "build_lock_yield":
         assert result.state is QueryFreshnessState.PARTIAL
         assert result.remaining_bytes and result.remaining_bytes > 0
-        # Promptness bound scaled to this host's own calibrated lock-cycle
-        # rate: a generous upper bound on how many cycles could run before
-        # noticing the waiter and yielding (6000, well past the ~5800
-        # chunks the whole 20,000-turn fixture produces), times a 10x
-        # safety margin over the calibrated per-cycle cost, floored at the
-        # original 3.0s so a normal (non-Windows) host keeps its existing
-        # bound.
-        promptness_bound = max(3.0, per_cycle_seconds * 6000 * 10)
-        assert indexer_result["elapsed"] < promptness_bound, (
-            f"indexer took {indexer_result['elapsed']:.2f}s to yield -- "
-            f"too slow to count as noticing the waiter promptly (bound "
-            f"{promptness_bound:.2f}s = max(3.0s, 10x 6000 cycles at "
-            f"{per_cycle_seconds * 1000:.3f}ms/cycle calibrated on this host))"
-        )
+        # How promptly it yielded is the cycle count above, not a time: a
+        # time bound here once failed on Windows' slower file-lock calls
+        # (recall CI run 34385340671) and can fail on a disk that stalls.
     elif result.reason == "build_lock":
         assert result.state is QueryFreshnessState.PARTIAL
     else:
@@ -647,3 +650,93 @@ def test_a_waiting_builder_gets_the_lock_within_two_lock_cycles_of_a_chunked_cat
             f"(expected build_lock_yield, build_lock, or a natural finish "
             f"-- not byte_cap/wall_cap)"
         )
+
+
+def test_a_builder_that_starts_waiting_inside_the_first_held_cycle_is_served_by_the_yield(tmp_path):
+    """The test above lets the waiter start after the indexer's first cycle,
+    so its first try can land in a release-to-reacquire gap and be served
+    with no yield at all; that ending is lawful there, and it cannot tell a
+    working yield from a missing one. Here the waiter is started from inside
+    the indexer's first held cycle, and that cycle is not let go until the
+    waiter's first try has failed and it has gone to sleep. The waiter's
+    marker is then present at the indexer's first release, so the yield
+    check is the only thing between it and the next acquire: with the
+    yield the indexer takes exactly one cycle and stops; without it, it
+    takes the lock again while the waiter sleeps. Only cycles are counted;
+    nothing here depends on how fast the disk is.
+    """
+    import threading
+    import time as time_module
+    from unittest.mock import patch
+
+    import synapt.recall.query_freshness as _qf_module
+    from synapt.recall.cli import _acquire_build_lock, _release_build_lock, build_lock_has_waiter
+
+    transcript = tmp_path / "oversize-session.jsonl"
+    _write_synthetic_transcript(transcript, turns=300)
+    index_dir = tmp_path / "index"
+    index_dir.mkdir()
+    data_dir = index_dir.parent
+    policy = QueryFreshnessPolicy(
+        age_threshold_seconds=0,
+        byte_trigger=0,
+        step_bytes=4096,
+        byte_cap=10**9,
+        wall_seconds=600.0,  # neither cap may be the stop reason
+    )
+
+    waiter_result: dict = {}
+    indexer_result: dict = {}
+    first_try_failed = threading.Event()
+    _real_sleep = time_module.sleep
+
+    def _noting_sleep(seconds):
+        # _acquire_build_lock sleeps only after a try that found the lock held.
+        if threading.current_thread() is waiter_thread:
+            first_try_failed.set()
+        _real_sleep(seconds)
+
+    def _waiter():
+        fd = _acquire_build_lock(data_dir, timeout=60.0)
+        waiter_result["fd"] = fd
+        if fd is not None:
+            _release_build_lock(fd)
+
+    waiter_thread = threading.Thread(target=_waiter)
+    _real_acquire_build_lock = _qf_module._acquire_build_lock
+    cycles = [0]
+    cycles_with_waiter = [0]
+
+    def _acquire_and_start_waiter(*args, **kwargs):
+        fd = _real_acquire_build_lock(*args, **kwargs)
+        if fd is not None:
+            cycles[0] += 1
+            if build_lock_has_waiter(data_dir):
+                cycles_with_waiter[0] += 1
+            if cycles[0] == 1:
+                waiter_thread.start()
+                indexer_result["waiter_failed_in_first_cycle"] = first_try_failed.wait(timeout=60.0)
+        return fd
+
+    def _run_indexer():
+        indexer_result["value"] = index_oversize_source(index_dir, _source(transcript), policy=policy)
+
+    with patch.object(time_module, "sleep", _noting_sleep), patch.object(
+        _qf_module, "_acquire_build_lock", _acquire_and_start_waiter
+    ):
+        indexer_thread = threading.Thread(target=_run_indexer)
+        indexer_thread.start()
+        indexer_thread.join(timeout=120.0)
+        if waiter_thread.ident is not None:
+            waiter_thread.join(timeout=120.0)
+
+    assert not indexer_thread.is_alive() and not waiter_thread.is_alive(), "a thread never finished"
+    assert indexer_result.get("waiter_failed_in_first_cycle"), "the waiter's first try never failed"
+    assert waiter_result.get("fd") is not None, "the waiter was never served"
+    result = indexer_result["value"]
+    assert (cycles[0], cycles_with_waiter[0]) == (1, 0), (
+        f"indexer took {cycles[0]} lock cycles, {cycles_with_waiter[0]} of them with a builder "
+        f"waiting (should yield after its first)"
+    )
+    assert (result.state, result.reason) == (QueryFreshnessState.PARTIAL, "build_lock_yield")
+    assert result.remaining_bytes and result.remaining_bytes > 0

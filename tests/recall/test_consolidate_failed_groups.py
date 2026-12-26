@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import pytest
 
 import synapt.recall.consolidate as cons
+from synapt._models._utils import MODEL_BACKEND_HINT
 from synapt.recall import cli, server
 from synapt.recall.core import project_index_dir
 from synapt.recall.sharding import live_store_path
@@ -129,13 +130,13 @@ def _three(project, **bad):
 
 
 @pytest.mark.parametrize("bad, reason", [
-    ({"down": ["cache", "mail"]}, "Model: model went away"),
+    ({"down": ["cache", "mail"]}, f"Model: RuntimeError: {MODEL_BACKEND_HINT.rstrip('.')}"),
     ({"garbled": ["cache", "mail"]}, "the model's reply could not be read"),
 ])
 def test_failed_groups_are_said_and_the_next_plain_run_reads_them(project, bad, reason):
     code, out, _ = _three(project, **bad)
     assert code == 1
-    assert f"1 of 3 groups done, 2 failed: {reason}." in out and "Done!" not in out
+    assert f"1 of 3 groups done, 2 failed: {reason}. The next run tries the failed ones again." in out and "Done!" not in out
     assert "Knowledge nodes: 1 created" in out
     assert project.meta("last_consolidation_ts")
 
@@ -278,7 +279,7 @@ def test_the_tool_says_it_too(project, monkeypatch):
         project.write(topic)
     monkeypatch.setattr(cons, "_get_consolidation_client", lambda *a, **k: Model(down=["mail"]))
     text = server.recall_consolidate()
-    assert text.startswith("Consolidation incomplete: 1 of 2 groups done, 1 failed: Model: model went away.")
+    assert text.startswith(f"Consolidation incomplete: 1 of 2 groups done, 1 failed: Model: RuntimeError: {MODEL_BACKEND_HINT}")
     assert "Knowledge nodes: 1 created" in text
 
 

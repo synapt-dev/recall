@@ -10,6 +10,7 @@
 
 ## Premium Boundary
 
+<!-- A sentence is enough: say that your change belongs in this open repository, and why. -->
 **Premium boundary**: <!-- Confirm this change belongs in OSS, not the premium package, and briefly say why. -->
 
 ## Test Plan

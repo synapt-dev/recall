@@ -26,7 +26,9 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 from synapt.recall.sharding import is_sharded, list_shards, shard_name_for_index
-from synapt.recall.storage import RecallDB, _schema_reads_alone, load_embedding_matrix
+from synapt.recall.storage import (
+    RecallDB, _ReadByQuery, _chunk_content_digest, _chunks_newest_first, _schema_reads_alone, load_embedding_matrix,
+)
 
 
 def _flat_vector_count(path: Path) -> "int | None":
@@ -212,10 +214,17 @@ class ShardedRecallDB:
         """
         if is_sharded(index_dir):
             index_db = RecallDB(index_dir / "index.db", deadline=deadline)
-            shard_paths = list_shards(cls._data_shard_dir(index_dir))
-            data_dbs = [RecallDB(p, deadline=deadline) for p in shard_paths]
-            if not shard_paths:
-                data_dbs = cls._stranded_base(index_dir, immutable=False)
+            data_dbs: list[RecallDB] = []
+            try:
+                shard_paths = list_shards(cls._data_shard_dir(index_dir))
+                for p in shard_paths:
+                    data_dbs.append(RecallDB(p, deadline=deadline))
+                if not shard_paths:
+                    data_dbs = cls._stranded_base(index_dir, immutable=False)
+            except Exception:
+                # Nothing owns these yet, and on Windows an open one is the next reader's refusal.
+                cls._close_all([index_db, *data_dbs])
+                raise
             read_only = frozenset(range(1, len(data_dbs) + 1)) if not shard_paths else frozenset()
             return cls(index_db, data_dbs, read_only)
 
@@ -233,18 +242,29 @@ class ShardedRecallDB:
         """
         if is_sharded(index_dir):
             index_db = RecallDB.open_readonly(index_dir / "index.db", immutable=immutable)
+            data_dbs: list[RecallDB] = []
             try:
                 shard_paths = list_shards(cls._data_shard_dir(index_dir))
-                data_dbs = [RecallDB.open_readonly(p, immutable=immutable) for p in shard_paths]
+                for p in shard_paths:
+                    data_dbs.append(RecallDB.open_readonly(p, immutable=immutable))
                 if not shard_paths:
                     data_dbs = cls._stranded_base(index_dir, immutable=immutable)
             except Exception:
-                index_db.close()
+                cls._close_all([index_db, *data_dbs])
                 raise
             read_only = frozenset(range(1, len(data_dbs) + 1)) if not shard_paths else frozenset()
             return cls(index_db, data_dbs, read_only)
 
         return cls(RecallDB.open_readonly(index_dir / "recall.db", immutable=immutable), [])
+
+    @staticmethod
+    def _close_all(dbs: list[RecallDB]) -> None:
+        """Close each of *dbs* for an open that failed; a close that fails does not hide the open's error."""
+        for db in dbs:
+            try:
+                db.close()
+            except Exception:
+                logger.debug("close after a failed open: %s", db.path, exc_info=True)
 
     @staticmethod
     def _stranded_base(index_dir: Path, immutable: bool = False) -> list[RecallDB]:
@@ -296,6 +316,10 @@ class ShardedRecallDB:
 
     def save_knowledge_nodes(self, nodes: list[dict]) -> None:
         self._index.save_knowledge_nodes(nodes)
+
+    def write_lock(self):
+        """The write lock of index.db, where the facts are; the data shards stay free."""
+        return self._index.write_lock()
 
     def upsert_knowledge_node(self, node: dict) -> None:
         self._index.upsert_knowledge_node(node)
@@ -832,26 +856,25 @@ class ShardedRecallDB:
         if not self._data_dbs:
             return self._index.content_hash()
 
-        import hashlib
-
         def _rows(db: RecallDB):
             return db._conn.execute(
                 "SELECT timestamp, rowid, id, user_text, assistant_text, tool_content "
                 "FROM chunks ORDER BY timestamp DESC, rowid DESC"
             )
 
-        h = hashlib.sha256()
-        merged = heapq.merge(
-            *(_rows(db) for db in self._data_dbs),
-            key=lambda row: (row[0], row[1]),
-            reverse=True,
-        )
-        for _, _, chunk_id, user_text, assistant_text, tool_content in merged:
-            h.update(
-                f"{chunk_id}|{user_text or ''}|{assistant_text or ''}|{tool_content or ''}\n"
-                .encode()
-            )
-        return h.hexdigest()[:16]
+        def _merged(walks):
+            return heapq.merge(*walks, key=lambda row: (row[0], row[1]), reverse=True)
+
+        # Each shard in rowid ranges, as RecallDB.content_hash does; one shard the ranges cannot read sends all to the query.
+        walks = [_chunks_newest_first(db._conn) for db in self._data_dbs]
+        try:
+            return _chunk_content_digest(_merged(walks))
+        except _ReadByQuery:
+            pass
+        finally:
+            for walk in walks:
+                walk.close()   # ends each shard's read transaction before the query below reads it again
+        return _chunk_content_digest(_merged(_rows(db) for db in self._data_dbs))
 
     def chunk_session_map(self) -> dict[int, str]:
         """Return a global ``{rowid: session_id}`` mapping for all chunks."""

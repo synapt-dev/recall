@@ -608,7 +608,7 @@ class TestDedupKnowledgeNodes(unittest.TestCase):
         )
         n1.updated_at = "2026-01-01T00:00:00"
         n2 = KnowledgeNode.create(
-            content="Train on Alfred eval set, test on Batman — never train and test on the same benchmark",
+            content="Train on Alfred eval set, test on Batman; never train and test on the same benchmark",
             category="convention",
         )
         n2.updated_at = "2026-03-01T00:00:00"
@@ -639,7 +639,7 @@ class TestDedupKnowledgeNodes(unittest.TestCase):
         """Survivor should be the node with the most recent updated_at."""
         from synapt.recall.knowledge import dedup_knowledge_nodes
         old = KnowledgeNode.create(
-            content="Use A100 GPU for training large models always",
+            content="Use the A100 GPU for training large models",
             category="infrastructure",
         )
         old.updated_at = "2026-01-01T00:00:00"
@@ -671,7 +671,7 @@ class TestDedupKnowledgeNodes(unittest.TestCase):
         )
         n1.updated_at = "2026-01-01T00:00:00"
         n2 = KnowledgeNode.create(
-            content="Use A100 GPU for training large models always",
+            content="Use the A100 GPU for training large models",
             category="infrastructure",
             source_sessions=["sess-C"],
         )
@@ -697,7 +697,7 @@ class TestDedupKnowledgeNodes(unittest.TestCase):
         )
         n1.updated_at = "2026-01-01T00:00:00"
         n2 = KnowledgeNode.create(
-            content="Always use A100 GPU for training 8B parameter models on cluster nodes",
+            content="Always use A100 GPU for training 8B parameter models on the cluster.",
             category="infrastructure",
         )
         n2.updated_at = "2026-03-01T00:00:00"
@@ -728,13 +728,13 @@ class TestDedupKnowledgeNodes(unittest.TestCase):
         )
         n1.updated_at = "2026-01-01T00:00:00"
         n2 = KnowledgeNode.create(
-            content="Use A100 GPU for training large models always",
+            content="Use the A100 GPU for training large models",
             category="infrastructure",
             source_sessions=["sess-B"],
         )
         n2.updated_at = "2026-02-01T00:00:00"
         n3 = KnowledgeNode.create(
-            content="Use A100 GPU for training large models on cloud",
+            content="Use an A100 GPU for training the large models",
             category="infrastructure",
             source_sessions=["sess-C"],
         )

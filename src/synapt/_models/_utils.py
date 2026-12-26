@@ -4,6 +4,48 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
+
+# What a person can do about a failed model call or store read, since the line names only the error's kind. Our own
+# words: no address, no host, nothing taken from the error.
+MODEL_FETCH_HINT = ("The model is fetched once from the Hugging Face hub and then read from the local cache: check the "
+                    "network, the proxy setting and the cache folder.")
+MODEL_BACKEND_HINT = ("The model backend did not answer: check that it is installed or running, the network and the "
+                      "proxy setting.")
+STORE_HINT = "check that the folder and its files can be read."
+
+
+class KindOnlyError(RuntimeError):
+    """An error whose text recall built from an error's kind and a fixed hint, so it can be shown whole."""
+
+
+def error_kind_line(exc: BaseException, hint: str) -> str:
+    """What a log line, a screen or a reply may say of ``exc``: its kind and ``hint``, never a library's text.
+
+    A library that cannot parse a proxy address (a password holding '#', '/' or '?', or ':' typed for '@') puts the
+    address into its error, password and all, and such a text cannot be told from a harmless one. Three texts pass:
+    a KindOnlyError's, which is ours, a missing module's, which the import system writes from a name, and an error
+    SQLite reports (such as a full disk), which says what to do, as sqlite_error_text gives it.
+    """
+    if isinstance(exc, sqlite3.Error):
+        return sqlite_error_text(exc)
+    if isinstance(exc, (KindOnlyError, ModuleNotFoundError)):
+        return str(exc)
+    return f"{type(exc).__name__}: {hint}"
+
+
+def sqlite_error_text(exc: sqlite3.Error) -> str:
+    """What may be shown of a sqlite3 error: its text, cut before the stored text where it quotes one.
+
+    SQLite's own words (a full disk, a lock, a damaged file) say what to do. The one error known to quote a stored
+    text is Python's "Could not decode to UTF-8 column '...' with text '...'", which quotes the whole stored text, and
+    that can hold anything a session held, a proxy address and its password too. Only the part before " with text "
+    is kept: the column's name says what is damaged.
+    """
+    text = str(exc)
+    if text.startswith("Could not decode to UTF-8"):
+        return text.split(" with text ", 1)[0]
+    return text
 
 
 def read_adapter_config(model: str) -> dict | None:

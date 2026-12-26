@@ -25,6 +25,7 @@ docstring in ``sharded_db.py`` for the disclosed follow-up scope.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import shutil
@@ -40,27 +41,72 @@ GENERATIONS_DIRNAME = "generations"
 CURRENT_FILENAME = "CURRENT"
 
 
-def _atomic_replace_with_retry(
-    src, dst, *, attempts: int = 10, base_delay: float = 0.01, max_delay: float = 0.2
-) -> None:
-    """``os.replace(src, dst)`` with a bounded retry on Windows PermissionError.
+RETRY_ATTEMPTS = 10
+RETRY_BASE_DELAY = 0.01
+RETRY_MAX_DELAY = 0.2
 
-    On Windows (``os.name == "nt"``) a concurrent handle on *dst* -- a reader,
-    or a second writer holding CURRENT open -- makes the replace fail with
-    access-denied (WinError 5); POSIX ``rename`` has no such constraint
-    (seen as ``WinError 5`` in CI on the ``.CURRENT.tmp -> CURRENT``
-    switch). Retry with capped exponential backoff, then re-raise so a
-    genuinely stuck switch fails LOUDLY -- never a silent skip. On POSIX a
-    PermissionError is a real permission problem and is raised at once.
+
+def _on_windows() -> bool:
+    return os.name == "nt"
+
+
+def _retry_delays(
+    attempts: int | None = None, base_delay: float | None = None, max_delay: float | None = None
+) -> list[float]:
+    """The sleeps between the tries of ``_retry_on_windows``: one fewer than the tries, and none off Windows.
+
+    The module constants are read here, at the call, so the count a message names is the count that ran."""
+    if not _on_windows():
+        return []
+    attempts = RETRY_ATTEMPTS if attempts is None else attempts
+    base_delay = RETRY_BASE_DELAY if base_delay is None else base_delay
+    max_delay = RETRY_MAX_DELAY if max_delay is None else max_delay
+    return [min(base_delay * (2 ** i), max_delay) for i in range(attempts - 1)]
+
+
+def _retry_on_windows(fn, **schedule):
+    """``fn()`` with a bounded retry on Windows PermissionError, for both sides of the CURRENT switch.
+
+    On Windows a handle on CURRENT makes the other side fail with access-denied: a reader's makes the
+    ``os.replace`` fail (seen as ``WinError 5`` in CI on the ``.CURRENT.tmp -> CURRENT`` switch), and the
+    switch's own makes a reader's open fail (errno 13, a sharing violation, with no winerror to test). Retry
+    with capped exponential backoff, then re-raise so a genuinely stuck file fails LOUDLY -- never a silent
+    skip. On POSIX a PermissionError is a real permission problem and is raised at once. Each try calls *fn*
+    anew and returns what that try got; nothing is kept between tries.
     """
-    for i in range(attempts):
+    for delay in _retry_delays(**schedule):
         try:
-            os.replace(src, dst)
-            return
+            return fn()
         except PermissionError:
-            if os.name != "nt" or i == attempts - 1:
-                raise
-            time.sleep(min(base_delay * (2 ** i), max_delay))
+            time.sleep(delay)
+    return fn()
+
+
+def _atomic_replace_with_retry(src, dst, **schedule) -> None:
+    """``os.replace(src, dst)`` with the bounded Windows retry of ``_retry_on_windows``."""
+    _retry_on_windows(lambda: os.replace(src, dst), **schedule)
+
+
+class PointerUnreadable(PermissionError):
+    """CURRENT could not be read on any try. Never None in its place: None means "no generation yet", and a
+    reader that took it would search the flat layout, an empty or an older store, without a word.
+
+    Its text is ours alone (the pointer's path and the counts the retry used) because it reaches a person at
+    the prompt and, through the server's reply, a model."""
+
+    def __init__(self, path: Path, delays: Sequence[float]) -> None:
+        if delays:
+            text = (
+                f"could not read the index pointer {path} after {len(delays) + 1} tries over "
+                f"{round(sum(delays), 2):g} s (Permission denied). If a build is running, search again in a "
+                f"moment; if not, check who may read this file."
+            )
+        else:
+            text = f"could not read the index pointer {path} (Permission denied); check who may read this file."
+        super().__init__(errno.EACCES, text)
+
+    def __str__(self) -> str:
+        return self.strerror
 
 
 def generations_root(index_dir: Path) -> Path:
@@ -81,12 +127,17 @@ def read_current_generation(index_dir: Path) -> str | None:
     """Read the CURRENT pointer. None if this index has never published
     a generation (a fresh index, or one not yet migrated onto this
     system -- both are indistinguishable to a reader, and both are
-    correctly "no generation yet")."""
+    correctly "no generation yet").
+
+    On Windows the switch holds CURRENT for a moment, and a read in that moment is refused: it is tried
+    again on the writer's schedule. A pointer that still cannot be read raises ``PointerUnreadable``."""
     current_path = index_dir / CURRENT_FILENAME
     try:
-        content = current_path.read_text(encoding="utf-8").strip()
+        content = _retry_on_windows(lambda: current_path.read_text(encoding="utf-8")).strip()
     except FileNotFoundError:
         return None
+    except PermissionError as exc:
+        raise PointerUnreadable(current_path, _retry_delays()) from exc
     return content or None
 
 
@@ -347,6 +398,7 @@ def rebuild_and_publish(
 
     A stop (memory pressure, Ctrl-C) or an error removes the part copy it
     interrupts: no reader can see it, and each one is the size of the store.
+    When CURRENT cannot be read then, the copy is kept and the stop is raised.
 
     On a successful publish, also garbage-collects every generation
     except the new CURRENT and the one it superseded (see
@@ -359,10 +411,21 @@ def rebuild_and_publish(
     except BaseException:
         # Asked of CURRENT and not of a flag: the stop can land just after the switch, and then this
         # copy is the live one.
-        if part and read_current_generation(index_dir) != part["name"]:
+        if part:
+            # Our own writing handle, closed whatever CURRENT says: Windows cannot delete an open file, so a kept copy
+            # left open here would outlive the next build's gc_old_generations. A copy that went live closed it
+            # already, and a second close does nothing.
             if part.get("db") is not None:
-                part["db"].close()  # Windows cannot delete an open file
-            shutil.rmtree(generation_dir(index_dir, part["name"]), ignore_errors=True)
+                part["db"].close()
+            try:
+                live = read_current_generation(index_dir)
+            except OSError as exc:
+                # It may be the live one, so it stays, and the stop below is raised and not this error. If it is
+                # not live, the next build's gc_old_generations removes it.
+                logger.warning("Kept the part copy %s: the index pointer could not be read: %s", part["name"], exc)
+            else:
+                if live != part["name"]:
+                    shutil.rmtree(generation_dir(index_dir, part["name"]), ignore_errors=True)
         raise
 
 

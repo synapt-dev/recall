@@ -753,3 +753,18 @@ def test_status_tool_is_registered():
     server.register_tools(FakeMCP())
     assert "recall_build" in registered
     assert "recall_build_status" in registered
+
+
+@pytest.mark.parametrize(
+    "phase", ["stopped_before_save", "stopped_first_build", "stopped_after_save", "stopped_unsure_save"]
+)
+def test_a_running_receipt_may_hold_every_phase_a_stopped_build_reports(tmp_path, phase):
+    from synapt.recall import server
+    from synapt.recall.cli import BUILD_NOT_FINISHED
+
+    assert phase in BUILD_NOT_FINISHED
+    receipt = _running_receipt("build_0123456789ab", os.getpid())
+    receipt["phase"] = phase
+    server._write_build_receipt(tmp_path.resolve(), receipt)
+    path = server._build_receipt_path(tmp_path.resolve(), receipt["build_id"])
+    assert server._read_build_receipt(path)["phase"] == phase

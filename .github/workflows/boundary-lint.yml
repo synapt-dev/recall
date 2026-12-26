@@ -25,7 +25,7 @@ jobs:
             "_detect_gr2_agent:_detect_gr2_agent"
           )
 
-          # Files to scan: Python source and config, excluding tests and this workflow.
+          # Files to scan: Python source and config, tests included; only the directories below and this workflow are left out.
           INCLUDE=(
             --include='*.py'
             --include='*.toml'
@@ -56,13 +56,9 @@ jobs:
           if [ "$EXIT_CODE" -ne 0 ]; then
             echo ""
             echo "============================================================"
-            echo "BOUNDARY VIOLATION: Premium markers found in OSS code."
-            echo ""
-            echo "Identity, org, and workspace-context code belongs in"
-            echo "the premium package, not in this repo."
-            echo ""
-            echo "See: the internal premium boundary policy doc."
-            echo "See: CLAUDE.md -> Premium Boundary Policy -> Identity test"
+            echo "A name that must not appear in this repository was found at the"
+            echo "lines above; rename or remove it, or, if you think this check is"
+            echo "wrong, say so in your pull request."
             echo "============================================================"
             exit 1
           fi

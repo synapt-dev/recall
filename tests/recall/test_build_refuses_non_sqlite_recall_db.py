@@ -1,7 +1,7 @@
 """`synapt recall build` on a recall.db that is not a SQLite database refuses and leaves it untouched.
 
-The file holds knowledge nodes, pending contradictions and the access log; a build cannot regenerate any
-of them from transcripts. So the build must neither crash with a bare `file is not a database` traceback
+The file holds pending contradictions, the access log and any fact that is not in knowledge.jsonl; a build
+cannot regenerate any of them. So the build must neither crash with a bare `file is not a database` traceback
 nor reach `TranscriptIndex.load`'s repair, which unlinks a corrupt non-sharded recall.db.
 
 Every row writes a corrupt recall.db, so the fixture asserts the resolved index dir is inside tmp_path

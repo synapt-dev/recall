@@ -59,12 +59,14 @@ elif moment == "the new index is built":
     core.TranscriptIndex.save = ends
 elif moment == "the index is in place":
     archive._merge_transcript_archives = ends
-elif moment == "the earlier index is not removed yet":
-    def kept(path, **kwargs):
-        if inside(path) and (index / "recall.db").exists():
+elif moment == "the first transcript is half taken in":
+    # Ends right after the transcript is put in place, before its folder beside it is cleaned up; tempfile may
+    # hold a copy of shutil.rmtree of its own, so the stop is at the os.replace that transcript_copy makes.
+    def placed(src, dst, *args, **kwargs):
+        moved(src, dst, *args, **kwargs)
+        if inside(dst) and pathlib.Path(src).parent.name.startswith(".take-in-") and pathlib.Path(src).parent != pathlib.Path(dst).parent:
             os._exit(9)
-        return gone(path, **kwargs)
-    gone, shutil.rmtree = shutil.rmtree, kept
+    moved, os.replace = os.replace, placed
 archive.import_recall_archive(root, packed, mode="merge")
 """
 
@@ -91,6 +93,17 @@ def stopped(root, packed, moment):
     assert done.returncode == 9, f"the merge was not stopped: {done.returncode} {done.stderr[-800:]}"
 
 
+def built(root, home):
+    """Run a real `synapt recall build` in *root*, in a process of its own."""
+    home.mkdir()
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("SYNAPT_", "GRIPSPACE_", "CLAUDE_", "HF_"))}
+    done = subprocess.run([sys.executable, "-c", "from synapt.cli import main; main()", "recall", "build", "--no-embeddings"],
+                          cwd=root, capture_output=True, text=True, timeout=120,
+                          env={**clean, "HOME": str(home), "USERPROFILE": str(home), "HF_HUB_OFFLINE": "1"})
+    assert done.returncode == 0, done.stdout[-800:] + done.stderr[-800:]
+    return done
+
+
 def facts(root):
     return sorted(n["id"] for n in _load_index_state(project_index_dir(root), with_text=False)[2])
 
@@ -110,7 +123,7 @@ def both(root):
 
 
 MOMENTS = ("the store has no database", "half of the database is copied", "half of the reminders are written",
-           "the new index is built", "the index is in place", "the earlier index is not removed yet")
+           "the new index is built", "the index is in place", "the first transcript is half taken in")
 
 
 @pytest.mark.parametrize("moment", MOMENTS)
@@ -119,7 +132,9 @@ def test_the_same_import_again_finishes_a_stopped_one(two, moment):
     stopped(root, packed, moment)
     import_recall_archive(root, packed, mode="merge")
     both(root)
-    assert sorted(p.name for p in project_data_dir(root).iterdir() if p.name.startswith("index")) == ["index"]
+    folders = sorted(p.name for p in project_data_dir(root).iterdir() if p.name.startswith("index"))
+    assert folders[0] == "index" and len(folders) > 1
+    assert all(name.startswith("index.before-import-") for name in folders[1:]), "no half copy is left"
 
 
 def test_a_half_copy_beside_no_index_is_gone_after_the_next_import(two):
@@ -213,20 +228,14 @@ def test_after_a_missing_index_the_import_names_the_build_that_brings_the_turns_
     assert [n for n in notes if "`synapt recall build`" in n], notes
     assert "words that stood" not in " ".join(turns(root))
 
-    home = tmp_path / "home"
-    home.mkdir()
-    clean = {k: v for k, v in os.environ.items() if not k.startswith(("SYNAPT_", "GRIPSPACE_", "CLAUDE_", "HF_"))}
-    done = subprocess.run([sys.executable, "-c", "from synapt.cli import main; main()", "recall", "build", "--no-embeddings"],
-                          cwd=root, capture_output=True, text=True, timeout=120,
-                          env={**clean, "HOME": str(home), "USERPROFILE": str(home), "HF_HUB_OFFLINE": "1"})
-    assert done.returncode == 0, done.stdout[-800:] + done.stderr[-800:]
+    done = built(root, tmp_path / "home")
     assert "words that stood" in " ".join(turns(root)), done.stdout[-800:]
     assert "user-sess-other" in " ".join(turns(root))
 
 
 def test_a_merge_with_an_index_asks_for_no_build(two, tmp_path):
     root, packed = two
-    assert import_notes(import_recall_archive(root, packed, mode="merge")) == []
+    assert "build" not in " ".join(import_notes(import_recall_archive(root, packed, mode="merge")))
     fresh = tmp_path / "fresh"
     fresh.mkdir()
     assert import_notes(import_recall_archive(fresh, packed, mode="merge")) == []

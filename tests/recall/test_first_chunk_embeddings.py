@@ -221,6 +221,7 @@ def test_R8b_a_build_gets_its_own_child_while_queries_keep_the_shared_one(monkey
     shared = emb.ChildEmbeddings()
     monkeypatch.setattr(emb, "get_embedding_provider", lambda prefer_local=True: shared)
     monkeypatch.delenv("RECALL_EMBED_BUILD_NICE", raising=False)
+    monkeypatch.setattr(emb, "available_memory_bytes", lambda: 64 * 1024 ** 3)  # room for two helpers
     built = emb.get_build_embedding_provider()
     assert built is not shared and built._nice == emb.DEFAULT_BUILD_NICE
     monkeypatch.setenv("RECALL_EMBED_BUILD_NICE", "0")

@@ -4409,9 +4409,11 @@ def migrate_channels_to_global(
                 new_messages.append(msg)
 
         if new_messages:
-            with open(target_file, "a", encoding="utf-8") as f:
+            from synapt.recall._filelock import lock_exclusive, write_line
+            with open(target_file, "a+", encoding="utf-8") as f:
+                lock_exclusive(f)
                 for msg in new_messages:
-                    f.write(json.dumps(msg) + "\n")
+                    write_line(f, json.dumps(msg))
 
     # Migrate cursors from local channels.db to global _state.db
     local_db = local_dir / "channels.db"

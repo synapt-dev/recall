@@ -25,6 +25,7 @@ from pathlib import Path
 
 import re
 
+from synapt.recall._transcript_line import read_entry
 from synapt.recall.core import TranscriptChunk, _short_sid, project_archive_dir
 from synapt.recall.scrub import scrub_string, scrub_text, scrub_value
 from synapt.recall.transcript_copy import CopyBudget, update_copies
@@ -227,7 +228,7 @@ def _session_cwd_uncached(path: Path) -> Path | None:
     miss (recall#1125).
     """
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, "rb") as f:
             scanned = 0
             for line in f:
                 line = line.strip()
@@ -236,14 +237,13 @@ def _session_cwd_uncached(path: Path) -> Path | None:
                 scanned += 1
                 if scanned > _SESSION_CWD_SCAN_LINE_CAP:
                     return None
-                try:
-                    entry = json.loads(line)
-                except (json.JSONDecodeError, RecursionError):
+                entry = read_entry(line)
+                if entry is None:
                     continue
                 if entry.get("type") != "session_meta":
                     return None
                 cwd = entry.get("payload", {}).get("cwd", "")
-                if not cwd:
+                if not cwd or not isinstance(cwd, str):
                     return None
                 try:
                     return Path(cwd).resolve()
@@ -255,36 +255,31 @@ def _session_cwd_uncached(path: Path) -> Path | None:
 
 
 def is_codex_transcript(path: Path) -> bool:
-    """True when *path* looks like a Codex CLI transcript."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except (json.JSONDecodeError, RecursionError):
-                    continue
-                return entry.get("type") == "session_meta"
-    except OSError:
-        return False
+    """True when *path* looks like a Codex CLI transcript. A file that cannot be read raises: it is not known."""
+    with open(path, "rb") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            entry = read_entry(line)
+            if entry is None:
+                continue
+            return entry.get("type") == "session_meta"
     return False
 
 
 def transcript_session_id(path: Path) -> str:
     """The session id a build gives *path*, read from its first entry only."""
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, "rb") as f:
             for line in f:
-                try:
-                    entry = json.loads(line)
-                except (json.JSONDecodeError, RecursionError):
+                entry = read_entry(line)
+                if entry is None:
                     continue
                 if entry.get("type") == "session_meta":
-                    return entry.get("payload", {}).get("id", path.stem)
+                    return entry.get("payload", {}).get("id") or path.stem
                 break
-    except (OSError, UnicodeDecodeError, AttributeError):
+    except OSError:
         pass
     return path.stem
 
@@ -398,6 +393,13 @@ def _blocks_and_texts(blocks: list[dict]) -> list[tuple[dict, str]]:
     return list(zip(blocks, scrub_value([block.get("text", "") for block in blocks])))
 
 
+def _blocks(content) -> list[dict]:
+    """The blocks of a message. A plain string is one block without a type."""
+    if isinstance(content, str):
+        return [{"text": content}]
+    return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+
+
 def parse_codex_transcript(
     path: Path,
     seen_uuids: set[str] | None = None,
@@ -443,7 +445,7 @@ def parse_codex_transcript(
     def _record_custom_tool_call(payload: dict) -> None:
         """Record a custom Codex tool-call envelope with an input summary."""
         nonlocal current_custom_tool_summaries, current_custom_tool_summaries_omitted
-        tool_name = payload.get("name", "unknown")
+        tool_name = payload.get("name") or "unknown"
         current_tools.append(tool_name)
         args = payload.get("arguments", payload.get("input", ""))
         if not isinstance(args, str):
@@ -458,7 +460,7 @@ def parse_codex_transcript(
                 if cmd:
                     summary = cmd[:_CUSTOM_TOOL_SUMMARY_LIMIT]
                     current_files.extend(_extract_file_paths(cmd))
-            except (json.JSONDecodeError, TypeError):
+            except (json.JSONDecodeError, TypeError, AttributeError):
                 pass
         if current_custom_tool_summaries < _CUSTOM_TOOL_SUMMARY_COUNT:
             current_tool_summaries.append(f"[{tool_name}] {summary}")
@@ -530,77 +532,116 @@ def parse_codex_transcript(
         chunks.append(chunk)
         turn_index += 1
 
-    try:
-        with open(path, encoding="utf-8") as f:
-            if start_offset:
-                f.seek(start_offset)
-            for line in f:
-                line_bytes = len(line.encode("utf-8"))
-                if stop_offset is not None and current_offset + line_bytes > stop_offset:
-                    break
-                line = line.strip()
-                if not line:
+    with open(path, "rb") as f:  # as bytes: the offsets count them, whatever a line ends in
+        if start_offset:
+            f.seek(start_offset)
+        for line in f:
+            line_bytes = len(line)
+            if stop_offset is not None and current_offset + line_bytes > stop_offset:
+                break
+            line = line.strip()
+            if not line:
+                current_offset += line_bytes
+                continue
+
+            entry = read_entry(line)
+            if entry is None:
+                current_offset += line_bytes
+                continue
+
+            entry_type = entry.get("type", "")
+            timestamp = entry.get("timestamp", "")
+            payload = entry.get("payload", {})
+
+            if entry_type == "session_meta":
+                # Extract session ID from metadata
+                named = session_id_override or payload.get("id") or session_id or path.stem
+                if named == session_id and session_id in seen_uuids:
+                    current_offset += line_bytes
+                    continue  # the same session, named once more in this file
+                session_id = named
+                if session_id in seen_uuids:
+                    return []  # Already indexed
+                seen_uuids.add(session_id)
+
+            elif entry_type == "response_item":
+                payload_type = payload.get("type", "")
+                role = payload.get("role", "")
+                content_blocks = _blocks(payload.get("content"))
+                phase = payload.get("phase", "")
+
+                # Handle function calls first (no role field)
+                if payload_type == "function_call":
+                    # Keep legacy function-call summary semantics unchanged.
+                    tool_name = payload.get("name") or "unknown"
+                    current_tools.append(tool_name)
+                    args = payload.get("arguments", "")
+                    if isinstance(args, str):
+                        args = scrub_string(args)
+                    if isinstance(args, str) and len(args) < 500:
+                        try:
+                            args_parsed = json.loads(args)
+                            cmd = args_parsed.get("cmd", "")
+                            if cmd:
+                                current_tool_summaries.append(f"[{tool_name}] {cmd}")
+                                current_files.extend(_extract_file_paths(cmd))
+                        except (json.JSONDecodeError, TypeError, AttributeError):
+                            current_tool_summaries.append(f"[{tool_name}] {args[:200]}")
                     current_offset += line_bytes
                     continue
 
-                try:
-                    entry = json.loads(line)
-                except (json.JSONDecodeError, RecursionError):
+                if payload_type == "custom_tool_call":
+                    _record_custom_tool_call(payload)
                     current_offset += line_bytes
                     continue
 
-                entry_type = entry.get("type", "")
-                timestamp = entry.get("timestamp", "")
-                payload = entry.get("payload", {})
+                if payload_type in {"function_call_output", "custom_tool_call_output"}:
+                    # Tool output is deliberately handled as a no-op: call metadata
+                    # above is enough for transcript recall, while output can be noisy.
+                    current_offset += line_bytes
+                    continue
 
-                if entry_type == "session_meta":
-                    # Extract session ID from metadata
-                    session_id = session_id_override or payload.get("id", path.stem)
-                    if session_id in seen_uuids:
-                        return []  # Already indexed
-                    seen_uuids.add(session_id)
+                if role == "user":
+                    # New user turn — flush previous
+                    _flush_turn(current_offset)
+                    current_user_text = ""
+                    current_assistant_texts = []
+                    current_commentary_texts = []
+                    current_tools = []
+                    current_files = []
+                    current_tool_summaries = []
+                    current_custom_tool_summaries = 0
+                    current_custom_tool_summaries_omitted = 0
+                    current_timestamp = timestamp
+                    turn_start_offset = current_offset
 
-                elif entry_type == "response_item":
-                    payload_type = payload.get("type", "")
-                    role = payload.get("role", "")
-                    content_blocks = payload.get("content", [])
-                    phase = payload.get("phase", "")
+                    said = [b for b in content_blocks if not (b.get("text") or "").startswith(_NOT_SAID)]
+                    for block, text in _blocks_and_texts(said):
+                        if block.get("type") in ("input_text", None) and text:
+                            current_user_text += scrub_text(text) + "\n"
 
-                    # Handle function calls first (no role field)
-                    if payload_type == "function_call":
-                        # Keep legacy function-call summary semantics unchanged.
-                        tool_name = payload.get("name", "unknown")
-                        current_tools.append(tool_name)
-                        args = payload.get("arguments", "")
-                        if isinstance(args, str):
-                            args = scrub_string(args)
-                        if isinstance(args, str) and len(args) < 500:
-                            try:
-                                args_parsed = json.loads(args)
-                                cmd = args_parsed.get("cmd", "")
-                                if cmd:
-                                    current_tool_summaries.append(f"[{tool_name}] {cmd}")
-                                    current_files.extend(_extract_file_paths(cmd))
-                            except (json.JSONDecodeError, TypeError):
-                                current_tool_summaries.append(f"[{tool_name}] {args[:200]}")
-                        current_offset += line_bytes
-                        continue
+                elif role == "assistant":
+                    # Assistant response text
+                    for block, text in _blocks_and_texts(content_blocks):
+                        if block.get("type") in ("output_text", None) and text:
+                            # Skip commentary phase — it's intermediate thinking
+                            if phase == "commentary":
+                                _append_commentary_text(text)
+                                continue
+                            _append_assistant_text(text)
 
-                    if payload_type == "custom_tool_call":
-                        _record_custom_tool_call(payload)
-                        current_offset += line_bytes
-                        continue
+                elif role == "developer":
+                    # Developer role = system prompts — skip (too noisy)
+                    pass
 
-                    if payload_type in {"function_call_output", "custom_tool_call_output"}:
-                        # Tool output is deliberately handled as a no-op: call metadata
-                        # above is enough for transcript recall, while output can be noisy.
-                        current_offset += line_bytes
-                        continue
-
-                    if role == "user":
-                        # New user turn — flush previous
+            elif entry_type == "event_msg":
+                msg_type = payload.get("type", "")
+                if msg_type == "user_message":
+                    # Sometimes user text comes via event_msg instead of response_item
+                    text = payload.get("message", "")
+                    if text and not current_user_text:
                         _flush_turn(current_offset)
-                        current_user_text = ""
+                        current_user_text = scrub_text(text)
                         current_assistant_texts = []
                         current_commentary_texts = []
                         current_tools = []
@@ -610,56 +651,16 @@ def parse_codex_transcript(
                         current_custom_tool_summaries_omitted = 0
                         current_timestamp = timestamp
                         turn_start_offset = current_offset
+                elif msg_type == "agent_message":
+                    text = payload.get("message", "")
+                    if payload.get("phase") == "commentary":
+                        _append_commentary_text(text)
+                    else:
+                        _append_assistant_text(text)
 
-                        said = [b for b in content_blocks if not (b.get("text") or "").startswith(_NOT_SAID)]
-                        for block, text in _blocks_and_texts(said):
-                            if block.get("type") == "input_text" and text:
-                                current_user_text += scrub_text(text) + "\n"
+            current_offset += line_bytes
 
-                    elif role == "assistant":
-                        # Assistant response text
-                        for block, text in _blocks_and_texts(content_blocks):
-                            if block.get("type") == "output_text" and text:
-                                # Skip commentary phase — it's intermediate thinking
-                                if phase == "commentary":
-                                    _append_commentary_text(text)
-                                    continue
-                                _append_assistant_text(text)
-
-                    elif role == "developer":
-                        # Developer role = system prompts — skip (too noisy)
-                        pass
-
-                elif entry_type == "event_msg":
-                    msg_type = payload.get("type", "")
-                    if msg_type == "user_message":
-                        # Sometimes user text comes via event_msg instead of response_item
-                        text = payload.get("message", "")
-                        if text and not current_user_text:
-                            _flush_turn(current_offset)
-                            current_user_text = scrub_text(text)
-                            current_assistant_texts = []
-                            current_commentary_texts = []
-                            current_tools = []
-                            current_files = []
-                            current_tool_summaries = []
-                            current_custom_tool_summaries = 0
-                            current_custom_tool_summaries_omitted = 0
-                            current_timestamp = timestamp
-                            turn_start_offset = current_offset
-                    elif msg_type == "agent_message":
-                        text = payload.get("message", "")
-                        if payload.get("phase") == "commentary":
-                            _append_commentary_text(text)
-                        else:
-                            _append_assistant_text(text)
-
-                current_offset += line_bytes
-
-        # Flush final turn
-        _flush_turn(current_offset)
-
-    except OSError:
-        pass
+    # Flush final turn
+    _flush_turn(current_offset)
 
     return chunks

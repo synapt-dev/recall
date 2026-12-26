@@ -29,11 +29,14 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from synapt._models._utils import MODEL_FETCH_HINT, error_kind_line, sqlite_error_text
+from synapt.recall._transcript_line import read_entry
 from synapt.recall.scrub import scrub_text, scrub_value
 
 logger = logging.getLogger("synapt.recall")
@@ -77,32 +80,57 @@ def _pair_clears_floor(vec_a: list[float], vec_b: list[float]) -> bool:
 # restatement (the two real contradictions measured 0.614 and 0.673; the top hits at 0.70 and above were
 # duplicates, updates and overlapping rules). 0.60 names a node for about a third of saves.
 SAVE_NEIGHBOR_FLOOR = 0.60
-# Keyword overlap at or above this reads as the SAME text (a repeat), and is named as a duplicate instead of a
-# neighbour. 0.9 is a choice, not a measurement: a one-word addition to a seven-word note stays below it.
-SAVE_DUPLICATE_OVERLAP = 0.9
+# With no vector, a save names the earlier node sharing the most words when it shares at least this fraction
+# of them (keyword jaccard). On made-up pairs in stores of 10 and 300 it named a negation or a changed value in
+# 40 of 40 and a rule changed in other words in 0 of 20, and named a node for 14 of 20 unlike pairs. Between
+# 0.30 and 0.40 the two stores picked the same nodes; at 0.15 the larger store picked wrong ones.
+SAVE_NEIGHBOR_WORDS_FLOOR = 0.35
+# The old words in the line are cut at this many characters.
+SAVE_NEIGHBOR_QUOTE_CHARS = 160
+
+
+def _quoted_line(text: str, limit: int = SAVE_NEIGHBOR_QUOTE_CHARS) -> str:
+    """Stored words as one quoted line: breaks and control characters become spaces, cut at ``limit``.
+
+    The reply reaches a model through the tool, so the old words must read as a quotation and never as
+    more of the reply: on one line, and as a JSON string, where an inner quote mark is written \\" and
+    cannot end the quotation.
+    """
+    text = "".join(" " if unicodedata.category(ch) in ("Cc", "Zl", "Zp") else ch for ch in text)
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[: limit - 3].rstrip() + "..."
+    return json.dumps(text, ensure_ascii=False)
 
 
 def closest_save_neighbor_note(db, node, embedding) -> str:
     """The note a NEW save appends to its reply: the single closest earlier node, and how to flag it.
 
     Nothing is queued and nothing is written: this is a notice for the writer, who holds the context to
-    judge in a moment whether the new note contradicts the old one. The candidate is an active node of the
-    same category, not in the new node's lineage, with keyword jaccard under 0.3 (a high overlap reads as a
-    restatement) and the highest embedding cosine at or above ``SAVE_NEIGHBOR_FLOOR``.
+    judge in a moment whether the new note contradicts the old one. The pool is the active nodes of the
+    same category, confidence 0.4 or more, not in the new node's lineage.
 
-    A save whose keyword overlap with an earlier same-category node is at or above ``SAVE_DUPLICATE_OVERLAP``
-    is a repeat: the note names that node (no vector needed) and says to update it instead of adding a copy.
+    A pool node that says the same words (``_same_fact``, the one rule by which the build and consolidate
+    merge two facts) is a repeat: the note says so and to save with its id instead of adding a copy. Nothing
+    else is ever called a repeat; a negation or a changed number shares nearly every word and is a change.
 
-    Returns ``""`` when there is no such node, ``"Closest-node check skipped (no embedding)."`` when the save
-    has no vector to compare (so the skip is never silent), and otherwise one sentence naming the node and the
-    exact ``recall_contradict`` call that flags it. BEST-EFFORT: any failure returns ``""`` and never fails
-    the save, which has already committed.
+    Otherwise the note names the closest node as one that may conflict, with the exact ``recall_contradict``
+    call that flags it and the node's words: with a vector, the highest cosine at or above
+    ``SAVE_NEIGHBOR_FLOOR``; with none, the most shared words at or above ``SAVE_NEIGHBOR_WORDS_FLOOR``.
+
+    Returns ``""`` with a vector and no node near it, a sentence saying which notes were compared and what a
+    words-only check cannot see when there is no vector and none of them shares enough words, and otherwise one
+    sentence as above.
+    BEST-EFFORT: any failure returns ``""`` and never fails the save, which has already committed.
     """
     try:
+        from synapt.recall.consolidate import _same_fact  # here: consolidate imports this module
+
+        content = getattr(node, "content", "")
         new_id = getattr(node, "id", "")
         category = getattr(node, "category", "")
         new_lineage = getattr(node, "lineage_id", "") or ""
-        new_tokens = set(_tokenize(getattr(node, "content", "")))
+        new_tokens = set(_tokenize(content))
         if not new_id or not new_tokens:
             return ""
         pool = []
@@ -120,7 +148,7 @@ def closest_save_neighbor_note(db, node, embedding) -> str:
         # the new text. Both lines need such a node, so the answer is the same, and tokenizing every node of a
         # large category was most of the cost: 0.66 s of 0.94 s for 4,966 nodes, where 4 cleared the floor.
         # A node with no stored vector is kept, since only the repeat line can name it.
-        cos_by_id = {}
+        cos_by_id: dict[str, float] = {}
         if embedding is not None and pool:
             vecs = db.get_knowledge_embeddings_by_ids([p["id"] for p in pool])
             near = []
@@ -134,38 +162,41 @@ def closest_save_neighbor_note(db, node, embedding) -> str:
                     cos_by_id[other["id"]] = cos
                     near.append(other)
             pool = near
-        candidates = []
-        duplicate_id, duplicate_overlap = "", 0.0
         for other in pool:
-            other_tokens = set(_tokenize(other.get("content", "")))
-            if not other_tokens:
-                continue
-            overlap = len(new_tokens & other_tokens) / len(new_tokens | other_tokens)
-            if overlap >= SAVE_DUPLICATE_OVERLAP:
-                if overlap > duplicate_overlap:
-                    duplicate_id, duplicate_overlap = other["id"], overlap
-                continue
-            if overlap >= 0.3:
-                continue
-            candidates.append(other)
-        if duplicate_id:
-            # Needs no vector: a save that repeats an earlier node's text is told so, whatever the embedding.
-            return (
-                f"Existing node {duplicate_id} already says this ({duplicate_overlap:.0%} keyword overlap); "
-                f"to change it, save with node_id='{duplicate_id}' instead of adding a copy."
-            )
-        if embedding is None:
-            return "Closest-node check skipped (no embedding)."
-        best_id, best_cos = "", -1.0
-        for other in candidates:
-            cos = cos_by_id.get(other["id"])
-            if cos is not None and cos > best_cos:
-                best_id, best_cos = other["id"], cos
-        if not best_id:
-            return ""
+            if _same_fact(content, other.get("content", "")):
+                # Needs no vector: a save that repeats an earlier node's words is told so, whatever the embedding.
+                return (
+                    f"Existing node {other['id']} already says this; "
+                    f"to change it, save with node_id='{other['id']}' instead of adding a copy."
+                )
+        best, best_score = None, -1.0
+        if embedding is not None:
+            for other in pool:
+                cos = cos_by_id.get(other["id"])
+                if cos is not None and cos > best_score:
+                    best, best_score = other, cos
+            if best is None:
+                return ""
+            how = f"cos {best_score:.2f}"
+        else:
+            for other in pool:
+                other_tokens = set(_tokenize(other.get("content", "")))
+                if not other_tokens:
+                    continue
+                shared = len(new_tokens & other_tokens) / len(new_tokens | other_tokens)
+                if shared >= SAVE_NEIGHBOR_WORDS_FLOOR and shared > best_score:
+                    best, best_score = other, shared
+            if best is None:
+                return (
+                    f"None of the earlier notes it was compared with (category '{category}') shares "
+                    f"{SAVE_NEIGHBOR_WORDS_FLOOR:.0%} of this note's words; without an embedding a rule changed in "
+                    f"other words is not found."
+                )
+            how = f"{best_score:.0%} shared words; no embedding"
         return (
-            f"Closest existing node: {best_id} (cos {best_cos:.2f}). If your note conflicts with it: "
-            f"recall_contradict(action='flag', old_node_id='{best_id}', claim='<what conflicts>')."
+            f"Closest existing node: {best['id']} ({how}) may conflict with this note; if it does: "
+            f"recall_contradict(action='flag', old_node_id='{best['id']}', claim='<what conflicts>'). "
+            f"It says: {_quoted_line(best.get('content', ''))}"
         )
     except Exception:  # noqa: BLE001 - best-effort: the save has already committed
         logging.getLogger("synapt.recall").debug("closest-node check failed", exc_info=True)
@@ -1148,12 +1179,12 @@ def parse_transcript(
         current_segments = [_Seg()]
         saw_tool_result = False
 
-    with open(path, encoding="utf-8", newline="") as f:
+    with open(path, "rb") as f:
         if start_offset:
             f.seek(start_offset)
         for raw_line in f:
             line_start = current_offset
-            line_bytes = len(raw_line.encode("utf-8"))
+            line_bytes = len(raw_line)
             if stop_offset is not None and current_offset + line_bytes > stop_offset:
                 break
             current_offset += line_bytes
@@ -1173,9 +1204,8 @@ def parse_transcript(
             line = raw_line.strip()
             if not line:
                 continue
-            try:
-                entry = json.loads(line)
-            except (json.JSONDecodeError, RecursionError):  # not JSON, or nested too deep to read
+            entry = read_entry(line)
+            if entry is None:
                 continue
 
             entry_type = entry.get("type", "")
@@ -1404,6 +1434,10 @@ NOT_BUILT_REASON = (
     "Run `synapt recall build` (it waits until the embeddings are done) to build them."
 )
 
+# What a person can do about a background build that failed: the model did not load, or the store was not written.
+EMBED_BUILD_HINT = ("check the network, the proxy setting and the model cache folder, and that the store's folder can be "
+                    "written.")
+
 # Chunks embedded per provider call. One name, so the build and its progress
 # line cannot drift apart.
 EMBED_BATCH = 64
@@ -1411,6 +1445,8 @@ EMBED_BATCH = 64
 # text rather than the whole store (a 353,165-chunk store grew the owner process from 825 M to 1.6 G
 # when every text was read up front).
 EMBED_SLICE = 4096
+# Guards an index's build note, which the build thread writes and a search takes.
+_BUILD_NOTE_LOCK = threading.Lock()
 # The claim thread stops refreshing once no slice read or batch has finished for this many times the
 # stale limit, so a build that is hung for good (a provider call that never returns) goes stale and the
 # takeover path still works. A GUESS, like the stale limit itself.
@@ -1670,9 +1706,12 @@ class TranscriptIndex:
                             "pip install sentence-transformers"
                         )
             except Exception as e:
-                logger.warning("Embeddings unavailable: %s", e)
+                # Its kind, not its text (SQLite's words pass, cut before a stored text they quote): the text can hold
+                # a proxy address, and `recall build` prints the reason.
+                line = error_kind_line(e, MODEL_FETCH_HINT)
+                logger.warning("Embeddings unavailable: %s", line)
                 self._embedding_status = "unavailable"
-                self._embedding_reason = str(e)
+                self._embedding_reason = line
 
         # Cross-encoder reranking (Phase 2)
         from synapt.recall.reranker import is_reranker_enabled
@@ -1772,10 +1811,13 @@ class TranscriptIndex:
             if db is None:
                 return
             if provider is None:
-                from synapt.recall.embeddings import get_build_embedding_provider
+                from synapt.recall.embeddings import get_build_embedding_provider, take_build_note
                 provider = get_build_embedding_provider()
+                self._set_embedding_build_note(take_build_note())
             if provider is None:
                 return
+            from synapt.recall.embeddings import OwnChildWatch, get_embedding_provider, is_own_build_child
+            watch = OwnChildWatch() if is_own_build_child(provider) else None
 
             # A side-table row has a negative rowid and nowhere to keep a vector; it is embedded once a build has
             # moved it into the base.
@@ -1843,6 +1885,20 @@ class TranscriptIndex:
                         if owner is not None and not db.heartbeat_embedding_build(owner, EMBED_CLAIM_STALE_S):
                             logger.warning("Chunk-embedding build lost its claim; another process has the store.")
                             return
+                        # Memory ran short while the build holds its own child: close it (the child exits and
+                        # its memory is back at once) and go on in the search's. Once per build, never back, so
+                        # it cannot flap; the chunks still pending are the only ones left, so nothing is redone.
+                        short = watch.short() if watch is not None else None
+                        if short is not None:
+                            provider.close()
+                            provider = get_embedding_provider()
+                            watch = None
+                            self._set_embedding_build_note(
+                                f"the vector build gave back its own embedding helper at {done} of {total} chunks "
+                                f"and goes on with the search's: {short}. A search may wait a moment while the "
+                                f"build runs.")
+                            if provider is None:
+                                return
             finally:
                 if sync_mirror is not None:
                     sync_mirror(dirty)
@@ -1864,10 +1920,13 @@ class TranscriptIndex:
 
             self._build_knowledge_embeddings(db=db, provider=provider)
         except Exception as e:
-            logger.warning("Background embedding build failed: %s", e)
+            # Its kind, not its text (SQLite's words pass, cut before a stored text they quote): the text can hold a
+            # proxy address, and the reason is shown.
+            line = error_kind_line(e, EMBED_BUILD_HINT)
+            logger.warning("Background embedding build failed: %s", line)
             if first and not built:
                 self._embedding_status = "not built"
-                self._embedding_reason = f"{NOT_BUILT_REASON} (the build failed: {e})"
+                self._embedding_reason = f"{NOT_BUILT_REASON} (the build failed: {line})"
         finally:
             if keeper is not None:
                 keeper_stop.set()
@@ -2401,8 +2460,9 @@ class TranscriptIndex:
         if self._db is not None and not self._db.claim_embedding_build(owner, EMBED_CLAIM_STALE_S):
             logger.info("Chunk-embedding build already running on this store; not starting another.")
             return False
-        from synapt.recall.embeddings import get_build_embedding_provider
+        from synapt.recall.embeddings import get_build_embedding_provider, take_build_note
         provider = get_build_embedding_provider()
+        self._set_embedding_build_note(take_build_note())
         self._embedding_build_owner = owner
         self._embedding_build_thread = threading.Thread(
             target=self._build_embeddings_background,
@@ -2412,6 +2472,22 @@ class TranscriptIndex:
         )
         self._embedding_build_thread.start()
         return True
+
+    def _set_embedding_build_note(self, note: str | None) -> None:
+        with _BUILD_NOTE_LOCK:
+            self._embedding_build_note = note
+
+    def take_embedding_build_note(self) -> str | None:
+        """Why the running build shares the search's embedding helper, said ONCE per build.
+
+        A model reads every reply, and the same line on each search during a build is noise to it. None when
+        there is nothing to say, it was said already, or the build has ended.
+        """
+        with _BUILD_NOTE_LOCK:
+            note = getattr(self, "_embedding_build_note", None)
+            self._embedding_build_note = None
+        thread = getattr(self, "_embedding_build_thread", None)
+        return note if thread is not None and thread.is_alive() else None
 
     def _content_hash(self) -> str:
         """Hash of chunk IDs + text content for embedding cache invalidation.
@@ -4629,6 +4705,24 @@ class TranscriptIndex:
 
         emitted_token_sets: list[set[str]] = []
         knowledge_emitted = 0
+        # A saved fact is not skipped by the step above: it compares whole printed
+        # blocks, heading and date line included, and hid a fact that differs from
+        # one already printed in a single word ("two cups"/"three cups"). A fact is
+        # folded only under a printed fact in the same words (the test the build
+        # merges by) and the same standing, with a line naming it. The standing is
+        # the status and valid_until: with history asked for, a retracted fact and
+        # today's fact in the same words both print, each under its own heading.
+        # A fact the step would have skipped still prints, but it takes no place
+        # under max_knowledge and joins no list the step compares against, so the
+        # count and the comparisons stay what they were. It does spend tokens: at
+        # max_tokens a later block can fall out.
+        from synapt.recall.consolidate import _same_fact
+
+        def _standing(n: dict) -> tuple[str, str]:
+            return (n.get("status") or "active", n.get("valid_until") or "")
+
+        fact_of = {n.get("id", ""): (n.get("content", ""), _standing(n)) for n in kn_sorted}
+        printed_facts: list[tuple[int, str, tuple[str, str]]] = []  # (place in selected_blocks, content, standing)
 
         # Per-session cap: prevent one session (especially after sub-chunk
         # splitting) from flooding the output and crowding out other sessions.
@@ -4683,7 +4777,22 @@ class TranscriptIndex:
                     dedup_threshold = float(dedup_override)
                 except ValueError:
                     pass
-            if not os.environ.get("SYNAPT_DISABLE_DEDUP"):
+            dedup_on = not os.environ.get("SYNAPT_DISABLE_DEDUP")
+            alike = False
+            if item_type == "knowledge" and dedup_on:
+                text, standing = fact_of.get(item_id, ("", ("active", "")))
+                same = next((at for at, printed, printed_standing in printed_facts
+                             if printed_standing == standing and _same_fact(printed, text)), None)
+                if same is not None:
+                    fold = f"[Also saved as #{item_id} in the same words; not shown]"
+                    sort_ts_at, rank_at, block_at = selected_blocks[same]
+                    selected_blocks[same] = (sort_ts_at, rank_at, f"{block_at}\n{fold}")
+                    token_count += len(fold) // 4
+                    continue
+                # A fact the step would have skipped still prints, but takes no place under the cap
+                alike = bool(block_tokens_set and emitted_token_sets) and any(
+                    _jaccard(block_tokens_set, prev) > dedup_threshold for prev in emitted_token_sets)
+            elif dedup_on:
                 if block_tokens_set and emitted_token_sets:
                     if any(_jaccard(block_tokens_set, prev) > dedup_threshold
                            for prev in emitted_token_sets):
@@ -4693,7 +4802,8 @@ class TranscriptIndex:
                 break
             selected_blocks.append((sort_ts, rank, block))
             token_count += block_tokens
-            emitted_token_sets.append(block_tokens_set)
+            if not alike:  # nothing is then compared with a fact the step would have skipped
+                emitted_token_sets.append(block_tokens_set)
             # Track session counts (total + sub-chunk separately)
             if item_type == "chunk":
                 sid = item_id.split(":")[0] if ":" in item_id else ""
@@ -4702,7 +4812,9 @@ class TranscriptIndex:
                     if item_id in _subchunk_ids:
                         session_subchunk_counts[sid] = session_subchunk_counts.get(sid, 0) + 1
             if item_type == "knowledge":
-                knowledge_emitted += 1
+                if not alike:
+                    knowledge_emitted += 1
+                printed_facts.append((len(selected_blocks) - 1, *fact_of.get(item_id, ("", ("active", "")))))
             access_entry: dict = {
                 "item_type": item_type,
                 "item_id": item_id,
@@ -5151,12 +5263,8 @@ class TranscriptIndex:
         )
 
         for line in raw.split("\n"):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = scrub_value(json.loads(line))  # the archived file may be older than a pattern
-            except json.JSONDecodeError:
+            entry = scrub_value(read_entry(line))  # the archived file may be older than a pattern
+            if entry is None:
                 continue
             etype = entry.get("type", "")
             if etype in SKIP_TYPES:
@@ -5318,11 +5426,22 @@ class TranscriptIndex:
             )
             # One bound for the whole load: the schema wait and every shard's open share it.
             t_end = time.monotonic() + LOAD_BUSY_TIMEOUT_S
+
+            def store_reads() -> bool:
+                # The look reads a store with a half-copied log whole, which can take longer than the wait. It waits
+                # for nobody, so its time does not count against the bound.
+                nonlocal t_end
+                began = time.monotonic()
+                try:
+                    return _schema_reads_alone(db_path)
+                finally:
+                    t_end += time.monotonic() - began
+
             # A second pass opens the store another load put in place while this one waited on the quarantine lock.
             for _attempt in range(2):
                 db = None
                 try:
-                    if db_path.exists() and _schema_reads_alone(db_path):
+                    if db_path.exists() and store_reads():
                         # Only a main file that reads gets a plain connection: closing one on a damaged file drops its -wal.
                         wait_for_store(db_path, deadline=t_end)
                     elif db_path.exists() and not is_sharded(directory):
@@ -5343,7 +5462,8 @@ class TranscriptIndex:
                     if db is not None:
                         with contextlib.suppress(Exception):
                             db.close()
-                    if "locked" in str(exc).lower():
+                    # Asked of the text before any stored text it quotes: a decode error is raised on as it is.
+                    if "locked" in sqlite_error_text(exc).lower():
                         raise sqlite3.OperationalError(
                             f"database is locked: {db_path} (waited {LOAD_BUSY_TIMEOUT_S:g} s)"
                         ) from exc
@@ -5359,7 +5479,7 @@ class TranscriptIndex:
                         st = os.stat(db_path)
                     except FileNotFoundError:
                         break
-                    if _schema_reads_alone(db_path):
+                    if store_reads():
                         # recall.db itself reads, so the error came from beside it; moving it aside would be wrong.
                         raise
                     if quarantine_recall_db(db_path, (st.st_dev, st.st_ino), exc) or not db_path.exists():
@@ -5827,7 +5947,8 @@ def _is_initialized_store(recall_dir: Path) -> bool:
 
 BEFORE_IMPORT_PREFIX = "recall.before-import-"
 INCOMING_PREFIX = "recall.incoming-"
-INDEX_BEFORE_PREFIX = "index.before-merge-"
+INDEX_BEFORE_PREFIX = "index.before-import-"
+_INDEX_BEFORE_PREFIX_0_31 = "index.before-merge-"  # what 0.31 called it while a merge ran
 INDEX_INCOMING_PREFIX = "index.incoming-"
 
 
@@ -5877,14 +5998,19 @@ def _repair_stopped_import(store: Path) -> None:
           f"What the import had copied is at {incoming[stamp]}. You can delete it.", file=sys.stderr)
 
 
+def _earlier_indexes(store: Path) -> dict[str, Path]:
+    """The earlier indexes that merges left in *store*, under this version's name and the one of 0.31, by stamp."""
+    return _by_stamp(store, _INDEX_BEFORE_PREFIX_0_31) | _by_stamp(store, INDEX_BEFORE_PREFIX)
+
+
 def repair_stopped_merge(store: Path) -> None:
     """Put the earlier index back when a merge stopped between its two renames, and remove what a stop left behind.
 
     Call it with the build lock of *store* held. An earlier index and an incoming copy with one stamp say that the
-    second rename never came. An earlier index alone is left from a finished swap.
+    second rename never came. An earlier index alone is kept from a finished merge: it is never removed here.
     """
     index = store / "index"
-    before, incoming = _by_stamp(store, INDEX_BEFORE_PREFIX), _by_stamp(store, INDEX_INCOMING_PREFIX)
+    before, incoming = _earlier_indexes(store), _by_stamp(store, INDEX_INCOMING_PREFIX)
     for stamp in sorted(before.keys() & incoming.keys()):
         made = ""
         if index.exists():  # a program made a new one in the gap; keep it, out of the way
@@ -5894,15 +6020,14 @@ def repair_stopped_merge(store: Path) -> None:
         before.pop(stamp).rename(index)
         print(f"synapt: an import stopped before it finished. Your earlier index is back at {index}.{made} "
               "Run the same import again to finish it.", file=sys.stderr)
-    # A copy that never came into place is not needed: the same import makes it again. An earlier index goes only when
-    # there is one in use.
-    for left in (*incoming.values(), *(before.values() if index.exists() else ())):
+    # A copy that never came into place is not needed: the same import makes it again.
+    for left in incoming.values():
         shutil.rmtree(left, ignore_errors=True)
 
 
 def _repair_missing_index(store: Path) -> None:
     """Repair a stopped merge in *store*, whose index is missing. Does nothing while a merge or a build still runs."""
-    if not _by_stamp(store, INDEX_BEFORE_PREFIX):
+    if not _earlier_indexes(store):
         return
     from synapt.recall.cli import _acquire_build_lock, _release_build_lock
 
@@ -6660,14 +6785,84 @@ def _root_around(root: Path, *, nearest_store: bool) -> Path | None:
     # incident that made this bound load-bearing rather than cosmetic.
     # Skipped when project_data_dir was passed a project_dir: a deliberate
     # root is the caller's own choice, same as its env-override suppression.
+    stop_at = boundary if boundary is not None else root
+    # A linked worktree BESIDE its main folder never passes the boundary going
+    # up, so a walk bounded there ran on to $HOME or / and took any store it
+    # met on the way: a shared projects folder, or debris at the temp folder's
+    # root. A store is used because the worktree belongs to it, not because a
+    # path upward reaches it; so stop at the workspace the worktree itself lies
+    # in, else at the worktree. With nothing found, the boundary wins as before.
+    # Only when the main folder is a real checkout: a submodule, or a repository
+    # made with --separate-git-dir, has a .git FILE too, and its "main folder" is
+    # then <project>/.git/modules or the git folder's parent, which it never lies
+    # under. Those, and a worktree of a bare repository, walk as before.
+    main_is_a_checkout = main_root is None or (main_root / ".git").is_dir()
+    if main_is_a_checkout and not root.is_relative_to(stop_at.resolve()):
+        stop_at = _workspace_holding(root) or root
+        if nearest_store and main_root is not None and not root.is_relative_to(main_root.resolve()):
+            _note_entries_left_above(root, stop_at)
     nearest_store_root = (
-        _nearest_existing_store_root(
-            root, stop_at=boundary if boundary is not None else root
-        )
+        _nearest_existing_store_root(root, stop_at=stop_at)
         if nearest_store
         else None
     )
     return nearest_store_root if nearest_store_root is not None else boundary
+
+
+def _workspace_holding(folder: Path) -> Path | None:
+    """The nearest folder at or above *folder*, short of ``$HOME``, that is a workspace where it stands.
+
+    LOCALITY, not membership: a gr1 linked griptree counts as its own folder here, where
+    ``_find_gripspace_root`` would name its parent gripspace, which is not above it and so
+    could not end a walk upward from it.
+    """
+    home = Path.home().resolve()
+    for candidate in (folder, *folder.parents):
+        if candidate == home:
+            return None
+        if _has_workspace_grip(candidate) or (candidate / ".gitgrip").is_dir():
+            return candidate
+    return None
+
+
+_ENTRIES_LEFT_ABOVE_LOOKED: set[str] = set()
+_ENTRIES_LEFT_ABOVE_NOTED: set[str] = set()
+
+
+def _note_entries_left_above(worktree: Path, stop_at: Path) -> None:
+    """Say once on stderr when a store above a beside worktree holds a folder filed under its name.
+
+    Recall once used such a store from the worktree, and what it wrote there stays. The folder is found by
+    name only, so in a shared folder it can as well hold another project's worktree of the same name; the
+    line says so. Only looks for the folder: reads nothing in that store and moves nothing. Looks once per
+    worktree per process, found or not, and says it once per folder, so a long-running MCP server that
+    resolves on every call neither walks again nor repeats it. A folder made above after the first look is
+    not seen until the next process: recall no longer writes there from here.
+    """
+    if str(worktree) in _ENTRIES_LEFT_ABOVE_LOOKED:
+        return
+    _ENTRIES_LEFT_ABOVE_LOOKED.add(str(worktree))
+    name = _worktree_name(worktree)
+    left = _folder_filed_above(stop_at, name)
+    if left is not None and str(left) not in _ENTRIES_LEFT_ABOVE_NOTED:
+        _ENTRIES_LEFT_ABOVE_NOTED.add(str(left))
+        import sys
+
+        print(f"[recall] a store above this worktree, {left}, holds entries filed under this worktree's name "
+              f"({name}). If recall was run here before, they are its earlier entries; recall no longer uses "
+              f"that store from here. Nothing there was read or moved.", file=sys.stderr)
+
+
+def _folder_filed_above(stop_at: Path, name: str) -> Path | None:
+    """The nearest ``.synapt/recall/worktrees/<name>`` above *stop_at*, up to the home folder; only looks."""
+    home = Path.home().resolve()
+    for candidate in stop_at.parents:
+        left = candidate / ".synapt" / "recall" / "worktrees" / name
+        if left.is_dir():
+            return left
+        if candidate == home:
+            return None
+    return None
 
 
 def store_used_from(folder: Path) -> Path:
@@ -7067,27 +7262,20 @@ def parse_journal_entries(journal_path: Path) -> list[TranscriptChunk]:
     Returns:
         List of TranscriptChunks, one per selected journal entry.
     """
-    from synapt.recall.journal import JournalEntry
+    from synapt.recall.journal import _read_all_entries
     from synapt.recall.scrub import scrub_text
 
     if not journal_path.exists():
         return []
 
-    # Phase 1: Read all entries, grouped by session_id
+    # Phase 1: Read all entries, grouped by session_id. The journal's own
+    # reader passes over a damaged line, so one cannot stop the build.
     entries_by_session: dict[str, list] = {}
-    with open(journal_path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = JournalEntry.from_dict(json.loads(line))
-            except (json.JSONDecodeError, KeyError, TypeError):
-                continue
-            if not entry.has_content():
-                continue
-            key = entry.session_id or entry.timestamp
-            entries_by_session.setdefault(key, []).append(entry)
+    for entry in _read_all_entries(journal_path):
+        if not entry.has_content():
+            continue
+        key = entry.session_id or entry.timestamp
+        entries_by_session.setdefault(key, []).append(entry)
 
     # Phase 2: For each session, drop auto-stubs if a better entry exists
     selected = []
@@ -7194,7 +7382,7 @@ def build_index(
                        DEFAULT_MAX_LINE_BYTES when unset.
 
     Returns:
-        TranscriptIndex over all parsed chunks. Carries three attributes,
+        TranscriptIndex over all parsed chunks. Carries four attributes,
         always present (empty when nothing was skipped/warned) so a caller
         can rely on them without a hasattr check:
         - `.skipped_oversize`: {"name", "dir", "size"} dicts, one per file
@@ -7207,6 +7395,8 @@ def build_index(
           skipped_oversize, a line skip does not mean the file was skipped --
           the file's other lines still parsed and are reflected in the
           returned chunks.
+        - `.failed_files`: {"name", "dir"} dicts, one per file whose reading
+          failed. The next build must read them again.
     """
     config_warnings: list[str] = []
     if max_file_bytes is not None:
@@ -7231,6 +7421,7 @@ def build_index(
         empty.skipped_oversize = []
         empty.config_warnings = config_warnings
         empty.skipped_lines = []
+        empty.failed_files = []
         return empty
 
     forced_subchunk = os.environ.get("SYNAPT_FORCE_SUBCHUNK_MIN_TEXT")
@@ -7275,6 +7466,7 @@ def build_index(
     parsed_files: list[Path] = []  # Track which files were actually parsed
     skipped_oversize: list[dict] = []
     skipped_lines: list[dict] = []
+    failed_files: list[dict] = []
 
     for filepath in jsonl_files:
         stamp = already_indexed.get((filepath.parent.name, filepath.name))
@@ -7320,6 +7512,7 @@ def build_index(
             print(f"  {filepath.name}: {len(chunks)} turns")
         except Exception as e:
             print(f"  {filepath.name}: ERROR - {e}")
+            failed_files.append({"name": filepath.name, "dir": filepath.parent.name})
 
     if skipped:
         print(f"[synapt] Skipped {skipped} already-indexed files")
@@ -7362,8 +7555,9 @@ def build_index(
                                                       subchunk_min_text=0,
                                                       max_line_bytes=line_ceiling)
                         all_chunks.extend(chunks)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        print(f"  {filepath.name}: ERROR - {e}")
+                        failed_files.append({"name": filepath.name, "dir": filepath.parent.name})
                 print(f"[synapt] Re-parsed: {len(all_chunks)} chunks (sub-chunking disabled)")
 
     settle_turn_names(all_chunks, {})  # the full build settles them again, against the store
@@ -7371,4 +7565,5 @@ def build_index(
     result.skipped_oversize = skipped_oversize
     result.config_warnings = config_warnings
     result.skipped_lines = skipped_lines
+    result.failed_files = failed_files
     return result

@@ -6,6 +6,8 @@ import threading
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 from synapt.recall.embeddings import (
@@ -17,10 +19,20 @@ from synapt.recall.embeddings import (
 )
 
 
-def _clear_cache():
-    """Reset the singleton cache between tests."""
+@pytest.fixture(autouse=True)
+def empty_cache():
+    """Start each row with an empty singleton cache and put back what was there
+    before, also when the row fails: a fake provider left in the cache is served
+    to every later row of the run that asks for a provider."""
     with _singleton_lock:
+        saved = dict(_singleton_cache)
         _singleton_cache.clear()
+    try:
+        yield
+    finally:
+        with _singleton_lock:
+            _singleton_cache.clear()
+            _singleton_cache.update(saved)
 
 
 class _FakeProvider(EmbeddingProvider):
@@ -33,7 +45,6 @@ class _FakeProvider(EmbeddingProvider):
 
 
 def test_singleton_returns_same_instance():
-    _clear_cache()
     with patch("synapt.recall.embeddings._resolve_provider", return_value=_FakeProvider()):
         p1 = get_embedding_provider()
         p2 = get_embedding_provider()
@@ -41,7 +52,6 @@ def test_singleton_returns_same_instance():
 
 
 def test_singleton_caches_per_prefer_local():
-    _clear_cache()
     fake_local = _FakeProvider()
     fake_ollama = _FakeProvider()
 
@@ -60,7 +70,6 @@ def test_singleton_caches_per_prefer_local():
 
 
 def test_singleton_thread_safety():
-    _clear_cache()
     call_count = 0
     provider = _FakeProvider()
 
@@ -87,7 +96,6 @@ def test_singleton_thread_safety():
 
 
 def test_singleton_caches_none():
-    _clear_cache()
     with patch("synapt.recall.embeddings._resolve_provider", return_value=None):
         p1 = get_embedding_provider()
         p2 = get_embedding_provider()

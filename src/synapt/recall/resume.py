@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from synapt.recall._transcript_line import read_entry
 from synapt.recall.freshness import IndexFreshness
 from synapt.recall.core import TranscriptChunk, TranscriptIndex
 from synapt.recall.journal import JournalEntry, read_entries
@@ -529,11 +530,8 @@ def _read_gap_session(source: CallerTranscript, since: float, hide: re.Pattern |
     hidden = 0
     with source.path.open("rb") as stream:
         for line in stream:
-            try:
-                event = json.loads(line)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if not isinstance(event, dict):
+            event = read_entry(line)
+            if event is None:
                 continue
             stamp = event.get("timestamp")
             if not isinstance(stamp, str) or _timestamp_epoch(stamp) < since:

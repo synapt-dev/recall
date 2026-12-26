@@ -869,16 +869,26 @@ def test_f1_freshness_follows_the_index_the_render_loaded(store, tmp_path, monke
     _index_dir(elsewhere).mkdir(parents=True, exist_ok=True)
     _archive_dir(elsewhere).mkdir(parents=True, exist_ok=True)
     other = _archive_file(_archive_dir(elsewhere), "other.jsonl", "indexed")
-    _write_index(_index_dir(elsewhere), [_entry(other)])
+    _real_index(elsewhere)
+    _set_manifest(elsewhere, [_entry(other)])
     assert check_index_freshness(elsewhere).stale is False, "control: cwd store must be fresh"
 
     monkeypatch.chdir(elsewhere)
+    # The resume starts a build in a child process, which takes the host's lock under the home
+    # folder; give it one of its own (Path.home() reads USERPROFILE on Windows).
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
 
     out = _run_real_cli(["synapt", "resume", "--index", str(_index_dir(store))])
 
     assert "STALE" in out.upper(), (
         "freshness followed the cwd (which is fresh), not the --index the render loaded"
     )
+    # Control: the empty home does not say stale by itself.
+    fresh = _run_real_cli(["synapt", "resume", "--index", str(_index_dir(elsewhere))])
+    assert "STALE" not in fresh.upper(), fresh
 
 
 def test_f2_a_non_list_manifest_fails_closed(store):

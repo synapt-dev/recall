@@ -122,7 +122,10 @@ def test_recall_resume_passes_stable_agent_identity_across_runtime_cwds(
 def test_recall_resume_reports_missing_index(monkeypatch, tmp_path):
     from synapt.recall import server
 
-    monkeypatch.setattr(server, "project_index_dir", lambda: tmp_path)
+    # One level down: a lock is taken in the index folder's parent, and the parent of
+    # tmp_path is shared by every test of the run.
+    index_dir = tmp_path / "index"
+    monkeypatch.setattr(server, "project_index_dir", lambda: index_dir)
     # _query_freshness_line reaches into Path.home()-based caller-transcript
     # discovery (unrelated to project_index_dir) and, when it finds a real
     # transcript, creates and populates recall.db at whatever index_dir it is

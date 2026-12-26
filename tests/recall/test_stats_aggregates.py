@@ -265,14 +265,34 @@ class TestShardedAggregateParity(unittest.TestCase):
         self.assertIn("Access events: 1 ", self._tool())
 
     def test_a_damaged_store_is_left_to_the_load(self):
-        """Pages still in the -wal must not make a damaged file look healthy."""
+        """Pages still in the -wal must not make a damaged file look healthy.
+
+        The log holds the first page, so the schema reads. A page of a table that no count looks at is lost.
+        """
         db = self._monolithic()
         self.addCleanup(db.close)
-        path = self.index_dir / "recall.db"
-        self.assertTrue((self.index_dir / "recall.db-wal").exists())
+        path, log = self.index_dir / "recall.db", self.index_dir / "recall.db-wal"
+        db._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db._conn.execute("CREATE TABLE one_more (id INTEGER PRIMARY KEY)")
+        db._conn.commit()
+        self.assertGreater(log.stat().st_size, 0)
+        page = db._conn.execute("SELECT rootpage FROM sqlite_master WHERE name = 'clusters'").fetchone()[0]
+        size = db._conn.execute("PRAGMA page_size").fetchone()[0]
         with open(path, "r+b") as f:
-            f.write(b"x" * 4096)
+            f.write(b"x" * size)
+            f.seek((page - 1) * size)
+            f.write(b"x" * size)
         self.assertEqual(open_for_stats(self.index_dir), (None, {}))
+
+    def test_a_page_that_the_log_still_holds_is_not_damage(self):
+        """The first page is unreadable in recall.db and whole in the -wal, as in a copy that was stopped there."""
+        db = self._monolithic()
+        self.addCleanup(db.close)
+        with open(self.index_dir / "recall.db", "r+b") as f:
+            f.write(b"x" * 4096)
+        stats_db, summary = open_for_stats(self.index_dir)
+        self.addCleanup(stats_db.close)
+        self.assertEqual(summary["chunk_count"], 1)
 
     def test_the_embeddings_line_names_the_provider(self):
         db = self._monolithic()

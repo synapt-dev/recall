@@ -812,7 +812,8 @@ class TestCatchupCommand:
              patch("synapt.recall.journal.compact_journal", rec("compact")), \
              patch.object(cli.subprocess, "run", fake_run):
             cli.cmd_catchup(argparse.Namespace())
-        assert order == ["catchup", "catchup", "compact", "build --incremental", "enrich --max-entries 1"]
+        # One catch-up for both folders: it copies each, then journals them once.
+        assert order == ["catchup", "compact", "build --incremental", "enrich --max-entries 1"]
 
     def test_no_build_flag_skips_build_and_enrich(self, owned_recall_root, monkeypatch, tmp_path, capsys):
         monkeypatch.chdir(tmp_path)

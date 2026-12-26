@@ -7,15 +7,20 @@ Nodes are also indexed in SQLite for FTS5 search.
 
 from __future__ import annotations
 
+import io
 import json
+import logging
 import math
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
 from synapt.recall.core import project_data_dir
 from synapt.recall._llm_util import truncate_at_word as _tw
+
+logger = logging.getLogger(__name__)
 
 
 VALID_CATEGORIES = frozenset({
@@ -108,7 +113,8 @@ class KnowledgeNode:
 
     @classmethod
     def from_dict(cls, d: dict) -> KnowledgeNode:
-        return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
+        """The node in *d*. A field that is null reads as a field that is missing: other programs write "nothing" so."""
+        return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__ and v is not None})
 
     @classmethod
     def create(
@@ -172,17 +178,19 @@ def _max_revision_for_id(node_id: str, path: Path) -> int | None:
     if not path.exists():
         return None
     best: int | None = None
-    with open(path, encoding="utf-8") as fh:
+    needle = node_id.encode("utf-8", "surrogatepass")
+    # Bytes, so a line that is no UTF-8 is passed over like any other line that cannot be read, and stops no save.
+    with open(path, "rb") as fh:
         for line in fh:
             line = line.strip()
             # cheap pre-filter before parsing: most lines are other ids
-            if not line or node_id not in line:
+            if not line or needle not in line:
                 continue
             try:
-                record = json.loads(line)
-            except ValueError:
+                record = json.loads(line.decode("utf-8-sig"))
+            except (ValueError, RecursionError):
                 continue
-            if record.get("id") != node_id:
+            if not isinstance(record, dict) or record.get("id") != node_id:
                 continue
             revision = record.get("revision", 0)
             revision = revision if isinstance(revision, int) else 0
@@ -234,11 +242,10 @@ def append_node(node: KnowledgeNode, path: Path | None = None) -> Path:
     record = node.to_dict()
     record["revision"] = _next_revision(prior)
     _scrub_record(record)
-    from synapt.recall._filelock import lock_exclusive
-    with open(path, "a", encoding="utf-8") as f:
-        lock_exclusive(f)
-        f.write(json.dumps(record) + "\n")
-        f.flush()
+    from synapt.recall._filelock import write_line
+    from synapt.recall.journal import _open_locked
+    with _open_locked(path, "a+") as f:  # a save that waited for a rewrite writes to the new file
+        write_line(f, json.dumps(record))
     return path
 
 
@@ -301,19 +308,290 @@ def save_knowledge_node(
     return jsonl_path
 
 
+def _is_later(a: str | None, b: str | None) -> bool:
+    """True when both are times that can be read and *a* is after *b*."""
+    try:
+        first, second = (datetime.fromisoformat((t or "").replace("Z", "+00:00")) for t in (a, b))
+    except ValueError:
+        return False
+    first, second = (t if t.tzinfo else t.replace(tzinfo=timezone.utc) for t in (first, second))
+    return first > second
+
+
+def _right_kinds(node: KnowledgeNode) -> bool:
+    """True when every field of *node* holds the kind of value the readers take. A line written by hand may not."""
+    return not _wrong_kind(node)
+
+
+def _wrong_kind(node: KnowledgeNode) -> str:
+    """The name of the first field of *node* that holds a kind of value the readers do not take, or "".
+
+    The items of the lists are looked at too, and true and false are not numbers. A field the line does not have reads
+    as its default, which fits. A whole number too big for the index is no confidence.
+    """
+    def words(value) -> bool:
+        return isinstance(value, list) and all(isinstance(i, str) for i in value)
+
+    fits = {name: isinstance(getattr(node, name), str) for name in (
+        "id", "content", "category", "created_at", "updated_at", "status", "superseded_by", "contradiction_note",
+        "lineage_id")}
+    fits.update({name: words(getattr(node, name)) for name in ("source_sessions", "source_turns", "tags")})
+    fits["source_offsets"] = (
+        isinstance(node.source_offsets, list) and all(isinstance(o, dict) for o in node.source_offsets))
+    fits.update({name: getattr(node, name) is None or isinstance(getattr(node, name), str)
+                 for name in ("valid_from", "valid_until", "source_unit_id")})
+    fits["confidence"] = (type(node.confidence) is float and math.isfinite(node.confidence)
+                          or type(node.confidence) is int and abs(node.confidence) < 2**63)
+    fits.update({name: type(getattr(node, name)) is int for name in ("version", "revision")})
+    return next((name for name, fit in fits.items() if not fit), "")
+
+
+def field_the_reader_refuses(node: KnowledgeNode) -> str:
+    """The name of the first field for which a reader would leave *node* out once it is written, or "".
+
+    Asked of the fact as it reads back from its line, so that a save and every reader hold one rule.
+    """
+    return _wrong_kind(KnowledgeNode.from_dict(json.loads(json.dumps(node.to_dict()))))
+
+
+def _can_be_indexed(node: KnowledgeNode) -> bool:
+    """True when the index can hold *node*: its kinds are right, and its words and numbers fit SQLite."""
+    try:
+        json.dumps(node.to_dict(), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return False
+    return _right_kinds(node) and abs(node.version) < 2**63
+
+
+def _newest_records(path: Path) -> tuple[list[KnowledgeNode], int]:
+    """The newest record of each fact in the file at *path*, and how many lines or facts were left out as damaged.
+
+    A fact whose newest record is damaged is left out whole: an older line of it may show a state that it no longer
+    has. :func:`_scan` holds that rule for a line of the wrong kind; here it is held for one the index cannot hold.
+    """
+    facts, unreadable = _scan(path)
+    newest = _dedup_nodes(facts)
+    usable = [n for n in newest if _can_be_indexed(n)]
+    return usable, len(unreadable) + len(newest) - len(usable)
+
+
+def _facts_to_write(db, path: Path) -> tuple[list[dict], int]:
+    """The records of the file at *path* that the index *db* lacks or has in an older version, and the damaged count."""
+    nodes, damaged = _newest_records(path)
+    indexed = {n["id"]: n for n in db.load_knowledge_nodes(status=None)}
+    changed = []
+    for node in nodes:
+        held = indexed.get(node.id)
+        if held is not None and not _is_later(node.updated_at, held["updated_at"]):
+            continue
+        record = node.to_dict()
+        _scrub_record(record)
+        if held is None or any(record[k] != v for k, v in held.items()
+                               if k in record and k not in ("updated_at", "revision")):
+            changed.append(record)
+    return changed, damaged
+
+
+def index_saved_facts(db, path: Path) -> tuple[int, int]:
+    """Bring into the index *db* the facts of the file at *path* that it lacks.
+
+    Returns how many were written, and how many lines or facts of the file were left out as damaged.
+
+    A fact the index does not have is added with the status it has in the file. One that both have is replaced only
+    when the file's version is later and says something else. Every other row stays as it is: no writer here writes
+    the index first any more, but an index can still be ahead of its file (left so by an earlier release that did, or
+    beside a file put back from an older copy), and the file must not undo it. When nothing differs nothing is
+    written, because a running server watches the index for changes.
+
+    What is written is read again under the write lock. A redaction cleans the file first and the index second, so
+    either the clean file is read here, or its index step comes after this write.
+    """
+    if not path.exists():
+        return 0, 0
+    changed, damaged = _facts_to_write(db, path)
+    if changed:
+        with db.write_lock():
+            changed, damaged = _facts_to_write(db, path)
+            if changed:
+                db.save_knowledge_nodes(changed)
+    return len(changed), damaged
+
+
+_warned: set[tuple[str, int]] = set()
+
+
+def _scan(path: Path, hidden_too: bool = False) -> tuple[list[KnowledgeNode], list[bytes]]:
+    """Every fact in the file at *path*, and every other line that is not blank, as its bytes without the newline.
+
+    A line is cut at b"\\n" only, so a "\\r" in a line stays in it. A line that is no UTF-8, no JSON, JSON that is no
+    fact with a word for an id, or a fact with a field of the wrong kind (see :func:`_right_kinds`) cannot be read.
+    It stops nothing: it is said once, and a rewrite of the file keeps it.
+    The line is decoded as strict UTF-8 first (a byte order mark at its start is let through): json.loads of bytes
+    would also take half a character pair written raw, or a line in UTF-16, and the index cannot hold the first.
+
+    When such a line names a fact, the fact is left out up to that line's revision: an older line of it may show a
+    state it no longer has (retracted, corrected). Its position cannot tell, because a rewrite puts the kept lines
+    last. A later save of the fact takes a higher revision and is shown. A line whose revision is itself of the wrong
+    kind hides the fact until the line is mended by hand. *hidden_too* gives back, in place of the lines that cannot be
+    read, every line a rewrite must keep as it is: those, and every line of a fact they leave out, which may hold the
+    only words of that fact.
+    """
+    rows, unreadable, first, hidden = [], [], 0, {}
+    for number, line, node in _lines(path, hidden):
+        rows.append((line, node))
+        if node is None:
+            unreadable.append(line)
+            first = first or number
+    shown = [n for _, n in rows if not _left_out_by(n, hidden)]
+    if unreadable and (str(path), len(unreadable)) not in _warned:
+        _warned.add((str(path), len(unreadable)))
+        logger.warning("%s: %d line(s) could not be read (first at line %d); they are kept as they are, and %d fact(s)"
+                       " that one of them names are left out", path, len(unreadable), first,
+                       len(hidden.keys() - {n.id for n in shown}))
+    if hidden_too:
+        return shown, [line for line, n in rows if _left_out_by(n, hidden)]
+    return shown, unreadable
+
+
+def _left_out_by(node: KnowledgeNode | None, hidden: dict[str, float]) -> bool:
+    """True when *node* is None, a line that cannot be read, or a fact *hidden* leaves out at its revision."""
+    return node is None or node.revision <= hidden.get(node.id, -math.inf)
+
+
+def _lines(path: Path, hidden: dict[str, float]):
+    """Each line of the file at *path* that is not blank: its number, its bytes, its fact or None (see :func:`_scan`).
+
+    The revision up to which a line that cannot be read leaves out the fact it names goes into *hidden*.
+    """
+    with open(path, "rb") as f:
+        for number, raw in enumerate(f, 1):
+            line = raw[:-1] if raw.endswith(b"\n") else raw
+            if not line.strip():
+                continue
+            record = node = None
+            try:
+                record = json.loads(line.decode("utf-8-sig"))
+                node = KnowledgeNode.from_dict(record)
+            except (AttributeError, TypeError, ValueError, RecursionError):
+                pass
+            if node is None or not isinstance(node.id, str) or not node.id or not _right_kinds(node):
+                name = record.get("id") if isinstance(record, dict) else None
+                if isinstance(name, str) and name:
+                    revision = record.get("revision")
+                    revision = 0 if revision is None else revision
+                    upto = revision if type(revision) is int else math.inf
+                    hidden[name] = max(hidden.get(name, upto), upto)
+                node = None
+            yield number, line, node
+
+
+def unreadable_lines(path: Path) -> list[bytes]:
+    """The lines of the knowledge file at *path* that hold no fact, as their bytes; a rewrite of the file keeps them."""
+    return _scan(path)[1] if path.exists() else []
+
+
+def left_out(*paths: Path) -> dict[str, float]:
+    """For each fact a line of the files at *paths* leaves out, the revision up to which it is left out.
+
+    Written into one file, the lines of all of them leave out the same: the newest bad line of a fact decides.
+    """
+    hidden: dict[str, float] = {}
+    for path in paths:
+        if path.exists():
+            for _ in _lines(path, hidden):
+                pass
+    return hidden
+
+
+def kept_lines(path: Path, hidden: dict[str, float]) -> list[bytes]:
+    """The lines of the file at *path* a merge import keeps as they are, as their bytes.
+
+    Those are the lines that hold no fact, and every line of a fact named in *hidden* (see :func:`left_out`), whatever
+    its revision. Such a fact is carried as its lines: the index holds no revision, so a fact written back from it
+    would lose the one a later save took, and a line hidden now may hold the fact's only words.
+    """
+    if not path.exists():
+        return []
+    return [line for _, line, node in _lines(path, {}) if node is None or node.id in hidden]
+
+
+def shown_by_lines(hidden: dict[str, float], *paths: Path) -> list[KnowledgeNode]:
+    """What each fact named in *hidden* shows when the files at *paths* are read as one, in that order.
+
+    A fact all of whose lines are left out shows nothing. At one revision the line read last is shown, as in a file.
+    """
+    nodes = [node for path in paths if path.exists() for _, _, node in _lines(path, {})
+             if node is not None and node.id in hidden and not _left_out_by(node, hidden)]
+    return _dedup_nodes(nodes)
+
+
+def _write_kept(f, nodes: list[KnowledgeNode], kept: list[bytes]) -> None:
+    """Write *nodes* as JSON lines, then each line of *kept* as it was, to the file *f* opened in bytes."""
+    for node in nodes:
+        f.write(json.dumps(node.to_dict()).encode("utf-8") + b"\n")
+    for line in kept:
+        f.write(line + b"\n")
+
+
+@contextmanager
+def _store_locked(path: Path, create: bool = False):
+    """Hold the lock a save takes, on the file at *path*, for a whole read and rewrite; yield its handle in bytes.
+
+    A save locks knowledge.jsonl itself. A rewrite that locked any other file did not stop a save landing between
+    its read and its replace, and the replace dropped that fact without a word. So every rewrite reads after this
+    lock and replaces with :func:`_replace_store` before leaving. The open and the second look are journal's
+    ``_open_locked``: a save that waited wakes on a file no longer at *path*, and opens the new one.
+
+    Yields None when there is no file and *create* is False. The lock is not taken twice in one process: a flock on a
+    second handle of the same file waits on the first, so nothing called inside may save to *path*.
+
+    The handle is opened to write: on NFS, Linux turns a flock into a byte-range lock, and an exclusive one needs a
+    handle open for writing. Only where the rewrite is a rename, and the user may not write the file, is it opened to
+    read, which a local disk's flock allows: that file is still read, and still replaced through its folder, as
+    before the lock.
+    """
+    from synapt.recall.journal import _RENAME_OVER_OPEN, _open_locked
+
+    try:
+        f = _open_locked(path, "a+b" if create else "r+b")
+    except FileNotFoundError:
+        if create:
+            raise
+        yield None
+        return
+    except PermissionError as refused:
+        if not _RENAME_OVER_OPEN:
+            raise
+        try:
+            f = _open_locked(path, "rb")
+        except FileNotFoundError:
+            raise refused from None  # no file to read, and none may be made: as before the lock
+    with f:
+        yield f
+
+
+def _replace_store(f, path: Path, data: bytes) -> None:
+    """Put *data* in the place of the file at *path*, whose lock *f* holds (see :func:`_store_locked`).
+
+    Windows does not rename over a file that is open, and the lock keeps it open, so there the file is rewritten in
+    place, as compact_journal does: a stop there can cut it short.
+    """
+    from synapt.recall.journal import _RENAME_OVER_OPEN
+
+    if _RENAME_OVER_OPEN:
+        from synapt.recall.archive import _replace_text
+
+        _replace_text(path, data)
+    else:
+        f.seek(0)
+        f.truncate(0)
+        f.write(data)
+        f.flush()
+
+
 def _read_all_nodes(path: Path) -> list[KnowledgeNode]:
     """Read every node from a knowledge JSONL file."""
-    nodes = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                nodes.append(KnowledgeNode.from_dict(json.loads(line)))
-            except (json.JSONDecodeError, TypeError):
-                continue
-    return nodes
+    return _scan(path)[0]
 
 
 def read_nodes(
@@ -445,12 +723,11 @@ def batch_update_nodes(
     if not to_append:
         return 0
     path.parent.mkdir(parents=True, exist_ok=True)
-    from synapt.recall._filelock import lock_exclusive
-    with open(path, "a", encoding="utf-8") as f:
-        lock_exclusive(f)
+    from synapt.recall._filelock import write_line
+    from synapt.recall.journal import _open_locked
+    with _open_locked(path, "a+") as f:
         for node in to_append:
-            f.write(json.dumps(node.to_dict()) + "\n")
-        f.flush()
+            write_line(f, json.dumps(node.to_dict()))
     return len(to_append)
 
 
@@ -463,22 +740,18 @@ def compact_knowledge(path: Path | None = None) -> int:
     Returns the number of duplicate entries removed.
     """
     path = path or _knowledge_path()
-    if not path.exists():
-        return 0
-    raw = _read_all_nodes(path)
-    deduped = _dedup_nodes(raw)
-    removed = len(raw) - len(deduped)
-    if removed == 0:
-        return 0
-    deduped.sort(key=lambda n: n.created_at)
-    from synapt.recall._filelock import lock_exclusive
-    tmp = path.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        lock_exclusive(f)
-        for node in deduped:
-            f.write(json.dumps(node.to_dict()) + "\n")
-        f.flush()
-    tmp.replace(path)
+    with _store_locked(path) as held:
+        if held is None:
+            return 0
+        raw, kept = _scan(path, hidden_too=True)
+        deduped = _dedup_nodes(raw)
+        removed = len(raw) - len(deduped)
+        if removed == 0:
+            return 0
+        deduped.sort(key=lambda n: n.created_at)
+        buf = io.BytesIO()
+        _write_kept(buf, deduped, kept)
+        _replace_store(held, path, buf.getvalue())
     return removed
 
 
@@ -520,19 +793,28 @@ def dedup_knowledge_nodes(
     project_dir: Path | None = None,
     *,
     embedding_threshold: float = 0.85,
+    merged_pairs: list | None = None,
+    lookalikes: list | None = None,
 ) -> int:
-    """Merge near-duplicate active knowledge nodes.
+    """Merge active knowledge nodes that say the same words.
 
-    Uses two similarity signals (either can trigger a merge):
-    1. **Keyword Jaccard** >= ``threshold`` (default 0.7) — catches
-       nodes with overlapping terminology.
-    2. **Embedding cosine** >= ``embedding_threshold`` (default 0.85) —
-       catches semantic duplicates with different wording.
+    Two nodes merge only when _same_fact holds: the same words in the
+    same order, ignoring case, end-of-clause punctuation, quote marks and a
+    small-letter "the"/"a"/"an". Facts that differ in a name, a number,
+    "not" or word order stay active, however alike they look.
 
-    When a pair is flagged by either signal, the older node is marked
-    ``status="contradicted"`` with ``superseded_by`` pointing to the
-    newer survivor.  Source sessions from the duplicate are transferred
-    to the survivor and confidence is recomputed.
+    Two similarity signals find LOOK-ALIKES and merge nothing by themselves:
+    1. **Keyword Jaccard** >= threshold (default 0.7).
+    2. **Embedding cosine** >= embedding_threshold (default 0.85).
+    A pair either signal flags is compared with _same_fact; a pair that
+    passes is merged, any other is appended to lookalikes (when given)
+    as (content, content) and left in place.
+
+    On a merge the older node is marked status="contradicted" with
+    superseded_by pointing to the newer survivor. Source sessions from
+    the duplicate are transferred to the survivor and confidence is
+    recomputed. merged_pairs (when given) gets (duplicate content,
+    survivor content) for each merge.
 
     Logs every merge decision to ``dedup_decisions.jsonl``.
 
@@ -541,6 +823,7 @@ def dedup_knowledge_nodes(
     from synapt.recall.consolidate import (
         _extract_keywords,
         _jaccard,
+        _same_fact,
         _dedup_decisions_path,
         _log_dedup_decision,
     )
@@ -619,6 +902,13 @@ def dedup_knowledge_nodes(
             if not (jac_triggered or cos_triggered):
                 continue
 
+            # The measures only find look-alikes; they hide nothing by
+            # themselves. Two facts merge only when they say the same words.
+            if not _same_fact(active[i].content, active[j].content):
+                if lookalikes is not None:
+                    lookalikes.append((active[i].content, active[j].content))
+                continue
+
             # Label by which criterion actually triggered the merge
             if cos_triggered and (not jac_triggered or cos >= jac):
                 method = "cosine"
@@ -634,6 +924,8 @@ def dedup_knowledge_nodes(
                 survivor, duplicate = active[j], active[i]
             absorbed.add(duplicate.id)
             merges.append((duplicate.id, survivor.id))
+            if merged_pairs is not None:
+                merged_pairs.append((duplicate.content, survivor.content))
 
             # Transfer source sessions in-memory (subsequent merges accumulate).
             # Do NOT update survivor.updated_at here — it would change the
@@ -683,20 +975,20 @@ def dedup_knowledge_nodes(
             if n.id in dirty_ids:
                 n.updated_at = now
         active_by_id = {n.id: n for n in active}
-        all_file_nodes = _dedup_nodes(_read_all_nodes(kn_path))
-        final: list[KnowledgeNode] = []
-        for node in all_file_nodes:
-            # Use the mutated in-memory version if available
-            final.append(active_by_id.get(node.id, node))
-        final.sort(key=lambda n: n.created_at)
-        from synapt.recall._filelock import lock_exclusive
-        tmp = kn_path.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            lock_exclusive(f)
-            for node in final:
-                f.write(json.dumps(node.to_dict()) + "\n")
-            f.flush()
-        tmp.replace(kn_path)
+        # Read again under the save lock and hold it to the replace, so a fact saved since the read above is kept.
+        with _store_locked(kn_path) as held:
+            if held is None:
+                return 0
+            file_nodes, kept = _scan(kn_path, hidden_too=True)
+            all_file_nodes = _dedup_nodes(file_nodes)
+            final: list[KnowledgeNode] = []
+            for node in all_file_nodes:
+                # Use the mutated in-memory version if available
+                final.append(active_by_id.get(node.id, node))
+            final.sort(key=lambda n: n.created_at)
+            buf = io.BytesIO()
+            _write_kept(buf, final, kept)
+            _replace_store(held, kn_path, buf.getvalue())
         # The rewrite above changed node statuses and the survivor's sources in
         # the jsonl only. Search and quick read the DB, so without this a
         # merged duplicate stays active there (and is served beside its
@@ -708,3 +1000,87 @@ def dedup_knowledge_nodes(
         _sync_knowledge_to_db(project_dir, kn_path)
 
     return len(merges)
+
+
+def _clip_pair(a: str, b: str, width: int = 60) -> tuple[str, str]:
+    """Cut two texts to ``width`` letters without hiding where they differ.
+
+    When the first ``width`` letters agree, both are shown from a little
+    before the first letter that differs, marked with a leading "...".
+    """
+    def cut(text: str, start: int) -> str:
+        part = text[start:start + width]
+        if start:
+            part = "..." + part
+        if start + width < len(text):
+            part += "..."
+        return part
+
+    start = 0
+    if a[:width] == b[:width]:
+        at = next(
+            (k for k, (x, y) in enumerate(zip(a, b)) if x != y),
+            min(len(a), len(b)),
+        )
+        start = max(0, at - 10)
+    return cut(a, start), cut(b, start)
+
+
+def format_dedup_pairs(pairs: list, joiner: str, limit: int = 5) -> list[str]:
+    """One line per pair, ``limit`` at most, then "and N more"."""
+    lines = []
+    for a, b in pairs[:limit]:
+        ca, cb = _clip_pair(a, b)
+        lines.append(f"{ca!r} {joiner} {cb!r}")
+    if len(pairs) > limit:
+        lines.append(f"and {len(pairs) - limit} more")
+    return lines
+
+
+def hidden_by_merge(project_dir: Path | None = None) -> list[tuple[KnowledgeNode, KnowledgeNode, KnowledgeNode]]:
+    """Facts an older dedup hid although their words differ from the one that hid them.
+
+    A candidate is still ``contradicted``, its note still starts with
+    "Merged (", and it is not ``_same_fact`` with the node named in its
+    ``superseded_by``. A node a person has retracted since has another status
+    and is not listed. Returns ``(hidden, hider, standing)``, where
+    ``standing`` is the end of the chain (A hidden by B, B hidden by C gives
+    C).
+    """
+    from synapt.recall.consolidate import _same_fact
+
+    kn_path = _knowledge_path(project_dir)
+    if not kn_path.exists():
+        return []
+    by_id = {n.id: n for n in _dedup_nodes(_read_all_nodes(kn_path))}
+    found = []
+    for node in by_id.values():
+        if node.status != "contradicted":
+            continue
+        if not (node.contradiction_note or "").startswith("Merged ("):
+            continue
+        hider = by_id.get(node.superseded_by or "")
+        if hider is None or _same_fact(node.content, hider.content):
+            continue
+        standing, seen = hider, {node.id}
+        while standing.superseded_by in by_id and standing.id not in seen:
+            seen.add(standing.id)
+            standing = by_id[standing.superseded_by]
+        found.append((node, hider, standing))
+    found.sort(key=lambda t: t[0].created_at)
+    return found
+
+
+def restore_hidden(node_id: str, project_dir: Path | None = None) -> bool:
+    """Bring back ONE fact listed by ``hidden_by_merge``; False if it is not listed."""
+    if node_id not in {h.id for h, _, _ in hidden_by_merge(project_dir)}:
+        return False
+    kn_path = _knowledge_path(project_dir)
+    update_node(
+        node_id,
+        {"status": "active", "superseded_by": "", "contradiction_note": ""},
+        kn_path,
+    )
+    from synapt.recall.consolidate import _sync_knowledge_to_db
+    _sync_knowledge_to_db(project_dir, kn_path)
+    return True

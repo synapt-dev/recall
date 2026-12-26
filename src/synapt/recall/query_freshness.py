@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import json
+import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -21,6 +22,10 @@ from synapt.recall.resume import CallerTranscript, caller_transcripts, session_l
 from synapt.recall.sharded_db import ShardedRecallDB
 from synapt.recall.storage import query_tail_source_key
 
+logger = logging.getLogger(__name__)
+
+# Sessions the turn-number heal could not read, said once per process.
+_UNREADABLE_SAID: set[str] = set()
 
 class QueryFreshnessState(str, Enum):
     CURRENT = "CURRENT"
@@ -63,6 +68,8 @@ class QueryFreshnessResult:
     cut_short: bool = False
     reason: str = ""
     packed_segments: int = 0
+    # A rewrite was met and none of the new text is written yet: the old rows still answer search.
+    earlier_text_answers: bool = False
 
 
 def _source_key(source: CallerTranscript) -> str:
@@ -147,6 +154,60 @@ def _prefix_digest(path: Path, end: int):  # noqa: ANN201
     return digest
 
 
+def _replace_with_nothing(
+    db, source: CallerTranscript, key: str, *,  # noqa: ANN001
+    size: int,
+    mtime_ns: int,
+    now: datetime,
+    suppresses_base: bool,
+    retire_other_generations: bool,
+    retire_source_keys: tuple[str, ...] = (),
+) -> None:
+    """A rewritten source with no first slice to give: its old rows go, and a cursor at byte 0 comes, in one write.
+
+    Run under the build lock. An empty file, a lone record with no line end, a record too big for the cap or a
+    malformed one would otherwise keep the text the file no longer holds searchable for good.
+    """
+    stamp = now.astimezone(timezone.utc).isoformat()
+    db.replace_query_tail(
+        source_key=key,
+        session_id=source.session_id,
+        rewind_offset=0,
+        chunks=[],
+        cursor={
+            "transcript_path": str(source.path),
+            "observed_complete_offset": 0,
+            "rewind_offset": 0,
+            "rewind_turn_index": 0,
+            "source_size": size,
+            "source_mtime_ns": mtime_ns,
+            "observed_prefix_sha256": hashlib.sha256().hexdigest(),
+            "suppresses_base": suppresses_base,
+            "turn_numbers_proven": True,
+            "latest_projected_timestamp": "",
+            "last_attempt_at": stamp,
+            "last_success_at": stamp,
+        },
+        retire_other_generations=retire_other_generations,
+        retire_source_keys=retire_source_keys,
+    )
+
+
+def _replaced_source_keys(db, source: CallerTranscript, key: str) -> tuple[str, ...]:  # noqa: ANN001
+    """The keys of older files once kept under this file's path: a file put in its place has a new key.
+
+    Found by path, never by session alone: two live files of one session (the same session under two Claude roots, a
+    copy beside the original) would otherwise take each other's rows at every catch-up. A path spelled another way
+    (a link, another case of letters) is taken as another file: no older cursor is found, and that file's rows stay.
+    """
+    path = str(source.path)
+    return tuple(
+        old["source_key"]
+        for old in db.load_query_tail_cursors()
+        if old["source_key"] != key and old["session_id"] == source.session_id and old["transcript_path"] == path
+    )
+
+
 def _parse_slice(
     source: CallerTranscript,
     *,
@@ -184,6 +245,119 @@ def _parse_slice(
         turn_index_start=turn_index,
         session_id_override=source.session_id,
     )
+
+
+def _first_part_turn(chunks, offset: int, default: int) -> int:  # noqa: ANN001
+    """The turn number the next step starts from: the FIRST part of the turn at ``offset``.
+
+    Every part of a split turn carries the whole turn's byte span, so the next step parses that turn again from
+    its start. Counting from its last part numbered every turn read again too high, by the parts less one.
+    """
+    return min((c.turn_index for c in chunks if c.byte_offset == offset), default=default)
+
+
+def _shown_ids_gone(db, ids) -> str:  # noqa: ANN001
+    """How many of these ids were shown to a person and now name no turn. Left where they are: never moved by guess."""
+    try:
+        return str(sum(
+            1 for chunk_id in ids
+            if db.chunk_location(chunk_id) is None and db.get_access_stats("chunk", chunk_id) is not None
+        ))
+    except Exception:
+        return "an unknown number of"
+
+
+# The most the heal reads from byte 0, whatever policy.byte_cap allows (the catch-up lifts that cap): it holds
+# the whole read in memory, and a caller stopped inside it starts it again on every call. A transcript over the
+# bound goes on from its old cursor and keeps its numbers until a full build. Measured: about half a second
+# for 2 MiB, and 25 to 32 seconds for 32 MiB, against the live refresh's 5 second wall a search waits on.
+HEAL_BYTE_BOUND = 2 * 1024 * 1024
+
+
+def _heal_fits(size: int, policy: QueryFreshnessPolicy) -> bool:
+    """Asked before the build lock and before any byte of the transcript is read."""
+    return size <= min(HEAL_BYTE_BOUND, policy.byte_cap)
+
+
+def _read_head(path: Path, size: int) -> bytes:
+    with path.open("rb") as stream:
+        return stream.read(size)
+
+
+def _heal_turn_numbers(
+    db,  # noqa: ANN001
+    source: CallerTranscript,
+    key: str,
+    *,
+    size: int,
+    mtime_ns: int,
+    policy: QueryFreshnessPolicy,
+    started: float,
+    now: datetime,
+    suppresses_base: bool,
+    base_requires_suppression: bool,
+) -> tuple[dict, object] | None:
+    """Read a transcript again from byte 0 when its cursor's turn numbers are unproven.
+
+    Only when ``size``, asked before the build lock, fits the heal's bound, and only while the call's wall is not
+    yet spent. Reads exactly ``size`` bytes, however long that takes, even when the file grows meanwhile. Nothing
+    is cleared first: the new rows replace this source key's rows in one transaction with the cursor, or, when the
+    read was cut short, nothing is written and the caller goes on from the old cursor. Returns the cursor written
+    and the prefix digest, or None.
+    """
+    if not _heal_fits(size, policy):
+        return None
+    if time.monotonic() - started >= policy.wall_seconds:
+        return None
+    try:
+        data = _read_head(source.path, size)
+        end = data.rfind(b"\n") + 1
+        if len(data) < size or end <= 0:
+            return None
+        chunks = _parse_slice(source, start=0, end=end, turn_index=0)
+        if source.path.stat().st_size < end:
+            # Cut under the reader: the parse may have stopped short of what the cursor would claim.
+            return None
+        digest = hashlib.sha256(memoryview(data)[:end])
+    except (OSError, ValueError) as exc:
+        if source.session_id not in _UNREADABLE_SAID:
+            _UNREADABLE_SAID.add(source.session_id)
+            logger.info(
+                "recall: turn numbers of session %s stay as stored; its transcript could not be read (%s)",
+                source.session_id, type(exc).__name__,
+            )
+        return None
+    del data
+    _TurnNames(db, source.session_id).settle(chunks)
+    before = {chunk.id for chunk in db.load_query_tail_chunks_for_source(key)}
+    next_rewind = chunks[-1].byte_offset if chunks else end
+    stamp = now.astimezone(timezone.utc).isoformat()
+    cursor = {
+        "transcript_path": str(source.path),
+        "observed_complete_offset": end,
+        "rewind_offset": next_rewind,
+        "rewind_turn_index": _first_part_turn(chunks, next_rewind, 0),
+        "source_size": size,
+        "source_mtime_ns": mtime_ns,
+        "observed_prefix_sha256": digest.hexdigest(),
+        "suppresses_base": suppresses_base or (base_requires_suppression and end >= size),
+        "latest_projected_timestamp": _latest_projected_timestamp(chunks),
+        "last_attempt_at": stamp,
+        "last_success_at": stamp,
+        "turn_numbers_proven": True,
+    }
+    db.replace_query_tail(
+        source_key=key,
+        session_id=source.session_id,
+        rewind_offset=0,
+        chunks=chunks,
+        cursor=cursor,
+    )
+    logger.info(
+        "recall: turn numbers of session %s read again from its start; %s id(s) shown before name no turn now",
+        source.session_id, _shown_ids_gone(db, before - {chunk.id for chunk in chunks}),
+    )
+    return cursor, digest
 
 
 # Set by a caller that must know whether another connection committed while this refresh ran:
@@ -273,6 +447,7 @@ def refresh_current_session(
             source_path=source.path,
             reason=f"source_stat:{type(exc).__name__}",
         )
+    heal_fits = _heal_fits(live_size, policy)
 
     lock_fd = _acquire_build_lock(index_dir.parent, timeout=0)
     if lock_fd is None:
@@ -321,8 +496,10 @@ def refresh_current_session(
             and prior_session_cursor["source_key"] != key
         )
         if source_replaced:
-            db.clear_query_tail_session(source.session_id)
+            # Nothing is cleared here: the first write below replaces every old row of the session in the same
+            # transaction as its cursor, so a stop before it keeps the older text searchable.
             cursor = None
+            prefix_digest = None
             observed = 0
             rewind = 0
             rewind_turn = 0
@@ -333,37 +510,45 @@ def refresh_current_session(
             prefix_digest = hashlib.sha256()
 
         index_changed = False
-        if (
-            live_size == 0
-            and base_requires_suppression
-            and not suppresses_base
-        ):
-            stamp = now.astimezone(timezone.utc).isoformat()
-            db.replace_query_tail(
-                source_key=key,
-                session_id=source.session_id,
-                rewind_offset=0,
-                chunks=[],
-                cursor={
-                    "transcript_path": str(source.path),
-                    "observed_complete_offset": 0,
-                    "rewind_offset": 0,
-                    "rewind_turn_index": 0,
-                    "source_size": 0,
-                    "source_mtime_ns": source_stat.st_mtime_ns,
-                    "observed_prefix_sha256": prefix_digest.hexdigest(),
-                    "suppresses_base": True,
-                    "latest_projected_timestamp": "",
-                    "last_attempt_at": stamp,
-                    "last_success_at": stamp,
-                },
+        healed = None
+        if heal_fits and cursor is not None and not cursor.get("turn_numbers_proven"):
+            healed = _heal_turn_numbers(
+                db, source, key,
+                size=live_size,
+                mtime_ns=source_stat.st_mtime_ns,
+                policy=policy,
+                started=started,
+                now=now,
+                suppresses_base=suppresses_base,
+                base_requires_suppression=base_requires_suppression,
             )
-            suppresses_base = True
+            if healed is not None:
+                cursor, prefix_digest = healed
+                starting_extent = cursor
+                observed = cursor["observed_complete_offset"]
+                rewind = cursor["rewind_offset"]
+                rewind_turn = cursor["rewind_turn_index"]
+                suppresses_base = cursor["suppresses_base"]
+                index_changed = True
+        # A step that goes on from an unproven cursor keeps it unproven; only a read from byte 0 proves the numbers.
+        numbers_proven = not observed or bool(starting_extent.get("turn_numbers_proven"))
+        if live_size == 0 and (
+            (base_requires_suppression and not suppresses_base) or source_replaced
+        ):
+            _replace_with_nothing(
+                db, source, key,
+                size=0,
+                mtime_ns=source_stat.st_mtime_ns,
+                now=now,
+                suppresses_base=base_requires_suppression,
+                retire_other_generations=source_replaced,
+            )
+            suppresses_base = base_requires_suppression
             index_changed = True
 
         if observed >= live_size:
             return QueryFreshnessResult(
-                state=QueryFreshnessState.CURRENT,
+                state=QueryFreshnessState.REFRESHED if healed else QueryFreshnessState.CURRENT,
                 session_id=source.session_id,
                 source_path=source.path,
                 source_key=key,
@@ -422,23 +607,48 @@ def refresh_current_session(
                 observed + allowance,
                 hard_end,
             )
+            # The first write after a replacement also takes away every older generation of this session.
+            replaces_old = source_replaced and not indexed_bytes
             if end <= observed:
                 reason = (
                     "record_exceeds_byte_cap"
                     if hard_end < live_size
                     else "incomplete_record"
                 )
+                if replaces_old:
+                    _replace_with_nothing(
+                        db, source, key,
+                        size=live_size,
+                        mtime_ns=source_stat.st_mtime_ns,
+                        now=now,
+                        suppresses_base=False,
+                        retire_other_generations=True,
+                    )
+                    index_changed = True
                 break
 
-            chunks = _parse_slice(
-                source,
-                start=rewind,
-                end=end,
-                turn_index=rewind_turn,
-            )
+            try:
+                chunks = _parse_slice(
+                    source,
+                    start=rewind,
+                    end=end,
+                    turn_index=rewind_turn,
+                )
+            except ValueError:
+                if replaces_old:
+                    _replace_with_nothing(
+                        db, source, key,
+                        size=live_size,
+                        mtime_ns=source_stat.st_mtime_ns,
+                        now=now,
+                        suppresses_base=False,
+                        retire_other_generations=True,
+                    )
+                    index_changed = True
+                raise
             names.settle(chunks)
             next_rewind = chunks[-1].byte_offset if chunks else end
-            next_turn = chunks[-1].turn_index if chunks else rewind_turn
+            next_turn = _first_part_turn(chunks, next_rewind, rewind_turn)
             projected = _latest_projected_timestamp(
                 chunks,
                 str(starting_extent.get("latest_projected_timestamp", "")),
@@ -464,10 +674,12 @@ def refresh_current_session(
                     "source_mtime_ns": source_stat.st_mtime_ns,
                     "observed_prefix_sha256": prefix_digest.hexdigest(),
                     "suppresses_base": step_suppresses_base,
+                    "turn_numbers_proven": numbers_proven,
                     "latest_projected_timestamp": projected,
                     "last_attempt_at": stamp,
                     "last_success_at": stamp,
                 },
+                retire_other_generations=replaces_old,
             )
             indexed_bytes += end - observed
             indexed_chunks += len(chunks)
@@ -618,27 +830,114 @@ def index_oversize_source(
         observed = int(starting_extent.get("observed_complete_offset", 0))
         rewind = int(starting_extent.get("rewind_offset", 0))
         rewind_turn = int(starting_extent.get("rewind_turn_index", 0))
-        if cursor is not None and not cursor_proven:
+        rewritten = cursor is not None and not cursor_proven
+        if rewritten:
             # Source was rewritten under us: the offset this cursor claims
             # no longer describes this file's bytes. Restart at zero rather
-            # than resume against content that has moved.
-            db.clear_query_tail(key)
+            # than resume against content that has moved. Nothing is cleared
+            # here: the first write under the lock, from rewind 0, replaces
+            # every old row of this key in one transaction with its cursor,
+            # so a call stopped before it keeps the older text searchable.
+            prefix_digest = None
             observed = 0
             rewind = 0
             rewind_turn = 0
             starting_extent = {}
+        # No cursor for this file's key, but one for an older file under its path: a file put in its place. It is
+        # read from 0 like any new key, and its first write takes the older file's rows away in the same
+        # transaction. Only on this fresh start, never on a step that goes on from a cursor.
+        replaced_keys = _replaced_source_keys(db, source, key) if cursor is None else ()
+        replaces = rewritten or bool(replaced_keys)
 
         if prefix_digest is None and not observed:
             prefix_digest = hashlib.sha256()
 
+        if replaces and live_size == 0:
+            # Cut to nothing: no slice will ever come, so the old rows go now, under the lock.
+            lock_fd = _acquire_build_lock(index_dir.parent, timeout=0)
+            if lock_fd is None:
+                return QueryFreshnessResult(
+                    state=QueryFreshnessState.BUSY,
+                    session_id=source.session_id,
+                    source_path=source.path,
+                    source_key=key,
+                    observed_complete_offset=0,
+                    live_bytes=live_size,
+                    remaining_bytes=0,
+                    wall_seconds=time.monotonic() - started,
+                    cut_short=True,
+                    reason="build_lock",
+                    earlier_text_answers=True,
+                )
+            try:
+                _replace_with_nothing(
+                    db, source, key,
+                    size=0,
+                    mtime_ns=source_stat.st_mtime_ns,
+                    now=now,
+                    suppresses_base=False,
+                    retire_other_generations=False,
+                    retire_source_keys=replaced_keys,
+                )
+            finally:
+                _release_build_lock(lock_fd)
+            return QueryFreshnessResult(
+                state=QueryFreshnessState.REFRESHED,
+                session_id=source.session_id,
+                source_path=source.path,
+                source_key=key,
+                observed_complete_offset=0,
+                live_bytes=live_size,
+                index_changed=True,
+                remaining_bytes=0,
+                wall_seconds=time.monotonic() - started,
+            )
+
+        index_changed = False
+        healed = None
+        if (
+            cursor_proven
+            and not cursor.get("turn_numbers_proven")
+            and _heal_fits(live_size, policy)
+            and time.monotonic() - started < policy.wall_seconds
+        ):
+            # Under the build lock, like this loop's other writes. Held elsewhere: no heal this call, and the
+            # loop below answers as it would without one.
+            lock_fd = _acquire_build_lock(index_dir.parent, timeout=0)
+            if lock_fd is not None:
+                try:
+                    # The size asked again under the lock: the heal reads no more than this.
+                    heal_stat = source.path.stat()
+                    healed = _heal_turn_numbers(
+                        db, source, key,
+                        size=heal_stat.st_size,
+                        mtime_ns=heal_stat.st_mtime_ns,
+                        policy=policy,
+                        started=started,
+                        now=now,
+                        suppresses_base=False,
+                        base_requires_suppression=False,
+                    )
+                finally:
+                    _release_build_lock(lock_fd)
+            if healed is not None:
+                starting_extent, prefix_digest = healed
+                observed = starting_extent["observed_complete_offset"]
+                rewind = starting_extent["rewind_offset"]
+                rewind_turn = starting_extent["rewind_turn_index"]
+                index_changed = True
+        # A step that goes on from an unproven cursor keeps it unproven; only a read from byte 0 proves the numbers.
+        numbers_proven = not observed or bool(starting_extent.get("turn_numbers_proven"))
+
         if observed >= live_size:
             return QueryFreshnessResult(
-                state=QueryFreshnessState.CURRENT,
+                state=QueryFreshnessState.REFRESHED if healed else QueryFreshnessState.CURRENT,
                 session_id=source.session_id,
                 source_path=source.path,
                 source_key=key,
                 observed_complete_offset=observed,
                 live_bytes=live_size,
+                index_changed=index_changed,
                 remaining_bytes=0,
                 wall_seconds=time.monotonic() - started,
             )
@@ -648,7 +947,6 @@ def index_oversize_source(
 
         indexed_bytes = 0
         indexed_chunks = 0
-        index_changed = False
         reason = ""
         names = _TurnNames(db, source.session_id)
         while observed < live_size:
@@ -690,19 +988,45 @@ def index_oversize_source(
                             if hard_end < live_size
                             else "incomplete_record"
                         )
+                        if replaces:
+                            # The new bytes give no first slice: the old rows still go, under this lock.
+                            _replace_with_nothing(
+                                db, source, key,
+                                size=live_size,
+                                mtime_ns=source_stat.st_mtime_ns,
+                                now=now,
+                                suppresses_base=False,
+                                retire_other_generations=False,
+                                retire_source_keys=replaced_keys,
+                            )
+                            index_changed = True
                     else:
                         reason = "byte_cap"
                     break
 
-                chunks = _parse_slice(
-                    source,
-                    start=rewind,
-                    end=end,
-                    turn_index=rewind_turn,
-                )
+                try:
+                    chunks = _parse_slice(
+                        source,
+                        start=rewind,
+                        end=end,
+                        turn_index=rewind_turn,
+                    )
+                except ValueError:
+                    if replaces and indexed_bytes == 0:
+                        _replace_with_nothing(
+                            db, source, key,
+                            size=live_size,
+                            mtime_ns=source_stat.st_mtime_ns,
+                            now=now,
+                            suppresses_base=False,
+                            retire_other_generations=False,
+                            retire_source_keys=replaced_keys,
+                        )
+                        index_changed = True
+                    raise
                 names.settle(chunks)
                 next_rewind = chunks[-1].byte_offset if chunks else end
-                next_turn = chunks[-1].turn_index if chunks else rewind_turn
+                next_turn = _first_part_turn(chunks, next_rewind, rewind_turn)
                 projected = _latest_projected_timestamp(
                     chunks,
                     str(starting_extent.get("latest_projected_timestamp", "")),
@@ -725,10 +1049,12 @@ def index_oversize_source(
                         "source_mtime_ns": source_stat.st_mtime_ns,
                         "observed_prefix_sha256": prefix_digest.hexdigest(),
                         "suppresses_base": False,
+                        "turn_numbers_proven": numbers_proven,
                         "latest_projected_timestamp": projected,
                         "last_attempt_at": stamp,
                         "last_success_at": stamp,
                     },
+                    retire_source_keys=() if indexed_bytes else replaced_keys,
                 )
                 indexed_bytes += end - observed
                 indexed_chunks += len(chunks)
@@ -773,6 +1099,7 @@ def index_oversize_source(
                 wall_seconds=time.monotonic() - started,
                 cut_short=True,
                 reason=reason,
+                earlier_text_answers=replaces,
             )
         return QueryFreshnessResult(
             state=(
@@ -984,4 +1311,9 @@ def format_query_freshness(
         parts.append(f"packed={result.packed_segments} segments")
     if result.reason:
         parts.append(f"reason={result.reason}")
+    if result.earlier_text_answers:
+        parts.append(
+            "(the file was rewritten: indexed_through=0 of the new text, "
+            "and search still answers from the earlier text)"
+        )
     return " ".join(parts)

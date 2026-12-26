@@ -781,9 +781,11 @@ class TestRecallContradict:
         assert active[0]["lineage_id"] == "lineage-root"
         assert active[0]["version"] == 2
 
-    def test_confirm_missing_old_node_no_crash(self, tmp_path):
+    def test_confirm_missing_old_node_no_crash(self, tmp_path, monkeypatch):
         """Confirming a contradiction for a deleted old node does not crash."""
         from synapt.recall.server import recall_contradict
+        # A confirm reads knowledge.jsonl for its fact first; keep it under tmp_path.
+        monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(tmp_path))
         db = _make_db(tmp_path)
         # Add contradiction referencing a node that doesn't exist
         cid = db.add_pending_contradiction("nonexistent", "new fact")
@@ -1313,12 +1315,14 @@ class TestRecallContradictContestResolution:
         assert db.get_knowledge_node("existing-1")["status"] == "contested"
         assert len(db.list_pending_contradictions()) == 1
 
-    def test_ordinary_contradiction_row_rejects_contest_vocabulary(self, tmp_path):
+    def test_ordinary_contradiction_row_rejects_contest_vocabulary(self, tmp_path, monkeypatch):
         """The converse of the test above: an ORDINARY row (new_node_id unset) is untouched
         by the new 3-way vocabulary -- passing 'candidate_wins' against a plain contradiction
         just fails resolve_contradiction's own validation, exactly as any other invalid
         resolution string would have before this reframe existed."""
         from synapt.recall.server import recall_contradict
+        # The change is written to knowledge.jsonl first; keep it under tmp_path.
+        monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(tmp_path))
         db = _make_db(tmp_path)
         node = _make_knowledge_node(node_id="old-1", content="use unittest")
         db.save_knowledge_nodes([node])
@@ -1414,9 +1418,11 @@ class TestRecallContradictFlag:
             )
         assert "not found" in result
 
-    def test_resolve_free_text_claim_creates_node(self, tmp_path):
+    def test_resolve_free_text_claim_creates_node(self, tmp_path, monkeypatch):
         """Confirming a free-text claim (no old_node_id) creates a knowledge node."""
         from synapt.recall.server import recall_contradict
+        # The change is written to knowledge.jsonl first; keep it under tmp_path.
+        monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(tmp_path))
         db = _make_db(tmp_path)
         cid = db.add_pending_contradiction(
             old_node_id=None,
