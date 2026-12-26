@@ -14,8 +14,12 @@ All notable changes to synapt are documented here.
   with no store there uses the main folder's, as a worktree inside its main folder always
   did. `GRIPSPACE_ROOT`, `SYNAPT_RECALL_ROOT` and the saved root marker are read as before.
   Entries written from such a worktree before stay where they are, in
-  `.synapt/recall/worktrees/<worktree folder name>/` in the folder above, and recall run in
-  the worktree no longer sees them; nothing is moved or deleted.
+  `.synapt/recall/worktrees/<worktree folder name>/` in the store above, and recall run in
+  the worktree no longer sees them; nothing is moved or deleted. That folder is filed by
+  name only, so in a shared folder it can as well hold the entries of another project's
+  worktree of the same name. When a store above holds a folder of this worktree's name,
+  recall says so once on stderr, and says that the entries there are this worktree's only
+  if recall was run here before.
 - **A split store answers its first search after a rest much sooner; a store that was never
   split sees no change.** Before the first search answers, the load reads the text of every
   chunk to decide whether vectors need building. A store split into shards with

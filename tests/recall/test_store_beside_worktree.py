@@ -284,3 +284,98 @@ def test_the_real_command_in_a_submodule_writes_into_the_project_store(ambient):
     assert not (project / ".git" / "modules" / ".synapt").exists()
     assert _tree_of(home / ".synapt") == was_home
 
+
+# ---------------------------------------------------------------------------
+# One line on stderr says where a beside worktree's earlier entries lie
+# ---------------------------------------------------------------------------
+
+NOTE = "[recall] a store above this worktree, "
+
+
+def _beside(top, left_above):
+    shared = _store(top / "projects")
+    if left_above:
+        (shared / ".synapt" / "recall" / "worktrees" / "repo-feat").mkdir(parents=True)
+        (shared / ".synapt" / "recall" / "worktrees" / "repo-feat" / "journal.jsonl").write_text("")
+    return shared, _linked(_repo(shared / "repo"), shared / "repo-feat")
+
+
+def test_the_line_names_the_folder_once_and_stdout_is_unchanged(ambient):
+    shared, worktree = _beside(ambient / "left", left_above=True)
+    _, twin = _beside(ambient / "clean", left_above=False)
+    home, tmp = ambient / "home", ambient / "tmpdir"
+    home.mkdir()
+    tmp.mkdir()
+    env = _env(HOME=str(home), TMPDIR=str(tmp), USERPROFILE=str(home))
+    was = _files(shared / ".synapt")
+    listed, listed_twin = _run(["journal", "--list"], worktree, env), _run(["journal", "--list"], twin, env)
+    assert NOTE in listed.stderr and NOTE not in listed_twin.stderr
+    assert listed.stdout == listed_twin.stdout
+    wrote = _run(["journal", "--write", "--focus", "made-up focus"], worktree, env)
+    print(wrote.stderr)
+    left = shared.resolve() / ".synapt" / "recall" / "worktrees" / "repo-feat"
+    assert wrote.returncode == 0 and wrote.stderr.count(NOTE) == 1
+    assert f"{NOTE}{left}, holds entries filed under this worktree's name (repo-feat). " in wrote.stderr
+    assert _files(shared / ".synapt") == was
+
+
+def test_the_line_does_not_claim_a_same_named_folder_of_another_project(ambient):
+    shared = _store(ambient / "projects")
+    other = _linked(_repo(shared / "other"), shared / "other-wt" / "feat", branch="other-feat")
+    ours = _linked(_repo(shared / "repo"), shared / "repo-wt" / "feat", branch="repo-feat")
+    home, tmp = ambient / "home", ambient / "tmpdir"
+    home.mkdir()
+    tmp.mkdir()
+    env = _env(HOME=str(home), TMPDIR=str(tmp), USERPROFILE=str(home))
+    theirs = _run(["journal", "--write", "--focus", "made-up focus of the other project"], other,
+                  {**env, "SYNAPT_RECALL_ROOT": str(shared)})
+    assert theirs.returncode == 0, theirs.stderr
+    left = shared.resolve() / ".synapt" / "recall" / "worktrees" / "feat"
+    assert (left / "journal.jsonl").is_file()
+    listed = _run(["journal", "--list"], ours, env)
+    print(listed.stderr)
+    assert listed.returncode == 0, listed.stderr
+    assert f"{NOTE}{left}, holds entries filed under this worktree's name (feat). " in listed.stderr
+    assert "If recall was run here before, they are its earlier entries;" in listed.stderr
+    assert "entries for this worktree are in" not in listed.stderr
+    assert "other project" not in listed.stdout
+
+
+def test_the_look_above_runs_once_per_worktree_found_or_not(ambient, monkeypatch, capsys):
+    from synapt.recall import core
+
+    _, missing = _beside(ambient / "miss", left_above=False)
+    _, found = _beside(ambient / "hit", left_above=True)
+    looks = []
+    walk = core._folder_filed_above
+    monkeypatch.setattr(core, "_folder_filed_above", lambda *a: looks.append(a) or walk(*a))
+    monkeypatch.setattr(core, "_ENTRIES_LEFT_ABOVE_LOOKED", set())
+    monkeypatch.setattr(core, "_ENTRIES_LEFT_ABOVE_NOTED", set())
+    for start in (missing, missing, found, found):
+        _used(start, monkeypatch)
+    err = capsys.readouterr().err
+    with capsys.disabled():
+        print(f"looks={len(looks)} notes={err.count(NOTE)}")
+    assert len(looks) == 2
+    assert err.count(NOTE) == 1
+
+
+def test_the_line_is_quiet_for_a_store_above_without_this_worktree(ambient, monkeypatch, capsys):
+    _, worktree = _beside(ambient, left_above=False)
+    _used(worktree, monkeypatch)
+    assert NOTE not in capsys.readouterr().err
+
+
+def test_the_line_is_quiet_inside_the_main_folder(ambient, monkeypatch, capsys):
+    shared = _store(ambient / "projects")
+    (shared / ".synapt" / "recall" / "worktrees" / "feat").mkdir(parents=True)
+    main = _repo(shared / "repo")
+    _used(_linked(main, main / "wt" / "feat"), monkeypatch)
+    assert NOTE not in capsys.readouterr().err
+
+
+def test_the_line_is_quiet_in_a_submodule(ambient, monkeypatch, capsys):
+    project = _store(_repo(ambient / "projects" / "proj"))
+    (project / ".synapt" / "recall" / "worktrees" / "lib").mkdir(parents=True)
+    _used(_submodule(project), monkeypatch)
+    assert NOTE not in capsys.readouterr().err
