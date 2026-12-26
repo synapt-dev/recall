@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from synapt._models._utils import MODEL_FETCH_HINT, error_kind_line, sqlite_error_text
 from synapt.recall._transcript_line import read_entry
 from synapt.recall.scrub import scrub_text, scrub_value
 
@@ -1433,6 +1434,10 @@ NOT_BUILT_REASON = (
     "Run `synapt recall build` (it waits until the embeddings are done) to build them."
 )
 
+# What a person can do about a background build that failed: the model did not load, or the store was not written.
+EMBED_BUILD_HINT = ("check the network, the proxy setting and the model cache folder, and that the store's folder can be "
+                    "written.")
+
 # Chunks embedded per provider call. One name, so the build and its progress
 # line cannot drift apart.
 EMBED_BATCH = 64
@@ -1701,9 +1706,12 @@ class TranscriptIndex:
                             "pip install sentence-transformers"
                         )
             except Exception as e:
-                logger.warning("Embeddings unavailable: %s", e)
+                # Its kind, not its text (SQLite's words pass, cut before a stored text they quote): the text can hold
+                # a proxy address, and `recall build` prints the reason.
+                line = error_kind_line(e, MODEL_FETCH_HINT)
+                logger.warning("Embeddings unavailable: %s", line)
                 self._embedding_status = "unavailable"
-                self._embedding_reason = str(e)
+                self._embedding_reason = line
 
         # Cross-encoder reranking (Phase 2)
         from synapt.recall.reranker import is_reranker_enabled
@@ -1912,10 +1920,13 @@ class TranscriptIndex:
 
             self._build_knowledge_embeddings(db=db, provider=provider)
         except Exception as e:
-            logger.warning("Background embedding build failed: %s", e)
+            # Its kind, not its text (SQLite's words pass, cut before a stored text they quote): the text can hold a
+            # proxy address, and the reason is shown.
+            line = error_kind_line(e, EMBED_BUILD_HINT)
+            logger.warning("Background embedding build failed: %s", line)
             if first and not built:
                 self._embedding_status = "not built"
-                self._embedding_reason = f"{NOT_BUILT_REASON} (the build failed: {e})"
+                self._embedding_reason = f"{NOT_BUILT_REASON} (the build failed: {line})"
         finally:
             if keeper is not None:
                 keeper_stop.set()
@@ -5451,7 +5462,8 @@ class TranscriptIndex:
                     if db is not None:
                         with contextlib.suppress(Exception):
                             db.close()
-                    if "locked" in str(exc).lower():
+                    # Asked of the text before any stored text it quotes: a decode error is raised on as it is.
+                    if "locked" in sqlite_error_text(exc).lower():
                         raise sqlite3.OperationalError(
                             f"database is locked: {db_path} (waited {LOAD_BUSY_TIMEOUT_S:g} s)"
                         ) from exc

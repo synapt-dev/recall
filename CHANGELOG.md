@@ -5,6 +5,32 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **A proxy password no longer reaches recall's log, screen or answers when a model call, a model download or an
+  index load fails.** With HTTPS_PROXY set to an address whose password holds a '#', '/' or '?', or a ':' where the
+  '@' belongs, the HTTP library puts part or all of the address into its error, and recall passed that text on: into
+  the log and onto the screen when consolidation could not reach its model, into the recall_consolidate answer, into
+  the prompt consolidation sends the model when it asks again, into the log when a llama.cpp model download failed,
+  into the reason `recall build` prints when embeddings are unavailable or their background build fails, and into
+  the error a search meets when the index cannot be read. Each of these now names the kind of error (such as
+  `InvalidURL`) with one fixed sentence on what to check. A missing module's message, an error SQLite reports
+  (such as "database or disk is full") and recall's own messages are still shown whole, but the one SQLite error
+  that quotes a stored text is cut before the quote; an embedding child's reply that is not recall's own line is
+  left out. Still open: enrichment, clustering and three other consolidation steps log whatever their model backend
+  raised; a llama.cpp download error is now safe there, but another backend that puts an address into its errors would
+  still reach those lines. sentence-transformers itself still logs a line holding the address ("Could not resolve the
+  revision of ...").
+  **A store that already has this fault:** if your proxy setting holds such a password, an earlier run could have
+  written the password, or the part of it before that sign, wherever a failed model call or index load was
+  reported: the terminal where you ran recall; the log your MCP host keeps of the recall server's output;
+  `.synapt/dashboard.log`, if you started the dashboard in the background; your agent's chat transcript, which holds
+  the recall_consolidate answer and search replies; and recall's own copy of that transcript under `.synapt/recall`
+  and its search index, which a later search can return. One more place lies outside this machine: the text went
+  into the prompt of consolidation's second try, so where that model does not run on this machine the text left it,
+  and whoever hosts the model may hold it. This change stops new copies; it removes none of these.
+  The sure step is to change the proxy's password. A new password with the same signs fails the same way again: '#',
+  '/' and '?' break the address as they are. They can stay when written in percent form: `%23`, `%2F`, `%3F`, and
+  the percent sign itself as `%25` (a bare '%' changes the password with no error). A ':' or an '@' inside the
+  password parses as it is; the ':' that breaks the address is one typed in the place of the '@'.
 - **A reminders file that cannot be read is no longer taken as empty and saved over.** When
   `reminders.json` was not JSON (an editor dropped a bracket), was JSON but not a list, or
   held a byte that is not UTF-8, `remind --list` said "No reminders." and the next
