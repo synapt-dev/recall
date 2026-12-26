@@ -511,9 +511,40 @@ Recall resolves its data root in this order:
    exists; a mistyped root is refused, never minted.
 2. the repository's main worktree
 3. the GitGrip workspace root
-4. the current working directory — except `$HOME`, which is never a store root
+4. the top of the git checkout you are in, short of `$HOME`. Started in a
+   subfolder, recall uses the checkout's store, not a new one in the
+   subfolder. A submodule, or a repository made with `--separate-git-dir`,
+   goes on using a store that already lies above it, one in `$HOME` itself
+   included, as before; with none above, its store goes at its own top. A
+   store recall made for one before, in the outer project's `.git/modules`
+   or beside the separate git folder, is still used while no store lies
+   above it. A folder you name (`--project`, `recall_code`'s `repo_root`)
+   is not climbed from: it is used itself, as before, and a named
+   subfolder with no store gets one there.
+5. the current working directory — except `$HOME`, which is never made a store root
    (a store above every project is structurally wrong). An inference that falls
    all the way to `$HOME` is a named error, not a silent mint.
+
+A store already made in a folder on the way up to that root is used instead
+of it, so a store an older release made in a subfolder is still found from
+there and from the folders below it. Nothing is moved or merged: history
+already split over two stores stays split, and the other half is read with
+the variable set, as in `SYNAPT_RECALL_ROOT=<folder> synapt recall journal
+--list`. `build`, `rebuild`,
+`catchup`, `setup`, the hooks and the other commands that write a whole
+project's talk find their store the same way, but leave `SYNAPT_RECALL_ROOT`
+and `GRIPSPACE_ROOT` out, so a build in one project never writes into the
+store a variable names for another.
+
+When another store is near the one in use, recall says so in one line on
+stderr, naming both: a store further up that a nearer one won over (or the
+one made before beside a submodule's git folder), a store
+named by a root variable that a build leaves out, and, at a checkout's top, a
+store a subfolder made. That last look goes at most two folders deep and
+through at most 2,000 folders; it skips dot folders, `node_modules`, `venv`,
+`build`, `dist`, `target`, `__pycache__` and folders with their own `.git`. A
+store made deeper is not named. It runs once per process for each top, so a
+store a subfolder gains while a server runs is named by the next process.
 
 The reported path is operational provenance only. Public recall does not infer
 or report the caller's identity from it.

@@ -4,6 +4,23 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+### Changed
+- **Recall started in a subfolder of a git checkout now uses the checkout's store.** It takes the
+  nearest store on the way up to the checkout's top, or makes one at the top, and no longer makes a
+  store of its own in the subfolder. A store you already have in a subfolder stays where it is and
+  is still used from there and from the folders below it, for as long as it is there; nothing is
+  moved or merged, so history already split over two stores stays split, and when another store is
+  near the one in use recall names both in one line. A submodule, or a repository made with
+  `--separate-git-dir`, goes on using a store that already lies above it, one in the home folder
+  included; with none above, its store now goes at its own top, no longer inside the outer
+  project's `.git` or beside the separate git folder, and a store recall made there before is
+  still used while no store lies above it. `build`, `rebuild`, `setup`, `catchup`, the hooks and
+  the other commands that write a whole project's talk find their store the same way, and still
+  leave `SYNAPT_RECALL_ROOT` and `GRIPSPACE_ROOT` out. A folder you name (`--project`,
+  `recall_code`'s `repo_root`) is used as before. `import --path` into a subfolder of a checkout
+  is now refused, and the refusal prints the two commands that work. A journal write that makes a
+  store now keeps it out of git.
+
 ### Fixed
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is

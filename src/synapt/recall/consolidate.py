@@ -52,7 +52,7 @@ from synapt.recall.knowledge import (
 )
 from synapt.recall.clustering import _jaccard
 from synapt.recall.scrub import scrub_text, strip_markdown_formatting
-from synapt.recall.core import project_data_dir, project_index_dir
+from synapt.recall.core import project_data_dir, project_index_dir, working_folder
 from synapt.recall._llm_util import truncate_at_word as _tw
 
 logger = logging.getLogger("synapt.recall.consolidate")
@@ -4311,7 +4311,7 @@ def consolidate(
         Summary of what was created/corroborated/contradicted.
     """
     model = _resolve_consolidation_model(model)
-    project_dir = (project_dir or Path.cwd()).resolve()
+    project_dir = (project_dir or working_folder()).resolve()
     journal_path = explicit_journal_path or _journal_path(project_dir)
     kn_path = explicit_knowledge_path or _knowledge_path(project_dir)
     result = ConsolidationResult()
@@ -4688,7 +4688,7 @@ def extract_collections(
     if _env_flag("SYNAPT_DISABLE_ENTITY_COLLECTION"):
         return 0
 
-    project_dir = (project_dir or Path.cwd()).resolve()
+    project_dir = (project_dir or working_folder()).resolve()
     kn_path = _knowledge_path(project_dir)
 
     if not kn_path.exists():
@@ -4912,7 +4912,7 @@ def _load_chunks_for_resolve(
 
     Only loads chunks from sessions referenced by active nodes.
     """
-    project_dir = (project_dir or Path.cwd()).resolve()
+    project_dir = (project_dir or working_folder()).resolve()
     kn_path = _knowledge_path(project_dir)
     if not kn_path.exists():
         return None

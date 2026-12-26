@@ -73,6 +73,7 @@ from synapt.recall.core import (
     build_index,
     project_data_dir,
     project_index_dir,
+    working_folder,
     project_archive_dir,
     separator_slug,
     project_transcript_dir,
@@ -2144,7 +2145,7 @@ def cmd_build(args: argparse.Namespace) -> None:
     if getattr(args, "check_floor", False):
         # Before ANY index resolution: the check reads the host and nothing else.
         sys.exit(_check_build_floor())
-    project = Path.cwd().resolve()
+    project = working_folder()
     index_dir = project_index_dir(project)
     # recall#1123 hardening: index_dir is derived FROM project here, so this
     # can only fire if a future change gives cmd_build its own ambient
@@ -3186,7 +3187,7 @@ def cmd_resume(args: argparse.Namespace) -> None:
     from synapt.recall.sharding import is_sharded
 
     index_dir = _resolve_index_dir(args)
-    project = getattr(args, "project", None) or Path.cwd()
+    project = getattr(args, "project", None) or working_folder()
     _refuse_if_index_disagrees_with_source(args, index_dir, project)
 
     if (
@@ -3489,7 +3490,7 @@ def _say_what_waits(budget: CopyBudget) -> None:
 
 def cmd_rebuild(args: argparse.Namespace) -> None:
     """Incremental rebuild triggered by hooks. Auto-discovers current project."""
-    project = Path.cwd().resolve()
+    project = working_folder()
 
     if not project_transcript_dirs(project):
         return
@@ -3538,7 +3539,7 @@ def cmd_rescrub(args: argparse.Namespace) -> None:
     """
     from synapt.recall.transcript_copy import scrub_again
 
-    project = Path.cwd().resolve()
+    project = working_folder()
     archive_dirs = list(all_worktree_archive_dirs(project))
     archive_dir = project_archive_dir(project)
     if archive_dir.exists() and archive_dir.resolve() not in {p.resolve() for p in archive_dirs}:
@@ -3631,9 +3632,21 @@ def cmd_archive(args: argparse.Namespace) -> None:
         print("All transcripts already archived.", file=sys.stderr)
 
 
+def _refuse_store_elsewhere(what: str, exc: "StoreElsewhere", words: list[str]) -> None:
+    """Say why --path was refused and the two commands that work, each as it is to be typed; exit 1."""
+    prog = _entered_prog()
+    line = " ".join(shlex.quote(w) for w in words)
+    print(f"{what} failed: {exc}", file=sys.stderr)
+    print(f"  For the store recall uses there:  {prog} {line} --path {shlex.quote(str(exc.used_root))}",
+          file=sys.stderr)
+    print(f"  For that folder's own store:      SYNAPT_RECALL_ROOT={shlex.quote(str(exc.root))} {prog} {line}",
+          file=sys.stderr)
+    sys.exit(1)
+
+
 def cmd_export(args: argparse.Namespace) -> None:
     """Export portable recall state to a .synapt-archive file."""
-    from synapt.recall.archive import export_recall_archive
+    from synapt.recall.archive import StoreElsewhere, export_recall_archive
 
     # Do NOT default to Path.cwd() here: an explicit root suppresses the
     # SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT overrides inside project_data_dir.
@@ -3646,6 +3659,11 @@ def cmd_export(args: argparse.Namespace) -> None:
             exclude_transcripts=args.exclude_transcripts,
             exclude_channels=args.exclude_channels,
         )
+    except StoreElsewhere as exc:
+        words = ["export"] + ([args.output] if args.output else [])
+        words += [flag for flag, on in (("--exclude-transcripts", args.exclude_transcripts),
+                                         ("--exclude-channels", args.exclude_channels)) if on]
+        _refuse_store_elsewhere("Export", exc, words)
     except Exception as exc:
         print(f"Export failed: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -3663,7 +3681,7 @@ def cmd_export(args: argparse.Namespace) -> None:
 
 def cmd_import(args: argparse.Namespace) -> None:
     """Import portable recall state from a .synapt-archive file."""
-    from synapt.recall.archive import import_notes, import_recall_archive
+    from synapt.recall.archive import StoreElsewhere, import_notes, import_recall_archive
 
     # Same rule as export: None resolves via SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT
     # + inference.
@@ -3675,6 +3693,8 @@ def cmd_import(args: argparse.Namespace) -> None:
             Path(args.archive),
             mode=mode,
         )
+    except StoreElsewhere as exc:
+        _refuse_store_elsewhere("Import", exc, ["import", args.archive] + ([f"--{mode}"] if mode else []))
     except Exception as exc:
         print(f"Import failed: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -4018,7 +4038,7 @@ def cmd_journal(args: argparse.Namespace) -> None:
 
 def cmd_enrich(args: argparse.Namespace) -> None:
     """Enrich auto-generated journal stubs using a local MLX model."""
-    project = Path.cwd().resolve()
+    project = working_folder()
     model = args.model
 
     init_from = getattr(args, "init_from", None)
@@ -4089,7 +4109,7 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
         set_aside_detail,
     )
 
-    project = Path.cwd().resolve()
+    project = working_folder()
     # Resolve here rather than passing None through, so the line below prints the model
     # that will actually be used instead of "None" when the flag is omitted.
     model = _resolve_consolidation_model(args.model)
@@ -5211,7 +5231,7 @@ def cmd_startup(args: argparse.Namespace) -> None:
         synapt recall startup --json       # machine-readable output
     """
     _write_stdout_as_utf8()
-    project = Path.cwd().resolve()
+    project = working_folder()
 
     # Optional: compact journal before surfacing (same as SessionStart)
     try:
@@ -5390,7 +5410,7 @@ def cmd_hook(args: argparse.Namespace) -> None:
         source = str(payload.get("source") or "startup").strip().lower()
         run = HookRun("session-start", source)
         warning = run.begin()
-        project = Path.cwd().resolve()
+        project = working_folder()
         banners: list[str] = []
 
         # 0. Stale MCP server warning — surface prominently so agent acts (#428)
@@ -5521,7 +5541,7 @@ def cmd_hook(args: argparse.Namespace) -> None:
 
     elif event == "precompact":
         # Rebuild with sync
-        project = Path.cwd().resolve()
+        project = working_folder()
         # The run record: one `started` row and one `completed` (or `failed`) row in hook-runs.jsonl, carrying
         # what the memory gate said, the phase timings and the process peak RSS. Before this a precompact that
         # PASSED the gate left no trace at all (only a refusal wrote a row, to build-deferrals.jsonl), so "did the
@@ -5724,7 +5744,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         download_from_hf,
     )
 
-    project = Path.cwd().resolve()
+    project = working_folder()
     print(f"[setup] Project: {project}")
     print()
 
@@ -5964,7 +5984,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
         download_from_hf,
     )
 
-    project = Path.cwd().resolve()
+    project = working_folder()
     config = load_sync_config(project)
     sync = config.get("sync", {})
 
@@ -6600,7 +6620,7 @@ def cmd_catchup(args: argparse.Namespace) -> None:
     """
     from synapt.recall.journal import compact_journal
 
-    project = Path.cwd().resolve()
+    project = working_folder()
     data_dir = project_data_dir(project)
     fd = _acquire_build_lock(data_dir, timeout=0, name="catchup.lock")
     if fd is None:
@@ -7198,6 +7218,12 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     return parser
 
 
+def _entered_prog() -> str:
+    """The command a user typed to reach recall: "synapt-recall" or "synapt recall" (see make_parser)."""
+    entered = os.path.basename(sys.argv[0]) if sys.argv else ""
+    return "synapt-recall" if entered.split(".")[0] == "synapt-recall" else "synapt recall"
+
+
 def main():
     # Configure logging so build progress is visible on stderr.
     # Only set up if no handlers exist yet (avoid duplicate output when
@@ -7209,8 +7235,7 @@ def main():
             stream=sys.stderr,
         )
 
-    entered = os.path.basename(sys.argv[0]) if sys.argv else ""
-    parser = make_parser("synapt-recall" if entered.split(".")[0] == "synapt-recall" else "synapt recall")
+    parser = make_parser(_entered_prog())
 
     args = parser.parse_args()
 

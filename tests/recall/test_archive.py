@@ -24,6 +24,7 @@ from synapt.recall.archive import (
     _set_last_sync_time,
 )
 from synapt.recall.core import project_archive_dir, project_data_dir, project_worktree_dir, project_index_dir, TranscriptChunk, TranscriptIndex
+from synapt.recall.core import store_used_from
 from synapt.recall.storage import RecallDB
 
 
@@ -1786,6 +1787,10 @@ def _folder_below_another_store(tmp_path, kind):
         (above / ".grip").mkdir()
         named = above / "drafts"
         named.mkdir()
+    elif kind == "a folder in a plain checkout":
+        (above / ".git").mkdir()
+        named = above / "drafts"
+        named.mkdir()
     else:
         who = ["-c", "user.name=t", "-c", "user.email=t@t"]
         named = tmp_path / "linked"
@@ -1809,7 +1814,9 @@ def no_root_set(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
 
-BELOW = pytest.mark.parametrize("kind", ["a plain folder in a workspace", "a linked worktree"])
+BELOW = pytest.mark.parametrize(
+    "kind", ["a plain folder in a workspace", "a linked worktree", "a folder in a plain checkout"]
+)
 MODES = pytest.mark.parametrize("mode", ["replace", "merge", None])
 
 
@@ -1838,7 +1845,7 @@ def test_import_refuses_a_folder_named_from_which_recall_uses_another_store(tmp_
 def test_import_with_the_root_variable_lands_in_that_folder(tmp_path, monkeypatch, capsys, no_root_set, kind, mode):
     above, named = _folder_below_another_store(tmp_path, kind)
     archive = _archive_with(tmp_path, {})
-    assert project_data_dir(named).resolve() == above.resolve()  # control: a second look at the folder goes up
+    assert store_used_from(named).resolve() == above.resolve()  # control: recall run in the folder goes up
     monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(named))
     was, beside = _files(above), _beside(above)
     _import(archive, mode)
@@ -1857,7 +1864,7 @@ def test_import_into_the_root_above_works_when_it_is_named(tmp_path, no_root_set
     assert (above / "reminders.json").exists() and not (above / "mine.db").exists()
 
 
-@pytest.mark.parametrize("own", ["its own store", "a plain checkout around it"])
+@pytest.mark.parametrize("own", ["its own store", "its own store in a plain checkout"])
 def test_import_into_a_folder_named_works_when_recall_uses_its_own_store(tmp_path, no_root_set, own):
     from synapt.recall.core import _gripspace_cache
 
@@ -1868,8 +1875,8 @@ def test_import_into_a_folder_named_works_when_recall_uses_its_own_store(tmp_pat
         (above / ".grip").mkdir()
         _gripspace_cache.clear()
         assert project_data_dir(named).resolve() == (above / ".synapt" / "recall").resolve()  # control: it goes up
-    else:
-        named.mkdir()
+    else:  # a folder with no store of its own in a checkout is refused: the refusing rows above
+        _seeded(named)
         (above / ".git").mkdir()
     store = named / ".synapt" / "recall"
     was = _files(above / ".synapt" / "recall")
@@ -1903,7 +1910,9 @@ def test_export_reads_the_store_the_folder_itself_holds(tmp_path, monkeypatch, c
     store = named / ".synapt" / "recall"
     store.mkdir(parents=True)
     (store / "knowledge.jsonl").write_text("")  # recall counts a store as begun from this file on
-    assert project_data_dir(named).resolve() == above.resolve()  # control: a second look at the folder goes up
+    # control: a second look at the folder by name goes up, but in a plain checkout a named folder is used itself
+    named_store = store if kind == "a folder in a plain checkout" else above
+    assert project_data_dir(named).resolve() == named_store.resolve()
     if how == "run from the folder":
         monkeypatch.chdir(named)
     else:
