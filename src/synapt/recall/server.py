@@ -3317,9 +3317,10 @@ def recall_contradict(
                 node = index._db.get_knowledge_node(old_node_id)
                 if not node:
                     return f"Knowledge node '{old_node_id}' not found."
-                if node.get("status", "active") != "active":
-                    # Repointing an already-superseded node orphans its first successor.
-                    return f"old node {old_node_id} is {node.get('status')}; correct an active node"
+                # Repointing an already-superseded node orphans its first successor.
+                refusal, _ = _correct_refusal(index._db, node, successor_id=successor_node_id)
+                if refusal:
+                    return refusal
                 if successor_node_id == old_node_id:
                     return f"Error: a node cannot supersede itself ('{old_node_id}')."
                 successor = index._db.get_knowledge_node(successor_node_id)
@@ -3348,6 +3349,9 @@ def recall_contradict(
             if not node:
                 return f"Knowledge node '{old_node_id}' not found."
             corrected = new_content or claim
+            refusal, standing = _correct_refusal(index._db, node, new_content=corrected)
+            if refusal:
+                return refusal
             _apply_supersession(
                 index._db,
                 old_node_id=old_node_id,
@@ -3355,6 +3359,7 @@ def recall_contradict(
                 category=node.get("category", "general"),
                 reason=reason or "Manual correction",
                 source_sessions=[],
+                new_id=standing,
             )
             return f"Corrected: '{old_node_id}' superseded with: {corrected[:100]}{taken_out}"
 
@@ -3738,6 +3743,190 @@ def _mark_superseded(
         db.upsert_knowledge_node(old_node)
     except sqlite3.Error as exc:
         raise _IndexBehind(exc) from exc
+
+
+def _least_standing(records: list) -> dict | None:
+    """Of one fact's records, file first, the one that says least that it stands; None when there is none.
+
+    The two stores can disagree after a stop. A fact either of them calls retracted
+    was taken back, so its words are not said and no call is printed that a check
+    of the other store would refuse.
+    """
+    def standing(record):
+        status = record.get("status", "active")
+        return {"retracted": 0, "archived": 1, "contested": 3, "active": 4}.get(status, 2)
+
+    return min((r for r in records if r), key=standing, default=None)
+
+
+def _correct_refusal(
+    db, old_node: dict, successor_id: str | None = None, new_content: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Why *old_node* may not be corrected, for both correct paths: (refusal, standing).
+
+    A fact that is no longer active is refused: correcting it again repointed it
+    and left its first replacement standing beside the new one. The file is asked
+    as well as the index, since after a refused index write the file says
+    replaced while the index still says active.
+
+    One case goes through: finishing a stopped correction. The same words (or
+    the same successor) as the replacement the old fact points at, with that
+    replacement still active and in the same line, finish the change instead of
+    making a second one; *standing* is that replacement's id. Nothing is written.
+
+    A restore call leaves the words to the person, as recall_save's own refusal
+    does: a fact may have been taken back because of its words.
+    """
+    from synapt.recall.knowledge import _knowledge_path, read_nodes
+
+    in_file = {n.id: n.to_dict() for n in read_nodes(_knowledge_path())}
+    old_id = old_node["id"]
+    held = [r for r in (in_file.get(old_id), old_node) if r]
+    record = _least_standing(held)
+    status = record.get("status", "active")
+    if status == "active":
+        return None, None
+    head = f"old node {old_id} is {status}; correct an active node."
+
+    def fact(node_id):
+        return _least_standing([in_file.get(node_id), db.get_knowledge_node(node_id)])
+
+    def said(node):
+        return " ".join(str(node.get("content", "")).split())[:100]
+
+    # recall_save asks for one flag for a replaced fact and another for a retracted one.
+    first = next((r["superseded_by"] for r in (record, *held) if r.get("superseded_by")), "")
+    replaced = first or any(r.get("status") in ("contradicted", "superseded") for r in held)
+    flags = ["restore=True"] if replaced else []
+    flags += ["restore_retracted=True"] if status == "retracted" else []
+    bring_back = f"recall_save(node_id={old_id!r}, content=<the fact>, {', '.join(flags)})"
+
+    if status == "retracted" and not first:
+        return f"{head} It was retracted. To bring it back, call {bring_back}", None
+    if status == "archived":
+        return f"{head} It was archived by forget and is out of search.", None
+    if status == "contested":
+        return f"{head} It is {_contest_text(db, old_id, fact)}", None
+    if not first:
+        return head, None
+
+    # Walk the line to the fact that stands now; a line that runs in a circle ends.
+    end, node, seen, circle = first, fact(first), {old_id, first}, first == old_id
+    while not circle and node and node.get("status", "active") in ("contradicted", "superseded"):
+        after = node.get("superseded_by") or ""
+        circle = after in seen
+        if not after or circle:
+            break
+        seen.add(after)
+        end, node = after, fact(after)
+    end_status = node.get("status", "active") if node else None
+
+    # A retracted fact has no correction to finish: that would make it a replaced one again.
+    if status != "retracted" and end == first and end_status == "active":
+        unfinished = any(r.get("status", "active") == "active" for r in held)
+        same_line = node.get("lineage_id") == (record.get("lineage_id") or old_id)
+        if successor_id is not None and end == successor_id:
+            if unfinished:
+                return None, end
+            return f"{head} It was replaced by {end}, the successor you named; nothing is left to do.", None
+        if new_content is not None and node.get("content") == new_content and same_line:
+            return None, end
+        if unfinished and not same_line and db.get_knowledge_node(end) is None:
+            # The successor form refuses a successor the index does not hold.
+            return (
+                f"{head} A correction of it to {end} stopped before it was finished. "
+                "The index does not hold that one yet, so it cannot be finished until the next sync."
+            ), None
+        if unfinished:
+            # The replacement may not be in the index yet, so correcting it would
+            # not find it; finishing the stopped correction is the call that works.
+            if same_line:
+                call = f"recall_contradict(action='correct', old_node_id={old_id!r}, new_content={node.get('content', '')!r})"
+            else:
+                call = f"recall_contradict(action='correct', old_node_id={old_id!r}, successor_node_id={end!r})"
+            return (
+                f"{head} A correction of it to {end} stopped before it was finished. "
+                f"Finish that one first, then correct {end}: {call}"
+            ), None
+
+    if end_status == "active":
+        if successor_id is not None:
+            if successor_id == end:
+                return (
+                    f"{head} It was replaced, and the fact that stands now is {end}, "
+                    "the successor you named; nothing is left to do."
+                ), None
+            call = f"recall_contradict(action='correct', old_node_id={end!r}, successor_node_id={successor_id!r})"
+        else:
+            if new_content == node.get("content"):
+                return (
+                    f"{head} It was replaced, and the fact that stands now, {end}, already says that; "
+                    "nothing is left to do."
+                ), None
+            call = f"recall_contradict(action='correct', old_node_id={end!r}, new_content={new_content!r})"
+        if db.get_knowledge_node(end) is None:
+            return (
+                f"{head} It was replaced, and the fact that stands now is {end}: \"{said(node)}\". "
+                "The index does not hold that one yet, so it cannot be corrected until the next sync."
+            ), None
+        return (
+            f"{head} It was replaced, and the fact that stands now is {end}: \"{said(node)}\". "
+            f"Correct that one: {call}"
+        ), None
+    if end_status == "contested":
+        return f"{head} It was replaced, and the fact at the end of its line, {end}, is {_contest_text(db, end, fact)}", None
+
+    if node is None:
+        gone = "which no store holds"
+    elif circle:
+        gone = "and the line runs in a circle"
+    else:
+        gone = f"which is {end_status}"
+    where = f"by {end}" if end == first else f"and the last fact of its line is {end}"
+    return (
+        f"{head} It was replaced {where}, {gone}, so no fact stands in its place. "
+        f"To bring this one back, call {bring_back}"
+    ), None
+
+
+def _contest_text(db, node_id: str, fact) -> str:
+    """The end of a refusal for a contested fact: the other fact, and the call that settles the pair.
+
+    The other fact may have been retracted or archived since, which leaves the
+    review pending. Then its words are not said again, and the one answer named is
+    the one that keeps *node_id*. A fact the index lacks cannot be settled at all.
+    """
+    row = db.index_conn.execute(
+        "SELECT id, old_node_id, new_node_id FROM pending_contradictions WHERE status = 'pending' "
+        "AND new_node_id IS NOT NULL AND new_node_id != '' AND (old_node_id = ? OR new_node_id = ?) "
+        "ORDER BY id LIMIT 1",
+        (node_id, node_id),
+    ).fetchone()
+    if row is None:
+        return "contested, and no pending review names it."
+    other = row["new_node_id"] if row["old_node_id"] == node_id else row["old_node_id"]
+    other_node = fact(other)
+    status = other_node.get("status", "active") if other_node else "active"
+    taken = status not in ("active", "contested")
+    if db.get_knowledge_node(other) is None:
+        known = f"which is {status} by now and which" if taken else "which"
+        return f"contested with {other}, {known} the index does not hold, so review #{row['id']} cannot be settled now."
+    if db.get_knowledge_node(node_id) is None:
+        return f"contested with {other}. The index does not hold {node_id}, so review #{row['id']} cannot be settled now."
+    if taken:
+        keeps = "existing_wins" if row["old_node_id"] == node_id else "candidate_wins"
+        return (
+            f"contested with {other}, which is {status} by now. Settle the review first; "
+            f"this keeps {node_id}: "
+            f"recall_contradict(action='resolve', contradiction_id={row['id']}, resolution='{keeps}')"
+        )
+    other_said = " ".join(str(other_node.get("content", "")).split())[:100]
+    return (
+        f"contested with {other}: \"{other_said}\". Settle the pair in the review queue first; "
+        f"resolution 'existing_wins' keeps {row['old_node_id']}, 'candidate_wins' keeps "
+        f"{row['new_node_id']}, 'false_positive' keeps both: "
+        f"recall_contradict(action='resolve', contradiction_id={row['id']}, resolution='existing_wins')"
+    )
 
 
 class _IndexBehind(Exception):

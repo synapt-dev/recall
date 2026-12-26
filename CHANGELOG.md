@@ -4,6 +4,29 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **Correcting a fact that was already replaced, retracted or contested is refused, and the
+  reply says what to do.** `recall_contradict(action="correct")` with new words ran on any
+  fact: correcting the old fact of a line a second time pointed it at the newest fact and
+  left the first replacement standing beside it, so search showed two current facts. The
+  form that names an existing successor refused only by the index, so right after a
+  correction whose index write failed it let a second replacement in. Both forms now ask
+  one check, of `knowledge.jsonl` as well as the index, and write nothing when they
+  refuse. A replaced fact names the fact that stands now, at the end of its line, with the
+  call to correct that one; if that fact was retracted or is missing, the reply says no
+  fact stands and gives the `recall_save(..., restore=True)` call. A retracted fact gives
+  the `restore_retracted=True` call; neither reply repeats the words that were taken back.
+  A contested fact names the other fact and the
+  `resolve` call for the pair; if the other was retracted or archived meanwhile, the reply
+  says so without its words and gives the call that keeps the fact still in question. A fact
+  archived by `forget` says so. Where the two stores disagree, the one that says a fact was
+  taken back counts, and a fact retracted after it was replaced leads to the one that
+  stands now. Words the standing fact already says leave nothing to do.
+  Every refusal still
+  says "correct an active node". The same words again (or the same successor) still finish
+  a correction that stopped part way. Not covered: confirming a queued contradiction whose
+  old fact was replaced meanwhile still goes through and leaves two current facts.
+
 ## [0.31.1] - 2026-12-26
 
 After the update, restart your agents: a recall from before it that is still running can
