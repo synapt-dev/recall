@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from synapt import no_capture
 from synapt.recall import core
 from synapt.recall.core import capture_stop
 from tests.recall.test_store_root_checkout import (  # noqa: F401  (base and home are fixtures)
@@ -357,8 +358,8 @@ def test_the_look_ends_at_the_drive_root_and_does_not_go_round(base, home, monke
     start = base / "a" / "b"
     start.mkdir(parents=True)
     looked: list[Path] = []
-    monkeypatch.setattr(core, "_git_top_holding", lambda folder: Path(folder.anchor))
-    monkeypatch.setattr(core, "_no_capture_in", lambda folder, store=None: looked.append(folder) if store is None
+    monkeypatch.setattr(no_capture, "_git_top_holding", lambda folder: Path(folder.anchor))
+    monkeypatch.setattr(no_capture, "_no_capture_in", lambda folder, store=None: looked.append(folder) if store is None
                         else None)
     monkeypatch.setattr(core.Path, "home", classmethod(lambda cls: cls(start.anchor) / "no-such-home"))
     monkeypatch.setattr(core, "project_data_dir", lambda project_dir=None: start / ".synapt" / "recall")

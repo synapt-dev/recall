@@ -201,6 +201,10 @@ All notable changes to synapt are documented here.
   an error that names the word and the call to send instead, and nothing is read, written or cleared.
   A field sent at its default (empty, null or false) passes as before, and `reminder_id=""` on clear
   still clears nothing.
+- **Under a `no-auto-capture` file, the SessionEnd checkpoint and the MCP server's memory sync write nothing.** Both
+  went on under a no: the `SessionEnd` hook wrote `checkpoint.json` with your last words, and the MCP server copied
+  your Claude Code memory files into its index when it started. Both now ask the same file. The checkpoint says one
+  line on stderr, whoever starts it, the server one line naming the file.
 - **After one section of a memory file is edited, recall keeps finding your memory files.** When Claude
   edited one section of a memory file with two headings, the next start of recall could no longer index
   the memory files, and nothing in any of them was found from then on; the one sign was a line on stderr,

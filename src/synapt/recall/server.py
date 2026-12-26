@@ -6319,6 +6319,10 @@ def _sync_claude_memory_source_on_startup() -> None:
     import sys
 
     try:
+        # Under a no-auto-capture the person's memory files are not copied into the index: one line, once a start.
+        if (stop := capture_stop()) is not None:
+            print(stop.line(), file=sys.stderr)
+            return
         from synapt.recall.claude_memory_source import admit_and_index_claude_memory
 
         started = time.monotonic()
