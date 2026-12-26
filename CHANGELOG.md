@@ -41,6 +41,33 @@ All notable changes to synapt are documented here.
   the rest of the answer is as it would be with no memory files. A memory file that quotes a
   special token such as `<|endoftext|>` no longer fails the search either. With a working
   counter nothing changes.
+- **A retraction or a correction that stops halfway no longer loses what you said.**
+  Both write `knowledge.jsonl` and the index, and they wrote the index first. If the
+  process stopped between the two (killed, out of memory), a
+  retracted fact came back into search after the next sync, and a correction could
+  leave the old fact superseded by a new fact that neither store held. Now the file is
+  written first, and the new fact is written before the old one is marked, so a sync
+  finishes what was started. A correction stopped after the new fact and before the
+  old one is marked leaves both facts active; nothing is lost. When the index cannot
+  be written (another process holds it, or the disk is full), the reply now says the
+  change is in `knowledge.jsonl` and that search can show the old state until the
+  next sync, instead of saying the save failed.
+- **Confirming a queued contradiction that stops halfway no longer drops the change.**
+  The entry was marked confirmed before the correction was written, so a stop left the old
+  fact standing and the entry never asked again. The new fact is written first now, with an id
+  made from the entry, and the entry is marked last: confirming again finishes the change with
+  one new fact. If the index refuses the write, the reply says so and the entry stays pending.
+  A correction stopped the same way and corrected again with the same words now finishes
+  with that one new fact too, instead of leaving a second one beside it.
+  Dismissing an entry whose confirm stopped halfway now says the change is already written
+  and changes nothing, unless the new fact has been retracted since; then the dismiss goes
+  through and the old fact stays, and confirming it instead changes nothing and says so.
+  A confirmed claim that names no saved fact is now written to
+  `knowledge.jsonl` too, so it is no longer lost when the index is lost and built again.
+- **Answering a contested pair that stops halfway no longer leaves a fact the person took down
+  standing, or one they kept hidden.** The answer now goes to `knowledge.jsonl` before the index,
+  the fact that stays before the one taken down, and answering again after a stop, the same way
+  or another, finishes it with nothing written twice; a refused index leaves the entry pending.
 - **On Windows with Python 3.11, an import that stops at a saved fact the index cannot hold
   gives the real error.** It said that a file was being used by another process, since the
   index it was building was still open when its folder was cleared away. The import still

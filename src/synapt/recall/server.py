@@ -27,6 +27,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import functools
+import hashlib
 import io
 import json
 import logging
@@ -3108,12 +3109,20 @@ def recall_contradict(
                 # regardless, so the false no-op still reported "resolved". A resolution that
                 # cannot complete must FAIL LOUD, never report success, and must leave the
                 # pending row genuinely retryable (still 'pending'), not silently discarded.
-                applied = _apply_contest_resolution(
-                    index._db,
-                    old_node_id=pending_row["old_node_id"],
-                    new_node_id=pending_row["new_node_id"],
-                    resolution=resolution,
-                )
+                try:
+                    applied = _apply_contest_resolution(
+                        index._db,
+                        old_node_id=pending_row["old_node_id"],
+                        new_node_id=pending_row["new_node_id"],
+                        resolution=resolution,
+                    )
+                except _IndexBehind as exc:
+                    return (
+                        f"Contradiction #{contradiction_id} answered ({resolution}) in "
+                        f"knowledge.jsonl, but the index could not be written ({exc}), so "
+                        "search can still show the old state until the next sync. The queue "
+                        f"still lists #{contradiction_id} as pending; answer it again to finish."
+                    )
                 if not applied:
                     return (
                         f"Error: contradiction #{contradiction_id} could not be resolved -- "
@@ -3156,11 +3165,38 @@ def recall_contradict(
                 except ValueError as exc:
                     return f"Error: {exc} Contradiction #{contradiction_id} stays pending."
 
-            ok = index._db.resolve_contradiction(contradiction_id, resolution)
-            if not ok:
-                return f"Contradiction #{contradiction_id} not found or already resolved."
+            written = _written_fact(index._db, pending_row)
+            if resolution == "confirmed" and written == "retracted":
+                keep = "to keep the old fact" if pending_row["old_node_id"] else "to close it"
+                return (
+                    f"Contradiction #{contradiction_id} was not confirmed: its new fact was "
+                    f"retracted after a confirm stopped. Dismiss it {keep}. Nothing changed."
+                )
 
-            if resolution == "confirmed":
+            if resolution != "confirmed":
+                # A confirm that stopped after its write leaves the entry pending
+                # with the new fact already standing; "dismissed, old node
+                # retained" would then be false, so look for the fact first.
+                # A fact retracted since is gone again, so the dismiss goes through.
+                if written == "written":
+                    return (
+                        f"Contradiction #{contradiction_id} was not dismissed: its change is "
+                        "already written. Confirm it again to finish, then use correct or "
+                        "retract to undo it. Nothing changed."
+                    )
+                ok = index._db.resolve_contradiction(contradiction_id, resolution)
+                if not ok:
+                    return f"Contradiction #{contradiction_id} not found or already resolved."
+                if not pending_row["old_node_id"]:
+                    return f"Contradiction #{contradiction_id} dismissed — no fact changed."
+                return f"Contradiction #{contradiction_id} dismissed — old node retained."
+
+            # The new fact is written BEFORE the entry is marked confirmed, so a
+            # stop between them leaves the entry pending and the person can
+            # confirm again. Its id comes from the entry, so confirming again (or
+            # two calls at once) finds the fact already there and writes no second one.
+            new_id = _contradiction_node_id(pending_row)
+            try:
                 if pending_row["old_node_id"]:
                     _apply_supersession(
                         index._db,
@@ -3174,12 +3210,29 @@ def recall_contradict(
                         # queue payload only matters if confirm actually reads it.
                         valid_from=pending_row["valid_from"],
                         valid_until=pending_row["valid_until"],
+                        new_id=new_id,
                     )
-                    return f"Contradiction #{contradiction_id} confirmed — old node superseded."
-                # Free-text claim confirmed — create a new knowledge node
-                _create_knowledge_from_claim(index._db, pending_row)
-                return f"Contradiction #{contradiction_id} confirmed — new knowledge node created from claim."
-            return f"Contradiction #{contradiction_id} dismissed — old node retained."
+                else:
+                    # Free-text claim confirmed — create a new knowledge node
+                    _create_knowledge_from_claim(index._db, pending_row, new_id)
+            except _IndexBehind as exc:
+                behind = (
+                    "search can still show the old fact"
+                    if pending_row["old_node_id"]
+                    else "search may not find the new fact"
+                )
+                return (
+                    f"Contradiction #{contradiction_id} confirmed in knowledge.jsonl, but the "
+                    f"index could not be written ({exc}), so {behind} "
+                    f"until the next sync. The queue still lists #{contradiction_id} as pending; "
+                    "confirm it again to finish."
+                )
+            ok = index._db.resolve_contradiction(contradiction_id, resolution)
+            if not ok:
+                return f"Contradiction #{contradiction_id} not found or already resolved."
+            if pending_row["old_node_id"]:
+                return f"Contradiction #{contradiction_id} confirmed — old node superseded."
+            return f"Contradiction #{contradiction_id} confirmed — new knowledge node created from claim."
 
         if action == "forget":
             if not old_node_id:
@@ -3247,6 +3300,11 @@ def recall_contradict(
             return f"Corrected: '{old_node_id}' superseded with: {corrected[:100]}{taken_out}"
 
         return f"Unknown action: {action}. Use 'list', 'resolve', 'flag', 'forget', or 'correct'."
+    except _IndexBehind as exc:
+        return (
+            f"Corrected in knowledge.jsonl, but the index could not be written ({exc}), "
+            f"so search can still show the old fact until the next sync.{taken_out}"
+        )
     except Exception as exc:
         return f"Contradiction management failed: {exc}"
     finally:
@@ -3372,14 +3430,62 @@ def _handle_flag(
     return "\n".join(lines)
 
 
-def _create_knowledge_from_claim(db, pending_row) -> None:
-    """Create a new knowledge node from a confirmed free-text claim."""
-    from synapt.recall.knowledge import KnowledgeNode
+def _contradiction_node_id(pending_row) -> str:
+    """The id of the fact a queue entry becomes: the same for every confirm of that entry."""
+    basis = f"contradiction:{pending_row['id']}:{pending_row['detected_at']}:{pending_row['new_content']}"
+    return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:12]
 
-    content = pending_row["new_content"]
-    category = pending_row["category"] or "workflow"
-    node = KnowledgeNode.create(content, category)
-    db.upsert_knowledge_node(node.__dict__)
+
+def _written_fact(db, pending_row) -> str | None:
+    """What a stopped confirm left of this entry's fact: None, "written", or "retracted".
+
+    "retracted" is a fact taken back since, while the old fact is not yet marked
+    superseded by it in either store; the entry can then still keep the old fact.
+    """
+    from synapt.recall.knowledge import _knowledge_path, read_nodes
+
+    written_id = _contradiction_node_id(pending_row)
+    in_file = {n.id: n.to_dict() for n in read_nodes(_knowledge_path())}
+    held = [r for r in (db.get_knowledge_node(written_id), in_file.get(written_id)) if r]
+    if not held:
+        return None
+    if not any(r.get("status") == "retracted" for r in held):
+        return "written"
+    old_id = pending_row["old_node_id"]
+    if old_id and any(
+        r and r.get("superseded_by") == written_id
+        for r in (db.get_knowledge_node(old_id), in_file.get(old_id))
+    ):
+        return "written"
+    return "retracted"
+
+
+def _create_knowledge_from_claim(db, pending_row, node_id: str | None = None) -> None:
+    """Create a new knowledge node from a confirmed free-text claim.
+
+    FILE FIRST, then the index, as `_apply_supersession` does: the fact once
+    lived in the index only, so losing the index and building it again lost
+    a fact the person had confirmed. A refused index raises `_IndexBehind`.
+    """
+    from synapt.recall.knowledge import KnowledgeNode, _knowledge_path, append_node, read_nodes
+
+    kn_path = _knowledge_path()
+    in_file = None
+    if node_id:
+        in_file = next((n for n in read_nodes(kn_path) if n.id == node_id), None)
+    if in_file is None:
+        content = pending_row["new_content"]
+        category = pending_row["category"] or "workflow"
+        node = KnowledgeNode.create(content, category, node_id=node_id)
+        append_node(node, kn_path)
+    else:
+        node = in_file
+    if node_id and db.get_knowledge_node(node_id) is not None:
+        return
+    try:
+        db.upsert_knowledge_node(node.__dict__)
+    except sqlite3.Error as exc:
+        raise _IndexBehind(exc) from exc
 
 
 def _apply_supersession(
@@ -3391,8 +3497,12 @@ def _apply_supersession(
     source_sessions: list[str],
     valid_from: str | None = None,
     valid_until: str | None = None,
+    new_id: str | None = None,
 ) -> None:
     """Execute a confirmed supersession: mark old node, create replacement.
+
+    *new_id* names the replacement for a caller that may run again (a queue
+    entry confirmed twice); a write that is already done is not made twice.
 
     *valid_from*/*valid_until* are the queued contradiction's candidate bounds (BLOCKER 2 fix,
     Sentinel 2026-07-15) — the candidate's bound is preferred over the confirm-time ``now()``
@@ -3440,18 +3550,24 @@ def _apply_supersession(
     # change survive dedup by construction rather than by append position: the
     # contradicted record is a strictly newer version of this node id, so no
     # ordering question arises even if the records are ever read out of order.
-    new_id = uuid.uuid4().hex[:12]
-    _mark_superseded(
-        db, old_node, successor_id=new_id, lineage_id=lineage_id, reason=reason, now=now,
-    )
-
     from synapt.recall.knowledge import (
         KnowledgeNode,
         _knowledge_path,
         append_node,
+        read_nodes,
     )
 
     kn_path = _knowledge_path()
+    if new_id is None and old_node.get("status", "active") == "active":
+        # A correction stopped before the old fact was marked left its new fact
+        # standing; the same words in the same line are that fact, not a new one.
+        new_id = next(
+            (n.id for n in read_nodes(kn_path)
+             if n.status == "active" and n.content == new_content
+             and n.lineage_id == lineage_id and n.id != old_node_id),
+            None,
+        )
+    new_id = new_id or uuid.uuid4().hex[:12]
 
     # Create replacement node
     new_node = {
@@ -3471,20 +3587,57 @@ def _apply_supersession(
         "version": old_version + 1,
         "lineage_id": lineage_id,
     }
-    db.upsert_knowledge_node(new_node)
     # The replacement is a NEW node the jsonl has never carried, so it needs an
     # append rather than an update. Leaving it db-only would repeat the defect
     # from the other direction: the sync would not carry it, and the successor
     # would be invisible to every jsonl-derived reader.
-    append_node(KnowledgeNode.from_dict(new_node), kn_path)
+    #
+    # ORDER: the new fact goes into both stores BEFORE the old one is marked,
+    # and each file write comes before its index write. Marking first meant a
+    # stop left the old fact superseded by a fact no store held, and marking the
+    # old one in the index before the new one is there hid both from search
+    # until a sync. A stop after the new fact and before the mark leaves both
+    # facts active; nothing is lost, and correcting it again with the same words
+    # finishes the change with that one new fact.
+    #
+    # If the index refuses the new fact, the old one is still marked in the
+    # file but left active in the index, so search shows the old state until
+    # the next sync, as the reply says.
+    #
+    # A run again (the same *new_id*, or a correction again with the same words)
+    # takes the record the file already has, and leaves the old fact alone if the
+    # index already shows it superseded by it.
+    in_file = next((n for n in read_nodes(kn_path) if n.id == new_id), None)
+    if in_file is None:
+        append_node(KnowledgeNode.from_dict(new_node), kn_path)
+    else:
+        new_node = in_file.__dict__
+    index_error = None
+    try:
+        if db.get_knowledge_node(new_id) is None:
+            db.upsert_knowledge_node(new_node)
+    except sqlite3.Error as exc:
+        index_error = exc
+    if old_node.get("superseded_by") == new_id and index_error is None:
+        return
+    _mark_superseded(
+        db, old_node, successor_id=new_id, lineage_id=lineage_id, reason=reason, now=now,
+        index=index_error is None,
+    )
+    if index_error is not None:
+        raise _IndexBehind(index_error) from index_error
 
 
-def _mark_superseded(db, old_node: dict, successor_id: str, lineage_id: str | None, reason: str, now: str) -> None:
+def _mark_superseded(
+    db, old_node: dict, successor_id: str, lineage_id: str | None, reason: str, now: str,
+    index: bool = True,
+) -> None:
     """Mark *old_node* contradicted and superseded by *successor_id*, in both stores.
 
     The one update dict for both supersession paths (a minted replacement, or an
     existing successor named by ``recall_contradict(action="correct",
-    successor_node_id=...)``), so the two cannot drift.
+    successor_node_id=...)``), so the two cannot drift. ``index=False`` writes
+    the file only, for a successor the index refused.
     """
     from synapt.recall.knowledge import KnowledgeNode, _knowledge_path, append_node, update_node
 
@@ -3504,12 +3657,15 @@ def _mark_superseded(db, old_node: dict, successor_id: str, lineage_id: str | No
     # lineage would read A v2, B v3, C v3 instead of 1, 2, 3. The newest-record
     # question is `revision`'s job, and `update_node` owns that bump.
     old_node.update(updates)
-    db.upsert_knowledge_node(old_node)
 
+    # FILE FIRST, then the index: a stop between them leaves the file ahead, and
+    # the next sync copies it over the index.
     kn_path = _knowledge_path()
     if not update_node(old_node["id"], updates, kn_path):
         # `update_node` returns False for a node the jsonl does not carry — a
-        # db-only node (`_create_knowledge_from_claim` produces them). Ignoring
+        # db-only node. A confirmed claim is now written to the file first, so
+        # new ones should not arise; this stays for the db-only facts older
+        # indexes already hold. Ignoring
         # that return silently left the transition in SQLite only, where the next
         # sync decides by the jsonl and cannot see the node at all. Append the
         # full record instead of returning False's version of success.
@@ -3517,6 +3673,16 @@ def _mark_superseded(db, old_node: dict, successor_id: str, lineage_id: str | No
         # `append_node` stamps the revision from the file, so this transition
         # does not set one itself.
         append_node(KnowledgeNode.from_dict(old_node), kn_path)
+    if not index:
+        return
+    try:
+        db.upsert_knowledge_node(old_node)
+    except sqlite3.Error as exc:
+        raise _IndexBehind(exc) from exc
+
+
+class _IndexBehind(Exception):
+    """knowledge.jsonl holds the change but the index write failed; a sync finishes it."""
 
 
 def _apply_contest_resolution(
@@ -3561,22 +3727,16 @@ def _apply_contest_resolution(
     tolerance is correct there because that path never claims a mutation succeeded when it
     didn't; this path's caller used to make exactly that false claim).
 
-    DUAL-STORE (Sentinel r2, PR#903 issuecomment-5037168639 -- blocking): persists to BOTH
-    SQLite (``db.upsert_knowledge_node``, immediate query-path correctness) AND
-    ``knowledge.jsonl`` (``update_node``, the consolidation source-of-truth). The first
-    version of this function wrote SQLite only, matching ``_apply_supersession``'s own
-    SQLite-only shape -- but ``_apply_supersession`` isn't consolidation's own write path
-    the way contest resolution effectively is: ``_sync_knowledge_to_db`` treats
-    ``knowledge.jsonl`` as authoritative and writes every node over the stored one
-    from it into SQLite for every node present. Writing SQLite alone meant the very next
-    sync silently reverted every valid resolution back to both-contested — deterministic,
-    not crash-dependent (Opus's r1 under-rated this as a rare crash-mid-sequence risk;
-    Sentinel's r2 found it fires on any ordinary sync). The update dicts below are computed
-    once per branch and applied identically to both stores so the two writes can't drift
-    apart from each other.
+    BOTH STORES, FILE FIRST: ``_sync_knowledge_to_db`` copies ``knowledge.jsonl`` over the
+    index, so an index-only answer was reverted by the next sync, and a stop between an
+    index write and its file write did the same. Both facts go to the file, then both to the
+    index, each from one update dict; the fact that stays or becomes active goes before the
+    one taken down, so no stop hides both. A write a store already holds is not made again,
+    so answering again after a stop finishes the change. A refused index raises
+    ``_IndexBehind``; the caller leaves the queue entry pending.
     """
     from synapt.recall.consolidate import compute_confidence
-    from synapt.recall.knowledge import update_node, _knowledge_path
+    from synapt.recall.knowledge import KnowledgeNode, _knowledge_path, append_node, read_nodes, update_node
 
     candidate = db.get_knowledge_node(new_node_id)
     existing = db.get_knowledge_node(old_node_id)
@@ -3594,13 +3754,17 @@ def _apply_contest_resolution(
         existing_updates = {
             "status": "superseded", "superseded_by": new_node_id, "updated_at": now,
         }
+        order = [(candidate, candidate_updates), (existing, existing_updates)]
     elif resolution == "existing_wins":
+        # superseded_by is cleared: a candidate_wins stopped halfway may have set it.
         existing_updates = {
             "status": "active",
             "confidence": compute_confidence(len(existing.get("source_sessions", []))),
+            "superseded_by": "",
             "updated_at": now,
         }
         candidate_updates = {"status": "stale", "updated_at": now}
+        order = [(existing, existing_updates), (candidate, candidate_updates)]
     elif resolution == "false_positive":
         candidate_updates = {
             "status": "active",
@@ -3610,19 +3774,34 @@ def _apply_contest_resolution(
         existing_updates = {
             "status": "active",
             "confidence": compute_confidence(len(existing.get("source_sessions", []))),
+            "superseded_by": "",
             "updated_at": now,
         }
+        order = [(candidate, candidate_updates), (existing, existing_updates)]
     else:
         return False  # unknown resolution -- caller already validated, defensive only
 
-    candidate.update(candidate_updates)
-    existing.update(existing_updates)
-    db.upsert_knowledge_node(candidate)
-    db.upsert_knowledge_node(existing)
+    def holds(record, updates):
+        return record is not None and all(
+            record.get(k) == v or (not record.get(k) and not v)
+            for k, v in updates.items() if k != "updated_at"
+        )
 
     kn_path = _knowledge_path()
-    update_node(new_node_id, candidate_updates, kn_path)
-    update_node(old_node_id, existing_updates, kn_path)
+    in_file = {n.id: n.to_dict() for n in read_nodes(kn_path)}
+    for node, updates in order:
+        if holds(in_file.get(node["id"]), updates):
+            continue
+        if not update_node(node["id"], updates, kn_path):
+            # A fact the file lacks is appended whole, as _mark_superseded does.
+            append_node(KnowledgeNode.from_dict({**node, **updates}), kn_path)
+    try:
+        for node, updates in order:
+            if not holds(node, updates):
+                node.update(updates)
+                db.upsert_knowledge_node(node)
+    except sqlite3.Error as exc:
+        raise _IndexBehind(exc) from exc
     return True
 
 
@@ -4114,9 +4293,22 @@ def recall_save(
                     "updated_at": now,
                 }
                 existing.update(updates)
-                db.upsert_knowledge_node(existing)
+                # FILE FIRST. The sync copies knowledge.jsonl over the index, so a
+                # process stopped between the two writes must leave the file ahead:
+                # index first meant the next sync made the fact active again.
                 from synapt.recall.knowledge import update_node, _knowledge_path
-                update_node(node_id, updates, _knowledge_path())
+                in_file = update_node(node_id, updates, _knowledge_path())
+                try:
+                    db.upsert_knowledge_node(existing)
+                except sqlite3.Error as exc:
+                    if not in_file:
+                        # A node the file lacks: nothing was written, as before.
+                        raise
+                    return (
+                        f"Knowledge node {node_id} is retracted in knowledge.jsonl, but the "
+                        f"index could not be written ({exc}), so search can still show it "
+                        f"until the next sync."
+                    )
                 # db.close() handled by finally below
                 _invalidate_cache()
                 return f"Knowledge node retracted: {node_id}. Hidden from search, preserved for audit."
