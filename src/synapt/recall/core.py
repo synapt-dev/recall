@@ -4658,6 +4658,24 @@ class TranscriptIndex:
 
         emitted_token_sets: list[set[str]] = []
         knowledge_emitted = 0
+        # A saved fact is not skipped by the step above: it compares whole printed
+        # blocks, heading and date line included, and hid a fact that differs from
+        # one already printed in a single word ("two cups"/"three cups"). A fact is
+        # folded only under a printed fact in the same words (the test the build
+        # merges by) and the same standing, with a line naming it. The standing is
+        # the status and valid_until: with history asked for, a retracted fact and
+        # today's fact in the same words both print, each under its own heading.
+        # A fact the step would have skipped still prints, but it takes no place
+        # under max_knowledge and joins no list the step compares against, so the
+        # count and the comparisons stay what they were. It does spend tokens: at
+        # max_tokens a later block can fall out.
+        from synapt.recall.consolidate import _same_fact
+
+        def _standing(n: dict) -> tuple[str, str]:
+            return (n.get("status") or "active", n.get("valid_until") or "")
+
+        fact_of = {n.get("id", ""): (n.get("content", ""), _standing(n)) for n in kn_sorted}
+        printed_facts: list[tuple[int, str, tuple[str, str]]] = []  # (place in selected_blocks, content, standing)
 
         # Per-session cap: prevent one session (especially after sub-chunk
         # splitting) from flooding the output and crowding out other sessions.
@@ -4712,7 +4730,22 @@ class TranscriptIndex:
                     dedup_threshold = float(dedup_override)
                 except ValueError:
                     pass
-            if not os.environ.get("SYNAPT_DISABLE_DEDUP"):
+            dedup_on = not os.environ.get("SYNAPT_DISABLE_DEDUP")
+            alike = False
+            if item_type == "knowledge" and dedup_on:
+                text, standing = fact_of.get(item_id, ("", ("active", "")))
+                same = next((at for at, printed, printed_standing in printed_facts
+                             if printed_standing == standing and _same_fact(printed, text)), None)
+                if same is not None:
+                    fold = f"[Also saved as #{item_id} in the same words; not shown]"
+                    sort_ts_at, rank_at, block_at = selected_blocks[same]
+                    selected_blocks[same] = (sort_ts_at, rank_at, f"{block_at}\n{fold}")
+                    token_count += len(fold) // 4
+                    continue
+                # A fact the step would have skipped still prints, but takes no place under the cap
+                alike = bool(block_tokens_set and emitted_token_sets) and any(
+                    _jaccard(block_tokens_set, prev) > dedup_threshold for prev in emitted_token_sets)
+            elif dedup_on:
                 if block_tokens_set and emitted_token_sets:
                     if any(_jaccard(block_tokens_set, prev) > dedup_threshold
                            for prev in emitted_token_sets):
@@ -4722,7 +4755,8 @@ class TranscriptIndex:
                 break
             selected_blocks.append((sort_ts, rank, block))
             token_count += block_tokens
-            emitted_token_sets.append(block_tokens_set)
+            if not alike:  # nothing is then compared with a fact the step would have skipped
+                emitted_token_sets.append(block_tokens_set)
             # Track session counts (total + sub-chunk separately)
             if item_type == "chunk":
                 sid = item_id.split(":")[0] if ":" in item_id else ""
@@ -4731,7 +4765,9 @@ class TranscriptIndex:
                     if item_id in _subchunk_ids:
                         session_subchunk_counts[sid] = session_subchunk_counts.get(sid, 0) + 1
             if item_type == "knowledge":
-                knowledge_emitted += 1
+                if not alike:
+                    knowledge_emitted += 1
+                printed_facts.append((len(selected_blocks) - 1, *fact_of.get(item_id, ("", ("active", "")))))
             access_entry: dict = {
                 "item_type": item_type,
                 "item_id": item_id,
