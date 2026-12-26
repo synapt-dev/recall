@@ -2384,13 +2384,20 @@ class RecallDB:
         chunks: list[TranscriptChunk],
         cursor: dict,
         retire_other_generations: bool = False,
+        retire_source_keys: tuple[str, ...] = (),
     ) -> None:
         """Atomically replace one reparsed tail and advance its cursor.
 
         ``retire_other_generations`` also takes away the session's rows and cursors under every other source key,
         in the same transaction, so a replaced source never leaves a moment with neither generation searchable.
+        ``retire_source_keys`` does the same for the named keys only.
         """
         with self._conn:
+            for old_key in retire_source_keys:
+                if old_key == source_key:
+                    continue
+                self._conn.execute("DELETE FROM query_tail_chunks WHERE source_key = ?", (old_key,))
+                self._conn.execute("DELETE FROM query_tail_cursors WHERE source_key = ?", (old_key,))
             if retire_other_generations:
                 self._conn.execute(
                     "DELETE FROM query_tail_chunks WHERE session_id = ? AND source_key != ?",
