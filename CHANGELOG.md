@@ -304,6 +304,44 @@ All notable changes to synapt are documented here.
   lacks. sentence-transformers 6.3.0 asks for those files, so the records are there; with an
   older one, such as 5.2.3, they are not and the load is as before. A cache that lacks any of
   these loads the old way, which downloads what is missing.
+- **A saved fact holding the wrong kind of value no longer stops the others.** If a line of
+  `knowledge.jsonl` was edited by hand or written by another program so that a field held
+  the wrong kind of value (a confidence that is a word, a date that is a number, a list of
+  objects where a list of words belongs), `synapt recall consolidate --show` failed, the
+  session start showed no saved facts at all, compact stopped (and with it the look-alike
+  pass of every build), `synapt recall import --merge` failed in either direction, and a
+  search that met that fact failed whole. Now such a line is treated like a line that
+  cannot be read: every rewrite keeps it as it is, nothing read from the file uses it, and
+  one warning names the file and the first line. When it is the newest line of its fact,
+  the whole fact is left out of what is read from the file (the listing, the session start,
+  compact, the import), and every rewrite keeps the fact's older lines as they are. Search
+  and `recall_quick` read the index, where a row written before the line went bad still
+  answers, through `build --full` too. Saving that fact again brings it back. A merge
+  import carries every line of a fact that such a line names, from both stores, as it is,
+  and its index holds what those lines show together, or nothing: a save made after the
+  bad line, in either store, is shown and found after the import. If the line's own
+  revision is of the wrong kind, recall cannot tell what is newer, and the fact stays out
+  until the line is mended by hand. A field that is missing, as in lines from older
+  releases, still reads as its default, and so does one that is null.
+- **`recall_save` refuses a confidence of "nan" or "inf", and one word given as tags.** A
+  confidence of "nan" or "inf" was saved as 1.00, fully sure, and "-inf" as 0.00; now the
+  save is refused with a plain message and nothing is written. Called from Python with one
+  word where a list belongs (`tags`, `source_sessions` or `source_turns`), the save split
+  the word into its letters; now it is refused and the message shows the list to give.
+  The tool's own door already refused one word there. A list holding an item that is no
+  word, such as a number, is refused too: from Python, earlier releases saved it as a
+  source, and such a fact is now left out of the listing until it is saved again. Saving it
+  again without naming the list keeps the words of the stored list and drops the rest.
+  `recall_sync_memory` now counts a file whose fact is refused as an error and names it.
+  Before, a refusal that ends "Nothing was saved" was counted as synced: a memory file over
+  the length limit was reported as synced and was not in the store. The next sync names
+  such a file; it is stored once it is short enough.
+- **A fact taken back while a damaged line hides it stays taken back.** When the newest line
+  of a fact holds the wrong kind of value, `recall_save` with `retract` and
+  `recall_contradict` with `forget` also write the retracted or archived fact into
+  `knowledge.jsonl`, after the damaged line. In the index alone it would have been active
+  again once that line was put right. If the damaged line's own revision is no number, the
+  answer says so and names the status to give the line when you put it right.
 - **One damaged line in the saved facts no longer stops saving.** A line of
   `knowledge.jsonl` that was not UTF-8 made every save, list, update, compact and merge
   import fail; a line that was not a fact was deleted the next time the file was

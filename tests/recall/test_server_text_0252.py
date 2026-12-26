@@ -128,6 +128,8 @@ def test_update_without_category_keeps_the_existing_category(monkeypatch, tmp_pa
     import synapt.recall.knowledge as knowledge
     monkeypatch.setattr(knowledge, "KnowledgeNode", _Node, raising=False)
     monkeypatch.setattr(knowledge, "save_knowledge_node", lambda *a, **k: None, raising=False)
+    # the stand-in node has no line to read back, so the reader's rule is not asked of it here
+    monkeypatch.setattr(knowledge, "field_the_reader_refuses", lambda node: "")
     monkeypatch.setattr("synapt.recall.server._invalidate_cache", lambda: None, raising=False)
     monkeypatch.setattr("synapt.recall.server.get_embedding_provider", lambda: None, raising=False)
     import synapt.recall.sharding as sharding

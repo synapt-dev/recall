@@ -31,6 +31,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -3253,12 +3254,15 @@ def recall_contradict(
             node = index._db.get_knowledge_node(old_node_id)
             if not node:
                 return f"Knowledge node '{old_node_id}' not found."
-            from synapt.recall.knowledge import update_node, _knowledge_path
-            update_node(old_node_id, {"status": "archived"}, _knowledge_path())
+            from synapt.recall.knowledge import _knowledge_path
+            _mark_in_file(node, {"status": "archived"}, _knowledge_path())
             # Same status in the knowledge DB (index.db when sharded, recall.db when monolithic):
             # search and quick read it there, so a jsonl-only archive left the node still being served.
             index._db.upsert_knowledge_node({**node, "status": "archived"})
-            return f"Forgotten: node '{old_node_id}' archived. Content was: {scrub_text(node['content'])[:100]}"
+            return (
+                f"Forgotten: node '{old_node_id}' archived. Content was: {scrub_text(node['content'])[:100]}"
+                f"{_still_hidden_note(old_node_id, _knowledge_path(), 'archived')}"
+            )
 
         if action == "correct":
             if not old_node_id:
@@ -4209,13 +4213,46 @@ def recall_journal(
 
 
 def _stored_list(value) -> list[str]:
-    """A list field as read back from a stored node (it may be JSON text)."""
+    """The words of a list field as read back from a stored node (it may be JSON text).
+
+    An item that is no word is dropped, and so is a value that is no list: written again, either would keep the fact
+    out of every listing.
+    """
     if isinstance(value, str):
         try:
             value = json.loads(value) if value else []
         except ValueError:
             return []
-    return [v for v in (value or []) if v]
+    return [v for v in value if v and isinstance(v, str)] if isinstance(value, list) else []
+
+
+def _mark_in_file(row: dict, updates: dict, path: Path) -> bool:
+    """Write *updates* for the fact of the index row *row* to the facts file. True when the file has a line of them.
+
+    ``update_node`` does not find a fact that a line of the wrong kind leaves out. The state would then be in the index
+    alone, and the fact would be back once that line is put right. The row is written whole for it, at a higher
+    revision than the bad line. A fact the file has no line of stays in the index alone, as before.
+    """
+    from synapt.recall.knowledge import KnowledgeNode, _max_revision_for_id, append_node, update_node
+
+    if update_node(row["id"], updates, path):
+        return True
+    if _max_revision_for_id(row["id"], path) is None:
+        return False
+    lists = {name: _stored_list(row.get(name)) for name in ("tags", "source_sessions", "source_turns")}
+    now = datetime.now(timezone.utc).isoformat()
+    append_node(KnowledgeNode.from_dict({**row, **lists, "updated_at": now, **updates}), path)
+    return True
+
+
+def _still_hidden_note(node_id: str, path: Path, status: str) -> str:
+    """What to say when a bad line whose revision is no number goes on hiding the fact, or ""."""
+    from synapt.recall.knowledge import left_out
+
+    if not path.exists() or left_out(path).get(node_id) != math.inf:
+        return ""
+    return (f" A line of it in {path.name} holds a revision that is no number: if you put that line right by hand, "
+            f"set its status to {status} too, or it can show the fact again.")
 
 
 @_memory_op_tap("mem_write")
@@ -4266,7 +4303,12 @@ def recall_save(
         import hashlib
         from datetime import datetime, timezone
 
-        from synapt.recall.knowledge import VALID_CATEGORIES, KnowledgeNode, save_knowledge_node
+        from synapt.recall.knowledge import (
+            VALID_CATEGORIES,
+            KnowledgeNode,
+            field_the_reader_refuses,
+            save_knowledge_node,
+        )
         from synapt.recall.sharding import live_store_path
         from synapt.recall.storage import RecallDB
 
@@ -4275,6 +4317,17 @@ def recall_save(
                 f"Error: unrecognized category {category!r}. "
                 f"Valid categories: {', '.join(sorted(VALID_CATEGORIES))}."
             )
+        # A number that is no number ("nan", "inf") was clamped to 1.0 and saved as fully sure.
+        if not retract and isinstance(confidence, float) and not math.isfinite(confidence):
+            return f"Error: confidence {confidence!r} is not a number from 0.0 to 1.0. Nothing was saved."
+        # One word given where a list is asked for was split into its letters.
+        for name, given in (("tags", tags), ("source_sessions", source_sessions), ("source_turns", source_turns)):
+            if not retract and isinstance(given, str):
+                return f"Error: {name} must be a list of words, like [{given!r}], not one word. Nothing was saved."
+            # An item that is no word was written, and the fact was then left out of every listing.
+            for item in () if retract else given or ():
+                if item and not isinstance(item, str):
+                    return f"Error: {name} must be a list of words; {item!r} is not one. Nothing was saved."
 
         # None => resolve via SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT + inference.
         # Forwarding Path.cwd() would suppress the override, same pattern as
@@ -4309,8 +4362,8 @@ def recall_save(
                 # FILE FIRST. The sync copies knowledge.jsonl over the index, so a
                 # process stopped between the two writes must leave the file ahead:
                 # index first meant the next sync made the fact active again.
-                from synapt.recall.knowledge import update_node, _knowledge_path
-                in_file = update_node(node_id, updates, _knowledge_path())
+                from synapt.recall.knowledge import _knowledge_path
+                in_file = _mark_in_file(existing, updates, _knowledge_path())
                 try:
                     db.upsert_knowledge_node(existing)
                 except sqlite3.Error as exc:
@@ -4324,7 +4377,10 @@ def recall_save(
                     )
                 # db.close() handled by finally below
                 _invalidate_cache()
-                return f"Knowledge node retracted: {node_id}. Hidden from search, preserved for audit."
+                return (
+                    f"Knowledge node retracted: {node_id}. Hidden from search, preserved for audit."
+                    f"{_still_hidden_note(node_id, _knowledge_path(), 'retracted')}"
+                )
 
             # --- Create/update path ---
             from synapt.recall.scrub import scrub_text, scrub_to_save
@@ -4421,6 +4477,10 @@ def recall_save(
                     node.status = existing.get("status") or "active"
                     node.superseded_by = existing.get("superseded_by") or ""
                     node.contradiction_note = existing.get("contradiction_note") or ""
+            # Before anything is written: a fact the readers would leave out is refused, not saved out of sight.
+            wrong = field_the_reader_refuses(node)
+            if wrong:
+                return f"Error: {wrong} holds the wrong kind of value ({getattr(node, wrong)!r}). Nothing was saved."
             # COMPUTE AND PACK THE VECTOR BEFORE THE NODE IS COMMITTED.
             # The operation that FAILS is the PACK, not the embed: on a width
             # mismatch embed() SUCCEEDS and returns a vector of the wrong width,
@@ -4643,7 +4703,8 @@ def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
                     node_id=stable_id,
                 )
 
-                if "saved" in result.lower() or "Knowledge node saved" in result:
+                # A refusal can end "Nothing was saved": it is an error before any word is looked for.
+                if not result.startswith("Error") and "saved" in result.lower():
                     synced += 1
                 else:
                     failures.append(f"{md_file}: {result.strip().splitlines()[0] if result.strip() else 'recall_save returned nothing'}")

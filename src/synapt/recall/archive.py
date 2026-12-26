@@ -846,22 +846,31 @@ def _rebuild_merged_index(
 ) -> dict:
     """Merge two indexes semantically and rewrite a clean destination index."""
     from synapt.recall.core import TranscriptIndex
-    from synapt.recall.knowledge import read_nodes
+    from synapt.recall.knowledge import left_out, read_nodes, shown_by_lines
     from synapt.recall.storage import RecallDB
 
     local_chunks, local_manifest, local_nodes, local_pending = _load_index_state(local_index_dir, with_text=True)
     # The file of saved facts is written first and wins, as in every sync. The index may be missing, or be behind it.
-    saved = {n.id: n.to_dict() for n in read_nodes(target_index_dir.parent / "knowledge.jsonl")}
+    local_file = target_index_dir.parent / "knowledge.jsonl"
+    archived_file = imported_index_dir.parent / "knowledge.jsonl"
+    saved = {n.id: n.to_dict() for n in read_nodes(local_file)}
     local_nodes = [n for n in local_nodes if n.get("id") not in saved] + list(saved.values())
     build_owed = not local_chunks and any(target_index_dir.parent.glob("worktrees/*/transcripts/*.jsonl"))
     imported_chunks, imported_manifest, imported_nodes, imported_pending = _load_index_state(
         imported_index_dir, with_text=True)
     # A fact can be in the archive's file and not in its index. Where both have it, the index's row is used.
     indexed = {n.get("id") for n in imported_nodes}
-    imported_nodes += [n.to_dict() for n in read_nodes(imported_index_dir.parent / "knowledge.jsonl") if n.id not in indexed]
+    imported_nodes += [n.to_dict() for n in read_nodes(archived_file) if n.id not in indexed]
+    # A fact a bad line of either file names is carried as its lines, all of them, from both files; the file step keeps
+    # them as they are. Its row comes from what those lines show together, or there is none: a row of either index
+    # holds no revision, so it cannot tell a line hidden now from a later save.
+    hidden = left_out(local_file, archived_file)
+    local_nodes, imported_nodes = (
+        [n for n in nodes if n.get("id") not in hidden] for nodes in (local_nodes, imported_nodes))
 
     merged_chunks = _merge_chunks(local_chunks, imported_chunks)
     merged_nodes = _merge_knowledge_nodes(local_nodes, imported_nodes)
+    merged_nodes += [n.to_dict() for n in shown_by_lines(hidden, local_file, archived_file)]
     merged_pending = _merge_pending_contradictions(local_pending, imported_pending)
     merged_manifest = _manifest_from_chunks(
         merged_chunks,
@@ -1137,24 +1146,28 @@ def import_recall_archive(
         if imported_summaries.is_file() and not (data_dir / imported_summaries.name).exists():
             shutil.copy2(imported_summaries, data_dir / imported_summaries.name)
 
-        from synapt.recall.knowledge import _store_locked, read_nodes, unreadable_lines
+        from synapt.recall.knowledge import _store_locked, kept_lines, left_out, read_nodes, unreadable_lines
 
         # Regenerate knowledge.jsonl from merged DB state if we have one.
         merged_chunks, _manifest, merged_nodes, _pending = _load_index_state(data_dir / "index", with_text=False)
         kn = data_dir / "knowledge.jsonl"
-        brought = unreadable_lines(extracted_dir / "knowledge.jsonl")
+        archived = extracted_dir / "knowledge.jsonl"
+        brought = kept_lines(archived, left_out(archived))
         # The store's file is read under the lock a save takes, held to the replace, so no save lands in between.
         with _store_locked(kn, create=bool(merged_nodes or brought)) as held:
-            # A line of either file that holds no fact is kept as it was. One the store has already is not added
-            # again, so the same archive imported twice adds its lines once.
-            keep = unreadable_lines(kn)
-            seen, added = set(keep), 0
-            for line in brought:
-                if line not in seen:
-                    seen.add(line)
-                    keep.append(line)
-                    added += 1
-            unreadable = len(keep)
+            # A line of either file that holds no fact is kept as it was, and so is every line of a fact such a line
+            # names, which is not written from the merged facts. One the store has already is not added again, so
+            # the same archive imported twice adds its lines once.
+            hidden = left_out(kn, archived)
+            # A line both files hold takes the archive's place: at one revision the line read last is shown, and
+            # shown_by_lines, which gave the index its row, read the archive's file last.
+            own = kept_lines(kn, hidden)
+            brought = list(dict.fromkeys(reversed(kept_lines(archived, hidden))))[::-1]
+            both = set(brought)
+            added = len(both - set(own))
+            keep = [line for line in own if line not in both] + brought
+            bad = set(unreadable_lines(kn)) | set(unreadable_lines(archived))
+            unreadable = sum(line in bad for line in keep)
             # With no fact on either side the file is still written when the archive brings lines, or they would be
             # lost.
             if merged_nodes or added:
@@ -1162,7 +1175,7 @@ def import_recall_archive(
                 # the index.
                 late = {n.id: n.to_dict() for n in read_nodes(kn) if n.to_dict() != saved.get(n.id)}
                 merged_nodes = [n for n in merged_nodes if n.get("id") not in late] + list(late.values())
-                _write_knowledge_jsonl(merged_nodes, kn, keep, held)
+                _write_knowledge_jsonl([n for n in merged_nodes if n.get("id") not in hidden], kn, keep, held)
 
         summary = dict(manifest)
         summary.update(merged_index_stats)
