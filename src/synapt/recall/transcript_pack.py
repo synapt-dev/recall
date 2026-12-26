@@ -366,11 +366,17 @@ class RepairResult:
     no_index: str | None = None
     set_aside: Path | None = None
     written: bool = False
+    # the person asked by name to drop damaged lines beside unread bytes
+    drop_damaged: bool = False
+
+    @property
+    def beside_unread(self) -> bool:
+        # a damaged line may be the row of a session in bytes no walk read
+        return bool(self.damaged_lines and self.unaccounted)
 
     @property
     def stopped(self) -> bool:
-        # a damaged line may be the row of a session in bytes no walk read
-        return bool(self.nameless) or bool(self.damaged_lines and self.unaccounted)
+        return bool(self.nameless) or (self.beside_unread and not self.drop_damaged)
 
     @property
     def to_mend(self) -> bool:
@@ -575,20 +581,22 @@ def repair_idx(
     remote_dir: Path | None = None,
     *,
     write: bool = False,
+    drop_damaged: bool = False,
 ) -> RepairResult:
     """Read the idx under its lock and say what can be mended: a packed
     session with no row gets one again only when whole (its name from the
     loose transcript with the same sha256, or from ``remote_dir``'s list);
     damaged lines are dropped only when every packed session has a whole
-    row. With ``write`` the lock is held for the whole run, the idx as it was
-    is set aside first, and the new idx is renamed over it. Never writes the
-    pack, never deletes a transcript, never touches a remote."""
+    row, and beside bytes cut short only with ``drop_damaged``. With
+    ``write`` the lock is held for the whole run, the idx as it was is set
+    aside first, and the new idx is renamed over it. Never writes the pack,
+    never deletes a transcript, never touches a remote."""
     from synapt.recall.archive import _replace_text
     from synapt.recall.journal import _RENAME_OVER_OPEN, _open_locked
 
     import contextlib
 
-    result = RepairResult()
+    result = RepairResult(drop_damaged=drop_damaged)
     idx_file = idx_path(index_dir)
     pfile = pack_path(index_dir)
     listed = _read_repair_remote(remote_dir) if remote_dir is not None else {}

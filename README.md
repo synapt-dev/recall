@@ -673,6 +673,12 @@ synapt recall pack repair
 synapt recall pack repair --write
 ```
 
+A damaged line beside a session cut short stops the repair, since the line may be that session's row. To drop such lines all the same (the old pack index is set aside first, never deleted):
+
+```bash
+synapt recall pack repair --drop-damaged --write
+```
+
 Find a file’s prior context (an MCP tool your agent calls):
 
 ```python

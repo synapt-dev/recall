@@ -2623,6 +2623,7 @@ def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
             [project_transcript_dir(Path.cwd())],
             Path(remote) if remote else None,
             write=write,
+            drop_damaged=getattr(args, "drop_damaged", False),
         )
     except (OSError, tp.PackRemoteUnreadable) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -2685,12 +2686,22 @@ def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
                   f"repair never writes the pack.", file=sys.stderr)
             sys.exit(1)
 
-    if result.damaged_lines and result.unaccounted:
-        print(
-            "Stopped: a damaged line may be the row of a session in those bytes, so nothing was changed.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+    from synapt.recall import journal
+
+    bytes_cut = " and ".join(f"{begin} to {end}" for begin, end in result.unaccounted)
+    if result.beside_unread and not result.drop_damaged:
+        said = "Stopped: a damaged line may be the row of a session in those bytes, so nothing was changed"
+        if journal._RENAME_OVER_OPEN:
+            # the step as a line to copy, with what this call was given
+            step = ["synapt", "recall", "pack", "repair", *([remote] if remote else []), "--drop-damaged",
+                    "--write", *(["--index", args.index] if getattr(args, "index", None) else [])]
+            said += (f". To drop the damaged line(s) all the same, with the pack index as it is set aside beside it "
+                     f"first, run: {' '.join(shlex.quote(s) for s in step)}")
+        else:
+            said += "; --write cannot mend it on Windows yet."
+        print(said, file=sys.stderr)
+        if not result.nameless:
+            sys.exit(1)
 
     if result.stopped:
         print(
@@ -2699,14 +2710,20 @@ def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
             f"synapt recall pack repair <remote>",
             file=sys.stderr,
         )
+        if result.beside_unread and result.drop_damaged:
+            print("The damaged line(s) beside bytes cut short are not what is left: --drop-damaged drops them "
+                  "once every packed session has a name.", file=sys.stderr)
         sys.exit(1)
+    if result.beside_unread and not result.written:
+        # asked for by name: what the person gives up, said before
+        print(f"--drop-damaged would drop {len(result.damaged_lines)} damaged line(s) although they may be the "
+              f"rows of sessions in bytes {bytes_cut} of the pack, which would then have no row; the pack index "
+              f"as it is would first be set aside beside it under a new name, never deleted.")
     if not result.to_mend:
         _unreadable_exit()
         print("Nothing to mend.")
         return
     if not write:
-        from synapt.recall import journal
-
         then = ("run again with --write to do it." if journal._RENAME_OVER_OPEN
                 else "--write cannot mend it on Windows yet; nothing was changed.")
         print(
@@ -2717,6 +2734,10 @@ def _cmd_pack_repair(args: argparse.Namespace, index_dir: Path) -> None:
     if result.set_aside:
         print(f"Set the pack index as it was aside at {result.set_aside}")
     print(f"Made {len(result.remade)} row(s) again and dropped {len(result.damaged_lines)} damaged line(s).")
+    if result.beside_unread:
+        # and after
+        print(f"The {len(result.damaged_lines)} dropped line(s) may have been the rows of sessions in bytes "
+              f"{bytes_cut} of the pack; the pack index as it was lies at {result.set_aside}")
     _unreadable_exit()
 
 
@@ -6761,6 +6782,11 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     pack_parser.add_argument(
         "--write", action="store_true",
         help="with repair: set the pack index aside, then write the mended pack index; never touches the pack, a transcript or a remote",
+    )
+    pack_parser.add_argument(
+        "--drop-damaged", action="store_true",
+        help="with repair: drop damaged lines even beside bytes of a session cut short, although they may be its "
+             "row; changes nothing without --write, and the pack index as it was is set aside, never deleted",
     )
     pack_parser.add_argument(
         "--show-text", action="store_true",
