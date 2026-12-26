@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from synapt.out_of_git import keep_out_of_git
 from synapt.recall._transcript_line import read_entry, whole_signs
 from synapt.recall.core import (
     project_index_dir,
@@ -404,6 +405,10 @@ def append_entry(
                 f"shorter field values."
             )
     path = path or _journal_path()
+    # The first journal write can be what makes the store: keep it out of git, as a build or a hook does.
+    store = next((p for p in path.parents if p.name == "recall" and p.parent.name == ".synapt"), None)
+    if store is not None:
+        keep_out_of_git(store)
     path.parent.mkdir(parents=True, exist_ok=True)
     from synapt.recall._filelock import write_line
     with _open_locked(path, "a+") as f:

@@ -5745,25 +5745,42 @@ def _git_main_worktree_root(path: Path) -> Path | None:
     directory.  Returns *None* if *path* is not in a git repo or is already the
     main worktree (i.e. ``.git`` is a directory, not a gitdir pointer file).
     """
+    return _main_root_of(_git_dirs(path))
+
+
+def _git_dirs(path: Path) -> tuple[Path, Path] | None:
+    """The git folder and the common git folder of the checkout whose .git FILE is in *path*; None for a .git folder
+    or none."""
     git_path = path / ".git"
     # Fast path: if .git is a real directory, this is the main worktree already
     if git_path.is_dir():
         return None
-    # If .git is a file, this is a linked worktree
+    # If .git is a file, this is a linked worktree, a submodule or a repository with its git folder elsewhere
     if not git_path.is_file():
         return None
     try:
-        common_dir = subprocess.run(
-            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        dirs = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
             capture_output=True, text=True, cwd=path, timeout=5,
         )
-        if common_dir.returncode != 0:
+        if dirs.returncode != 0:
             return None
-        # --git-common-dir returns e.g. /Users/me/Development/rd/.git
-        # The main worktree root is its parent
-        return Path(common_dir.stdout.strip()).parent
-    except (OSError, subprocess.TimeoutExpired):
+        git_dir, common = dirs.stdout.strip().splitlines()
+        return Path(git_dir), Path(common)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
+
+
+def _main_root_of(dirs: tuple[Path, Path] | None) -> Path | None:
+    """The main worktree root for the folders of :func:`_git_dirs`; None unless they are a linked worktree's."""
+    if dirs is None:
+        return None
+    git_dir, common = dirs
+    # --git-common-dir returns e.g. /Users/me/Development/rd/.git
+    # The main worktree root is its parent
+    # A submodule, or a repository made with --separate-git-dir, has its git folder as its common folder: no main
+    # worktree, it is a project of its own.
+    return common.parent if git_dir != common else None
 
 
 _gripspace_cache: dict[str, tuple[Path | None, float]] = {}
@@ -6761,10 +6778,31 @@ def describe_root_source(project_dir: Path | None = None) -> str:
     return _resolve_root_and_source(project_dir)[1]
 
 
-def _root_around(root: Path, *, nearest_store: bool) -> Path | None:
-    """The root whose store recall uses from *root*, or None when nothing around it says so."""
-    # Priority 1: git worktree → resolve to main worktree root
-    main_root = _git_main_worktree_root(root)
+def _root_around(root: Path, *, walks: bool) -> Path | None:
+    """The root whose store recall uses from *root*, or None when nothing around it says so.
+
+    *walks* as for :func:`_walk_around`.
+    """
+    nearest_store_root, boundary, _top = _walk_around(root, walks=walks)
+    return nearest_store_root if nearest_store_root is not None else boundary
+
+
+def _walk_around(root: Path, *, walks: bool) -> tuple[Path | None, Path | None, Path | None]:
+    """The nearest store's root on the way up (None when not looked for or none), the root that bounds the walk, and
+    the top of the checkout holding *root* (None outside one).
+
+    *walks* is True for the folder a command runs in: recall climbs to the checkout's top, which bounds the walk and
+    holds the store when no store is on the way. False for a path handed over by name: no climb and no walk; the
+    top is that path itself when it holds a .git, else none, so a named path is used itself, as before the climb
+    came, unless it is a linked worktree's top (its main folder is used) or lies in a gripspace (its root is used).
+    """
+    # Priority 1: git worktree → resolve to main worktree root, from the checkout's top, not only at it
+    if walks:
+        top = _git_top_holding(root)
+    else:
+        top = root if os.path.lexists(root / ".git") else None
+    dirs = _git_dirs(top if top is not None else root)
+    main_root = _main_root_of(dirs)
     boundary = main_root
 
     # Priority 2: GitGrip gripspace → resolve to gripspace root
@@ -6773,6 +6811,21 @@ def _root_around(root: Path, *, nearest_store: bool) -> Path | None:
     grip_root = _find_gripspace_root(boundary if boundary is not None else root)
     if grip_root is not None:
         boundary = grip_root
+
+    # Priority 3: a plain checkout's top bounds the walk below, and holds the store when none is on the way. A path
+    # handed over by name is its own top or has none, so it keeps its own store here, as before.
+    walks_on_up = False
+    if boundary is None and top is not None:
+        boundary = top
+        if dirs is not None:
+            # A submodule, or a repository with its git folder elsewhere: a store already made on the way up, past
+            # its top, is used as before, so history kept in the project around it is not left behind. Where none
+            # is, recall made one beside its git folder, inside the outer project's .git for a submodule: one made
+            # there is still used, since nothing is moved; with neither, the store goes at its own top.
+            walks_on_up = True
+            left_in_git = dirs[1].parent
+            if _nearest_existing_store_root(left_in_git, stop_at=left_in_git) is not None:
+                boundary = left_in_git
 
     # Priority 0c (ambient only): an already-initialized store nested
     # strictly between `root` and `boundary` (inclusive of both ends)
@@ -6791,22 +6844,146 @@ def _root_around(root: Path, *, nearest_store: bool) -> Path | None:
     # met on the way: a shared projects folder, or debris at the temp folder's
     # root. A store is used because the worktree belongs to it, not because a
     # path upward reaches it; so stop at the workspace the worktree itself lies
-    # in, else at the worktree. With nothing found, the boundary wins as before.
-    # Only when the main folder is a real checkout: a submodule, or a repository
-    # made with --separate-git-dir, has a .git FILE too, and its "main folder" is
-    # then <project>/.git/modules or the git folder's parent, which it never lies
-    # under. Those, and a worktree of a bare repository, walk as before.
+    # in, else at the worktree's top. With nothing found, the boundary wins as before.
+    # Only when the main folder is a real checkout: a worktree of a bare
+    # repository has a .git FILE too, and its "main folder" is then the bare
+    # repository's parent; it walks as before. A submodule, or a repository made
+    # with --separate-git-dir, walks on up (Priority 3).
     main_is_a_checkout = main_root is None or (main_root / ".git").is_dir()
-    if main_is_a_checkout and not root.is_relative_to(stop_at.resolve()):
-        stop_at = _workspace_holding(root) or root
-        if nearest_store and main_root is not None and not root.is_relative_to(main_root.resolve()):
-            _note_entries_left_above(root, stop_at)
-    nearest_store_root = (
-        _nearest_existing_store_root(root, stop_at=stop_at)
-        if nearest_store
-        else None
-    )
-    return nearest_store_root if nearest_store_root is not None else boundary
+    if walks_on_up:
+        stop_at = None
+    elif main_is_a_checkout and not root.is_relative_to(stop_at.resolve()):
+        stop_at = _workspace_holding(root) or top or root
+        if walks and main_root is not None and not root.is_relative_to(main_root.resolve()):
+            _note_entries_left_above(top or root, stop_at)
+    nearest_store_root = _nearest_existing_store_root(root, stop_at=stop_at) if walks else None
+    return nearest_store_root, boundary, top
+
+
+def _git_top_holding(folder: Path) -> Path | None:
+    """The nearest folder at or above *folder*, short of $HOME, that holds a .git (a folder, or a worktree's or
+    submodule's file)."""
+    home = Path.home().resolve()
+    for candidate in (folder, *folder.parents):
+        if candidate == home:
+            return None
+        if os.path.lexists(candidate / ".git"):  # not Path.exists(): on 3.10 it raises in a folder that cannot be read
+            return candidate
+    return None
+
+
+# The look down from a checkout's top for a store a subfolder made before recall used the top: folders this deep
+# below the top, at most this many of them. A store made deeper is not named.
+LOOK_DOWN_DEPTH = 2
+LOOK_DOWN_FOLDERS = 2000
+_LOOK_DOWN_SKIP = frozenset({"node_modules", "venv", "build", "dist", "target", "__pycache__"})
+
+
+def _stores_below(top: Path) -> list[Path]:
+    """The initialized stores in folders below *top*, at most LOOK_DOWN_DEPTH deep and LOOK_DOWN_FOLDERS looked at.
+
+    Never enters a dot folder, a folder in _LOOK_DOWN_SKIP, or one holding its own .git (another project), and goes
+    past a folder it cannot read.
+    """
+    found: list[Path] = []
+    level = [top]
+    looked = 0
+    for _depth in range(LOOK_DOWN_DEPTH):
+        below: list[Path] = []
+        for folder in level:
+            try:
+                entries = sorted(os.scandir(folder), key=lambda e: e.name)
+            except OSError:
+                continue
+            for entry in entries:
+                if looked >= LOOK_DOWN_FOLDERS:
+                    return found
+                try:
+                    if entry.name.startswith(".") or entry.name in _LOOK_DOWN_SKIP or not entry.is_dir(
+                        follow_symlinks=False
+                    ):
+                        continue
+                    child = Path(entry.path)
+                    looked += 1
+                    if os.path.lexists(child / ".git"):
+                        continue
+                    if _is_initialized_store(child / ".synapt" / "recall"):
+                        found.append(child / ".synapt" / "recall")
+                except OSError:
+                    continue
+                below.append(child)
+        level = below
+    return found
+
+
+_other_stores_said: set[tuple[str, str]] = set()
+_TOPS_LOOKED_BELOW: set[str] = set()
+
+
+def _say_other_store(used: Path, other: Path, line: str) -> None:
+    """Print *line* on stderr, once per process for the pair of stores."""
+    key = (str(used), str(other))
+    if key in _other_stores_said:
+        return
+    _other_stores_said.add(key)
+    print(line, file=sys.stderr)
+
+
+def _name_other_stores(used_root: Path, boundary: Path | None, top: Path | None, *, roots_left_out: bool) -> None:
+    """One line on stderr for each other store a person may take for the one in use: the store further up that a
+    nearer one won over, a store a subfolder made below the checkout's top, and a store a root variable names that
+    the command leaves out.
+
+    The look down runs once per top per process, found or not, and is marked as looked at before it runs, so a
+    look that fails is not paid for again: a long-running MCP server resolves on every call. A store a subfolder
+    gains after that is named by the next process.
+    """
+    used = used_root / ".synapt" / "recall"
+    if boundary is not None and boundary != used_root and _is_initialized_store(boundary / ".synapt" / "recall"):
+        _say_other_store(
+            used, boundary / ".synapt" / "recall",
+            f"recall: using the store at {used}, the nearest on the way up; another store is at "
+            f"{boundary / '.synapt' / 'recall'}.",
+        )
+    if top is not None and used_root == top and str(top) not in _TOPS_LOOKED_BELOW:
+        _TOPS_LOOKED_BELOW.add(str(top))
+        try:
+            below = _stores_below(top)
+        except Exception:
+            below = []
+        for other in below:
+            _say_other_store(
+                used, other,
+                f"recall: using the store at {used}; another store is at {other}, which recall uses from "
+                f"{other.parent.parent} and the folders below it.",
+            )
+    if roots_left_out:
+        for var in ("SYNAPT_RECALL_ROOT", "GRIPSPACE_ROOT"):
+            value = os.environ.get(var)
+            if not value:
+                continue
+            other = Path(value).expanduser().resolve() / ".synapt" / "recall"
+            if other != used:
+                _say_other_store(
+                    used, other,
+                    f"recall: {var} names the store at {other}; this command uses the store at {used}, the one "
+                    "of the folder it runs in.",
+                )
+            break
+
+
+class _WorkingFolder(type(Path())):
+    """The folder a command runs in, handed down as its project by the commands that write a whole project's talk.
+
+    project_data_dir walks from it as a save does, an older store in a subfolder included, but leaves out
+    SYNAPT_RECALL_ROOT, GRIPSPACE_ROOT and the marker, as it did when these commands handed over the plain folder: a
+    build in one project must not write its talk into the store a variable names for another.
+    """
+
+
+def working_folder() -> Path:
+    """The current folder, marked so that project_data_dir finds its store as a save does, root variables left out."""
+    return _WorkingFolder(Path.cwd()).resolve()
 
 
 def _workspace_holding(folder: Path) -> Path | None:
@@ -6868,7 +7045,7 @@ def _folder_filed_above(stop_at: Path, name: str) -> Path | None:
 def store_used_from(folder: Path) -> Path:
     """The store recall uses when run in *folder* with no root set. Only looks; nothing is made or moved."""
     folder = folder.resolve()
-    return (_root_around(folder, nearest_store=True) or folder) / ".synapt" / "recall"
+    return (_root_around(folder, walks=True) or folder) / ".synapt" / "recall"
 
 
 def project_data_dir(project_dir: Path | None = None) -> Path:
@@ -6891,8 +7068,17 @@ def project_data_dir(project_dir: Path | None = None) -> Path:
       1. Git worktree → main worktree root
       2. GitGrip gripspace → gripspace root (all constituent repos share
          one index; each sub-repo gets its own ``worktrees/<name>/`` subdir)
-      3. CWD as fallback — EXCEPT $HOME, which is never a store root (a store
+      3. The top of the plain checkout holding the folder, short of $HOME
+         (a submodule is a checkout of its own). Only with no *project_dir*,
+         or a :func:`working_folder`: a *project_dir* handed over as a plain
+         path is not climbed from, so a named subfolder keeps its own store,
+         or gets one there, as before.
+      4. CWD as fallback — EXCEPT $HOME, which is never a store root (a store
          above every project is structurally wrong): a named error, not a mint.
+    With no *project_dir*, or a :func:`working_folder`, a store already made
+    on the way up to that root wins over it; a working folder still leaves
+    the env roots out. Another store found near the one used is named in one
+    line on stderr (see :func:`_name_other_stores`).
 
     Auto-migrates from two legacy locations (under the explicit override
     too — an overridden root may be a pre-rename workspace):
@@ -6914,8 +7100,12 @@ def project_data_dir(project_dir: Path | None = None) -> Path:
         root = env_resolved
     else:
         root = (project_dir or Path.cwd()).resolve()
+        walks = project_dir is None or isinstance(project_dir, _WorkingFolder)
 
-        around = _root_around(root, nearest_store=project_dir is None)
+        nearest_store_root, boundary, top = _walk_around(root, walks=walks)
+        around = nearest_store_root if nearest_store_root is not None else boundary
+        if walks:
+            _name_other_stores(around or root, boundary, top, roots_left_out=project_dir is not None)
         if around is not None:
             root = around
         elif project_dir is None and root == Path.home().resolve():

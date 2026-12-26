@@ -33,6 +33,7 @@ from synapt.recall.core import (
     project_transcript_dir,
     project_transcript_dirs_any_root,
     all_worktree_archive_dirs,
+    working_folder,
 )
 from synapt.recall.scrub import scrub_text
 from synapt.recall._llm_util import truncate_at_word as _tw
@@ -905,7 +906,7 @@ def enrich_all(
             return 0
         client = MLXClient(MLXOptions(max_tokens=800))
 
-    project_dir = (project_dir or Path.cwd()).resolve()
+    project_dir = (project_dir or working_folder()).resolve()
     journal_path = _journal_path(project_dir)
 
     # Collect all journaled session_ids and non-auto session_ids

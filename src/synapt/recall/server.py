@@ -62,6 +62,7 @@ from synapt.recall.core import (
     format_size,
     project_data_dir,
     project_index_dir,
+    working_folder,
 )
 from synapt._models._utils import STORE_HINT, KindOnlyError, error_kind_line, sqlite_error_text
 from synapt.recall.embeddings import EmbeddingUnavailable, get_embedding_provider
@@ -1942,7 +1943,7 @@ def recall_code(
     from synapt.recall.code_index import SKIP_DIRS, index_repo
     from synapt.recall.code_search import recall_code as _recall_code
 
-    root = Path(repo_root).resolve() if repo_root else Path.cwd().resolve()
+    root = Path(repo_root).resolve() if repo_root else working_folder()
     if not root.is_dir():
         return f"Repo root not found: {root}"
     # An ambiguous root -- not itself a git repo, and containing more than
@@ -5048,7 +5049,7 @@ def recall_enrich(
     if not _MLX_AVAILABLE:
         return _INSTALL_MSG
 
-    project = Path.cwd().resolve()
+    project = working_folder()
     kwargs: dict = {"project_dir": project, "dry_run": dry_run, "max_entries": max_entries}
     if model:
         kwargs["model"] = model

@@ -89,20 +89,31 @@ def _resolve_project_dir(project_dir: Path | None) -> Path:
     )
 
 
+class StoreElsewhere(ValueError):
+    """A root named by --path from which recall uses another store; *used_root* holds that store."""
+
+    def __init__(self, message: str, root: Path, used_root: Path) -> None:
+        super().__init__(message)
+        self.root = root
+        self.used_root = used_root
+
+
 def _store_for_archive(project_dir: Path | None, verb: str, unchanged: str) -> tuple[Path, Path]:
     """The root and the store an export reads or an import writes; the store is always inside that root.
 
-    A root passed by name from which recall uses another store raises ValueError.
+    A root passed by name from which recall uses another store raises StoreElsewhere, a ValueError.
     """
     root = _resolve_project_dir(project_dir).resolve()
     if project_dir is not None:
         used = store_used_from(root)
         if used.resolve() != (root / ".synapt" / "recall").resolve():
-            raise ValueError(
+            raise StoreElsewhere(
                 f"with no root set, recall run in {root} uses the store at {used}, not one in that folder. "
                 f"{unchanged} "
                 f"To {verb} that store, name {used.parent.parent}. "
-                f"To {verb} the folder, set SYNAPT_RECALL_ROOT={shlex.quote(str(root))} and leave out --path."
+                f"To {verb} the folder, set SYNAPT_RECALL_ROOT={shlex.quote(str(root))} and leave out --path.",
+                root,
+                used.parent.parent,
             )
     return root, store_at_root(root)
 
