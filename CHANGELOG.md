@@ -54,6 +54,16 @@ All notable changes to synapt are documented here.
   before the save. A store this already happened to, with the old fact replaced in
   `knowledge.jsonl` and still active in the index, is put right by the next sync, which
   consolidate runs when it has new entries to read; until then search still shows the old fact.
+- **Forgetting a fact no longer says its words back.** `recall_contradict` with `forget`
+  answered "Content was:" and the first hundred characters of the fact, and that answer
+  goes into the session transcript, which recall archives and searches. It now names the
+  fact's id and that it is archived; a sentence about a damaged line follows only when one
+  still hides the fact. A fact you forgot before stays archived in `knowledge.jsonl` and
+  the index, as before, but its words stay where the old answer put them: in the
+  transcript of that session and in recall's archived copy of it, where a search can still
+  find them. This change does not take them out, and no recall command does:
+  `synapt recall redact` takes a value out of `knowledge.jsonl` and the index and can
+  count the transcript chunks that still hold it, but leaves saved transcripts as they are.
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is
   concerned; a store in one file has no `CURRENT` and was never affected. In a split store, recall keeps

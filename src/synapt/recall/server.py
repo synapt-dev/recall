@@ -3072,7 +3072,7 @@ def recall_contradict(
     if index is None or not index._db:
         return "No index found. Run `synapt recall setup` first."
 
-    from synapt.recall.scrub import scrub_text, scrub_to_save
+    from synapt.recall.scrub import scrub_to_save
 
     (claim, new_content, reason), taken_out = scrub_to_save(claim, new_content, reason)
     taken_out = f" {taken_out}" if taken_out else ""
@@ -3314,8 +3314,10 @@ def recall_contradict(
             # Same status in the knowledge DB (index.db when sharded, recall.db when monolithic):
             # search and quick read it there, so a jsonl-only archive left the node still being served.
             index._db.upsert_knowledge_node({**node, "status": "archived"})
+            # No words of the fact: the person has taken them back, and this answer
+            # stands in the session transcript that recall archives and searches.
             return (
-                f"Forgotten: node '{old_node_id}' archived. Content was: {scrub_text(node['content'])[:100]}"
+                f"Forgotten: node '{old_node_id}' archived."
                 f"{_still_hidden_note(old_node_id, _knowledge_path(), 'archived')}"
             )
 
