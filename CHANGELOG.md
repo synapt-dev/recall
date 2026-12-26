@@ -4,6 +4,8 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-26
+
 After the update, restart your agents: a recall from before it that is still running can
 lose a journal entry or a saved fact. If an earlier build said `ERROR` beside a transcript,
 or a Codex session lacks turns, run `synapt recall build --full` once. `synapt recall hidden`
