@@ -1537,6 +1537,7 @@ def auto_extract_entry(
     cwd: str | None = None,
     *,
     folder: FolderFacts | None = None,
+    unread_raises: bool = False,
 ) -> JournalEntry:
     """Build a journal entry by extracting context from the environment.
 
@@ -1548,6 +1549,10 @@ def auto_extract_entry(
     entry with content, such as the session-start catch-up. They are then
     asked only for an entry with content, so a session that changed no
     project file starts no git. Without it they are asked every time.
+
+    *unread_raises*: a transcript that is gone or cannot be read raises
+    OSError (after the same warning) instead of giving an empty entry, so a
+    caller that remembers empty answers can tell the two apart.
     """
     cwd = cwd or str(Path.cwd())
     now = datetime.now(timezone.utc)
@@ -1584,8 +1589,12 @@ def auto_extract_entry(
                                     files_set.add(fp)
         except OSError as exc:  # the entry goes on without it, and a later start reads the file again
             logger.warning("journal: %s could not be read: %s", transcript_path, exc)
+            if unread_raises:
+                raise
             files_set = set()
         files_modified = _filter_project_files(files_set, project_root=cwd)
+    elif transcript_path and unread_raises:
+        raise FileNotFoundError(transcript_path)
 
     entry = JournalEntry(
         timestamp=now.isoformat(),
@@ -1617,6 +1626,121 @@ def _read_all_session_ids(journal_path: Path) -> set[str]:
         except TypeError:
             continue
     return ids
+
+
+# In the folder's own store, beside its transcripts, not beside the journal: a root variable can send the journal to
+# another store, and this file names this folder's transcripts. Not *.jsonl, so no reader of that folder (export,
+# upload, sibling journals) takes it for a journal or a transcript.
+GAVE_NOTHING_FILE = "catch-up-gave-nothing.txt"
+_GAVE_NOTHING_HEADER = (
+    b"# rule 1: transcripts the session-start catch-up read that gave no journal entry, "
+    b"one JSON line each: [folder, path, size, mtime_ns]"
+)
+
+
+class GaveNothing:
+    """The transcripts the session-start catch-up read for *folder* and that gave no entry, by size and time.
+
+    A transcript is skipped while its size and time are those of a line; one that grows or is touched is read again.
+    The answer belongs to the folder it was learned for: one store can be shared by several folders, and a
+    transcript that changed nothing in one may have changed files in another. Lines are appended one at a time;
+    when more than half of them are stale the file is written anew and renamed over the old one. Two starts at
+    once can lose each other's lines (one more read later), never make a wrong one.
+
+    The memory may never cost an entry or a start: a file that is missing, unreadable, torn, of another rule or
+    not UTF-8 counts what it can and the rest is read; a failure to write turns it off for the run, quietly.
+    """
+
+    def __init__(self, path: Path, folder: str):
+        self.path = path
+        self.folder = folder
+        self._mine: dict[tuple, bytes] = {}  # (path, size, mtime_ns) -> line, of this folder
+        self._others: list[bytes] = []  # lines of other folders, kept as they are
+        self._used: set[tuple] = set()
+        self._added: list[bytes] = []
+        self._lines = 0  # lines after the header, good or not
+        self._torn = False  # the last line has no end: a write was cut
+        self._renew = False  # no header of this rule: the next write starts a new file
+        self._rewritten = False
+        self._on = True
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            self._renew = True
+            return
+        except OSError as exc:
+            self._off(exc)
+            return
+        lines = data.split(b"\n")
+        whole, self._torn = lines[:-1], lines[-1] != b""
+        if not whole or whole[0].rstrip(b"\r") != _GAVE_NOTHING_HEADER:
+            self._renew = True
+            return
+        for raw in whole[1:]:
+            self._lines += 1
+            try:
+                row = json.loads(raw.decode("utf-8"))
+            except (ValueError, RecursionError):
+                continue
+            if not (isinstance(row, list) and len(row) == 4 and all(isinstance(v, str) for v in row[:2])
+                    and all(type(v) is int for v in row[2:])):
+                continue
+            if row[0] == folder:
+                self._mine[tuple(row[1:])] = raw
+            else:
+                self._others.append(raw)
+
+    def _off(self, exc: OSError) -> None:
+        if self._on:
+            logger.info("journal: catch-up memory %s not used: %s", self.path, exc)
+        self._on = False
+
+    def knows(self, transcript: Path, st: os.stat_result) -> bool:
+        """True when *transcript*, at the size and time of *st*, was read for this folder and gave nothing."""
+        key = (str(transcript), st.st_size, st.st_mtime_ns)
+        if key in self._mine:
+            self._used.add(key)
+            return True
+        return False
+
+    def add(self, transcript: Path, st: os.stat_result) -> None:
+        """Remember that *transcript*, at the size and time of *st* (taken before it was read), gave nothing."""
+        if not self._on:
+            return
+        line = json.dumps([self.folder, str(transcript), st.st_size, st.st_mtime_ns]).encode("ascii")
+        self._added.append(line)
+        if self._renew:
+            self._rewrite()
+            return
+        try:
+            with open(self.path, "ab") as f:
+                f.write((b"\n" if self._torn else b"") + line + b"\n")
+            self._torn = False
+        except OSError as exc:
+            self._off(exc)
+
+    def finish(self) -> None:
+        """Write the file anew when more than half of its lines are stale, so it does not grow without end."""
+        stale = self._lines - len(self._others) - len(self._used)
+        if self._on and not self._rewritten and stale * 2 > self._lines + len(self._added):
+            self._rewrite()
+
+    def _rewrite(self) -> None:
+        keep = self._others + [self._mine[key] for key in self._mine if key in self._used] + self._added
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
+        try:
+            with open(tmp, "wb") as f:
+                f.write(b"".join(line + b"\n" for line in [_GAVE_NOTHING_HEADER, *keep]))
+            os.replace(tmp, self.path)  # closed first, for Windows
+        except OSError as exc:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            self._off(exc)
+            return
+        self._renew = self._torn = False
+        self._rewritten = True
 
 
 def synthesize_journal_stubs(

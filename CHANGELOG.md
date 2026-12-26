@@ -125,6 +125,15 @@ All notable changes to synapt are documented here.
   to add search by meaning: install `"synapt[all]"` (several GB) the way you installed synapt (uv
   tool, pipx or pip). It says nothing about it when an embedding provider is at work. The line takes the place of
   the setup lines about the same; `synapt recall stats` still reports it when asked.
+- **A session start no longer reads again the past sessions that changed nothing.** If your
+  sessions start slowly on a project with many past sessions, this is for you. The catch-up kept
+  opening every past transcript that never got a journal entry, at every start. It now remembers,
+  in the project's own store beside its copied transcripts, which transcripts it read and found
+  nothing in, for the folder it read them for, and skips them while they keep their size and time.
+  Not beside the journal: SYNAPT_RECALL_ROOT or GRIPSPACE_ROOT can send the journal to another
+  store, and this file names this project's transcripts. A transcript that grows or changes, or
+  one that could not be read, is read again. If that file is lost or damaged, the start reads
+  everything as before.
 - **Recall started in a subfolder of a git checkout now uses the checkout's store.** If you already
   use recall from a subfolder of a git checkout, it keeps using the memory saved there; a subfolder
   you have not used before now shares the checkout's memory instead of starting empty. It takes the
@@ -426,8 +435,7 @@ All notable changes to synapt are documented here.
   finding the workspace's name started git for every session as well. Now git is asked only when an
   entry will be written, and once for the whole start, since the answers are the same for every
   entry. The entries, their order and what a start prints are as before, and a git that fails or
-  hangs still leaves an entry with an empty branch and log. What stays: each past session with no
-  entry is still opened and read at every start. `synapt recall journal --write`, the entry written
+  hangs still leaves an entry with an empty branch and log. `synapt recall journal --write`, the entry written
   before a compact and the journal tool of the MCP server write the same entries as before.
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is

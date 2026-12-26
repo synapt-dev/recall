@@ -78,6 +78,7 @@ from synapt.recall.core import (
     working_folder,
     _WorkingFolder,
     project_archive_dir,
+    project_worktree_dir,
     separator_slug,
     project_transcript_dir,
     project_transcript_dirs,
@@ -5042,7 +5043,9 @@ def _catchup_archive_and_journal(
 def _journal_unjournaled(project: Path, transcripts: list[Path]) -> None:
     """Write a journal entry for each of *transcripts* whose session has none, in the order given."""
     from synapt.recall.journal import (
+        GAVE_NOTHING_FILE,
         FolderFacts,
+        GaveNothing,
         _journal_path,
         _read_all_session_ids,
         append_entry,
@@ -5059,20 +5062,42 @@ def _journal_unjournaled(project: Path, transcripts: list[Path]) -> None:
     # Branch, log, griptree and agent id may each start git, and are the same for every file: asked once a run,
     # and only for an entry that will be written.
     folder = FolderFacts(str(project))
+    # The transcripts read before for this folder that gave no entry, asked before any open. A session with
+    # an entry is still told by its id, as before, so its file is still opened for that. Kept in this folder's own
+    # store, where the copy step put its transcripts, not beside the journal: a root variable can send the journal
+    # to another store, and these lines name this folder's transcripts. The copy step made that folder; with no
+    # folder there the memory is off for the run, and none is made.
+    gave_nothing = GaveNothing(project_worktree_dir(project) / GAVE_NOTHING_FILE, str(project))
 
     for src_file in transcripts:
+        # Size and time before the read: a transcript that grows while it is read is read again next start.
+        try:
+            st = os.stat(src_file)
+        except OSError:
+            st = None
+        if st is not None and gave_nothing.knows(src_file, st):
+            continue
+
         # Extract session_id from this transcript
         session_id = extract_session_id(src_file)
         if not session_id or session_id in existing_ids:
             continue
 
         # Write a journal entry for this un-journaled session
-        entry = auto_extract_entry(transcript_path=str(src_file), cwd=str(project), folder=folder)
+        try:
+            entry = auto_extract_entry(
+                transcript_path=str(src_file), cwd=str(project), folder=folder, unread_raises=True,
+            )
+        except OSError:  # not remembered: read again next start
+            continue
         if entry.has_content():
             append_entry(entry, journal_path)
             existing_ids.add(session_id)  # Prevent duplicates within this loop
             journaled += 1
             print(f"  Catch-up: journaled session {session_id[:8]}", file=sys.stderr)
+        elif st is not None:
+            gave_nothing.add(src_file, st)
+    gave_nothing.finish()
 
     if journaled:
         print(f"  Catch-up: wrote {journaled} journal entry(ies)", file=sys.stderr)
