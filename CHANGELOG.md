@@ -222,6 +222,25 @@ All notable changes to synapt are documented here.
   lacks. sentence-transformers 6.3.0 asks for those files, so the records are there; with an
   older one, such as 5.2.3, they are not and the load is as before. A cache that lacks any of
   these loads the old way, which downloads what is missing.
+- **A saved fact holding the wrong kind of value no longer stops the others.** If a line of
+  `knowledge.jsonl` was edited by hand or written by another program so that a field held
+  the wrong kind of value (a confidence that is a word, a date that is a number, a list of
+  objects where a list of words belongs), `synapt recall consolidate --show` failed, the
+  session start showed no saved facts at all, compact stopped (and with it the look-alike
+  pass of every build), `synapt recall import --merge` failed in either direction, and a
+  search that met that fact failed whole. Now such a line is treated like a line that
+  cannot be read: every rewrite keeps it as it is, nothing read from the file uses it, and
+  one warning names the file and the first line. When it is the newest line of its fact,
+  the whole fact is left out of what is read from the file (the listing, the session start,
+  compact, the import), and every rewrite keeps the fact's older lines as they are. Search
+  and `recall_quick` read the index, where a row written before the line went bad still
+  answers, through `build --full` too. Saving that fact again brings it back. A merge
+  import carries every line of a fact that such a line names, from both stores, as it is,
+  and its index holds what those lines show together, or nothing: a save made after the
+  bad line, in either store, is shown and found after the import. If the line's own
+  revision is of the wrong kind, recall cannot tell what is newer, and the fact stays out
+  until the line is mended by hand. A field that is missing, as in lines from older
+  releases, still reads as its default, and so does one that is null.
 - **One damaged line in the saved facts no longer stops saving.** A line of
   `knowledge.jsonl` that was not UTF-8 made every save, list, update, compact and merge
   import fail; a line that was not a fact was deleted the next time the file was

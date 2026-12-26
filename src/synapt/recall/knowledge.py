@@ -113,7 +113,8 @@ class KnowledgeNode:
 
     @classmethod
     def from_dict(cls, d: dict) -> KnowledgeNode:
-        return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
+        """The node in *d*. A field that is null reads as a field that is missing: other programs write "nothing" so."""
+        return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__ and v is not None})
 
     @classmethod
     def create(
@@ -317,38 +318,45 @@ def _is_later(a: str | None, b: str | None) -> bool:
     return first > second
 
 
-def _can_be_indexed(node: KnowledgeNode) -> bool:
-    """True when the index can hold *node*. A line written by hand or by another program may not fit it."""
+def _right_kinds(node: KnowledgeNode) -> bool:
+    """True when every field of *node* holds the kind of value the readers take. A line written by hand may not.
+
+    The items of the lists are looked at too, and true and false are not numbers. A field the line does not have reads
+    as its default, which fits. A whole number too big for the index is no confidence.
+    """
     words = (node.id, node.content, node.category, node.created_at, node.updated_at, node.status, node.superseded_by,
              node.contradiction_note, node.lineage_id)
-    lists = (node.source_sessions, node.source_turns, node.source_offsets, node.tags)
+    word_lists = (node.source_sessions, node.source_turns, node.tags)
+    return (
+        all(isinstance(w, str) for w in words)
+        and all(isinstance(x, list) and all(isinstance(i, str) for i in x) for x in word_lists)
+        and isinstance(node.source_offsets, list) and all(isinstance(o, dict) for o in node.source_offsets)
+        and all(t is None or isinstance(t, str) for t in (node.valid_from, node.valid_until, node.source_unit_id))
+        and (type(node.confidence) is float and math.isfinite(node.confidence)
+             or type(node.confidence) is int and abs(node.confidence) < 2**63)
+        and type(node.version) is int and type(node.revision) is int
+    )
+
+
+def _can_be_indexed(node: KnowledgeNode) -> bool:
+    """True when the index can hold *node*: its kinds are right, and its words and numbers fit SQLite."""
     try:
         json.dumps(node.to_dict(), ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError):
         return False
-    return (
-        all(isinstance(w, str) for w in words) and all(isinstance(x, list) for x in lists)
-        and all(t is None or isinstance(t, str) for t in (node.valid_from, node.valid_until))
-        and type(node.confidence) in (int, float) and type(node.version) is int and abs(node.version) < 2**63
-    )
+    return _right_kinds(node) and abs(node.version) < 2**63
 
 
 def _newest_records(path: Path) -> tuple[list[KnowledgeNode], int]:
     """The newest record of each fact in the file at *path*, and how many lines or facts were left out as damaged.
 
-    A fact whose newest record is damaged, or cannot be told, is left out whole: an older line of it may show a
-    state that it no longer has.
+    A fact whose newest record is damaged is left out whole: an older line of it may show a state that it no longer
+    has. :func:`_scan` holds that rule for a line of the wrong kind; here it is held for one the index cannot hold.
     """
     facts, unreadable = _scan(path)
-    nodes, damaged, unsure = [], len(unreadable), set()
-    for node in facts:
-        if type(node.revision) is not int:
-            unsure.add(node.id)
-        else:
-            nodes.append(node)
-    newest = [n for n in _dedup_nodes(nodes) if n.id not in unsure]
+    newest = _dedup_nodes(facts)
     usable = [n for n in newest if _can_be_indexed(n)]
-    return usable, damaged + len(unsure) + len(newest) - len(usable)
+    return usable, len(unreadable) + len(newest) - len(usable)
 
 
 def _facts_to_write(db, path: Path) -> tuple[list[dict], int]:
@@ -396,39 +404,109 @@ def index_saved_facts(db, path: Path) -> tuple[int, int]:
 _warned: set[tuple[str, int]] = set()
 
 
-def _scan(path: Path) -> tuple[list[KnowledgeNode], list[bytes]]:
+def _scan(path: Path, hidden_too: bool = False) -> tuple[list[KnowledgeNode], list[bytes]]:
     """Every fact in the file at *path*, and every other line that is not blank, as its bytes without the newline.
 
-    A line is cut at b"\\n" only, so a "\\r" in a line stays in it. A line that is no UTF-8, no JSON, or JSON that is no
-    fact with a word for an id cannot be read. It stops nothing: it is said once, and a rewrite of the file keeps it.
+    A line is cut at b"\\n" only, so a "\\r" in a line stays in it. A line that is no UTF-8, no JSON, JSON that is no
+    fact with a word for an id, or a fact with a field of the wrong kind (see :func:`_right_kinds`) cannot be read.
+    It stops nothing: it is said once, and a rewrite of the file keeps it.
     The line is decoded as strict UTF-8 first (a byte order mark at its start is let through): json.loads of bytes
     would also take half a character pair written raw, or a line in UTF-16, and the index cannot hold the first.
+
+    When such a line names a fact, the fact is left out up to that line's revision: an older line of it may show a
+    state it no longer has (retracted, corrected). Its position cannot tell, because a rewrite puts the kept lines
+    last. A later save of the fact takes a higher revision and is shown. A line whose revision is itself of the wrong
+    kind hides the fact until the line is mended by hand. *hidden_too* gives back, in place of the lines that cannot be
+    read, every line a rewrite must keep as it is: those, and every line of a fact they leave out, which may hold the
+    only words of that fact.
     """
-    nodes, unreadable, first = [], [], 0
+    rows, unreadable, first, hidden = [], [], 0, {}
+    for number, line, node in _lines(path, hidden):
+        rows.append((line, node))
+        if node is None:
+            unreadable.append(line)
+            first = first or number
+    shown = [n for _, n in rows if not _left_out_by(n, hidden)]
+    if unreadable and (str(path), len(unreadable)) not in _warned:
+        _warned.add((str(path), len(unreadable)))
+        logger.warning("%s: %d line(s) could not be read (first at line %d); they are kept as they are, and %d fact(s)"
+                       " that one of them names are left out", path, len(unreadable), first,
+                       len(hidden.keys() - {n.id for n in shown}))
+    if hidden_too:
+        return shown, [line for line, n in rows if _left_out_by(n, hidden)]
+    return shown, unreadable
+
+
+def _left_out_by(node: KnowledgeNode | None, hidden: dict[str, float]) -> bool:
+    """True when *node* is None, a line that cannot be read, or a fact *hidden* leaves out at its revision."""
+    return node is None or node.revision <= hidden.get(node.id, -math.inf)
+
+
+def _lines(path: Path, hidden: dict[str, float]):
+    """Each line of the file at *path* that is not blank: its number, its bytes, its fact or None (see :func:`_scan`).
+
+    The revision up to which a line that cannot be read leaves out the fact it names goes into *hidden*.
+    """
     with open(path, "rb") as f:
         for number, raw in enumerate(f, 1):
             line = raw[:-1] if raw.endswith(b"\n") else raw
             if not line.strip():
                 continue
+            record = node = None
             try:
-                node = KnowledgeNode.from_dict(json.loads(line.decode("utf-8-sig")))
+                record = json.loads(line.decode("utf-8-sig"))
+                node = KnowledgeNode.from_dict(record)
             except (AttributeError, TypeError, ValueError, RecursionError):
+                pass
+            if node is None or not isinstance(node.id, str) or not node.id or not _right_kinds(node):
+                name = record.get("id") if isinstance(record, dict) else None
+                if isinstance(name, str) and name:
+                    revision = record.get("revision")
+                    revision = 0 if revision is None else revision
+                    upto = revision if type(revision) is int else math.inf
+                    hidden[name] = max(hidden.get(name, upto), upto)
                 node = None
-            if node is None or not isinstance(node.id, str) or not node.id:
-                unreadable.append(line)
-                first = first or number
-            else:
-                nodes.append(node)
-    if unreadable and (str(path), len(unreadable)) not in _warned:
-        _warned.add((str(path), len(unreadable)))
-        logger.warning("%s: %d line(s) could not be read (first at line %d); they are kept as they are",
-                       path, len(unreadable), first)
-    return nodes, unreadable
+            yield number, line, node
 
 
 def unreadable_lines(path: Path) -> list[bytes]:
     """The lines of the knowledge file at *path* that hold no fact, as their bytes; a rewrite of the file keeps them."""
     return _scan(path)[1] if path.exists() else []
+
+
+def left_out(*paths: Path) -> dict[str, float]:
+    """For each fact a line of the files at *paths* leaves out, the revision up to which it is left out.
+
+    Written into one file, the lines of all of them leave out the same: the newest bad line of a fact decides.
+    """
+    hidden: dict[str, float] = {}
+    for path in paths:
+        if path.exists():
+            for _ in _lines(path, hidden):
+                pass
+    return hidden
+
+
+def kept_lines(path: Path, hidden: dict[str, float]) -> list[bytes]:
+    """The lines of the file at *path* a merge import keeps as they are, as their bytes.
+
+    Those are the lines that hold no fact, and every line of a fact named in *hidden* (see :func:`left_out`), whatever
+    its revision. Such a fact is carried as its lines: the index holds no revision, so a fact written back from it
+    would lose the one a later save took, and a line hidden now may hold the fact's only words.
+    """
+    if not path.exists():
+        return []
+    return [line for _, line, node in _lines(path, {}) if node is None or node.id in hidden]
+
+
+def shown_by_lines(hidden: dict[str, float], *paths: Path) -> list[KnowledgeNode]:
+    """What each fact named in *hidden* shows when the files at *paths* are read as one, in that order.
+
+    A fact all of whose lines are left out shows nothing. At one revision the line read last is shown, as in a file.
+    """
+    nodes = [node for path in paths if path.exists() for _, _, node in _lines(path, {})
+             if node is not None and node.id in hidden and not _left_out_by(node, hidden)]
+    return _dedup_nodes(nodes)
 
 
 def _write_kept(f, nodes: list[KnowledgeNode], kept: list[bytes]) -> None:
@@ -649,14 +727,14 @@ def compact_knowledge(path: Path | None = None) -> int:
     with _store_locked(path) as held:
         if held is None:
             return 0
-        raw, unreadable = _scan(path)
+        raw, kept = _scan(path, hidden_too=True)
         deduped = _dedup_nodes(raw)
         removed = len(raw) - len(deduped)
         if removed == 0:
             return 0
         deduped.sort(key=lambda n: n.created_at)
         buf = io.BytesIO()
-        _write_kept(buf, deduped, unreadable)
+        _write_kept(buf, deduped, kept)
         _replace_store(held, path, buf.getvalue())
     return removed
 
@@ -885,7 +963,7 @@ def dedup_knowledge_nodes(
         with _store_locked(kn_path) as held:
             if held is None:
                 return 0
-            file_nodes, unreadable = _scan(kn_path)
+            file_nodes, kept = _scan(kn_path, hidden_too=True)
             all_file_nodes = _dedup_nodes(file_nodes)
             final: list[KnowledgeNode] = []
             for node in all_file_nodes:
@@ -893,7 +971,7 @@ def dedup_knowledge_nodes(
                 final.append(active_by_id.get(node.id, node))
             final.sort(key=lambda n: n.created_at)
             buf = io.BytesIO()
-            _write_kept(buf, final, unreadable)
+            _write_kept(buf, final, kept)
             _replace_store(held, kn_path, buf.getvalue())
         # The rewrite above changed node statuses and the survivor's sources in
         # the jsonl only. Search and quick read the DB, so without this a

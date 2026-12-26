@@ -395,7 +395,7 @@ def test_14_a_redaction_during_the_build_wins(store, held, look, monkeypatch):
 
 DAMAGED = {
     "date-is-a-number": {"updated_at": 5},
-    "null-text": {"superseded_by": None},
+    "id-of-the-next-is-a-number": {"superseded_by": 5},
     "text-is-a-number": {"content": 5},
     "tags-are-text": {"tags": "lamp"},
     "revision-is-text": {"revision": "2"},
@@ -428,6 +428,21 @@ def test_15_a_damaged_line_keeps_no_other_fact_out(store, shape, capsys):
     assert LINE + "1 left out" in out and str(store.file) in out
     assert "Run the build again" not in out
     assert store.file.read_bytes() == before
+
+
+def test_15b_a_null_is_a_missing_field_so_the_fact_is_brought_in(store, capsys):
+    store.build()
+    append_node(fact("f1", "the harbour lamp is green"), store.file)
+    null = {**fact("f2", "the ferry leaves at seven").to_dict(), "superseded_by": None, "valid_from": None}
+    with open(store.file, "a", encoding="utf-8") as f:
+        f.write(json.dumps(null) + "\n")
+    capsys.readouterr()
+
+    store.build()
+
+    out = capsys.readouterr().out
+    assert set(store.facts()) == {"f1", "f2"}
+    assert LINE + "2 brought into the index" in out and "left out" not in out
 
 
 @pytest.mark.parametrize("newest", [{"updated_at": 5}, {"revision": "2"}], ids=["date", "revision"])
