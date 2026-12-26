@@ -31,6 +31,29 @@ All notable changes to synapt are documented here.
   now takes out a replaced or removed section instead of marking it. A store that already has this fault
   stays stuck until the first start with this version and heals at that start, with nothing for you to do: the sections marked deleted by
   an earlier version are taken out before the memory files are indexed again.
+- **Confirming a queued contradiction no longer closes it with the approved words written
+  nowhere.** consolidate queues a contradiction against a fact it has written to
+  `knowledge.jsonl`, and copies that file into the index only at its end. A confirm before
+  then, while consolidate was still running or after it was stopped with Ctrl-C, found no old
+  fact in the index, wrote nothing, closed the entry as confirmed and answered "old node
+  superseded"; consolidate then copied the old fact into the index as active. The confirm now
+  takes the old fact from `knowledge.jsonl` and makes the change there first, then in the
+  index, and closes the entry last, so a confirm stopped part way leaves the entry pending
+  and confirming it again finishes the change. Where neither store holds the old fact, the
+  entry stays pending and the answer says that nothing was changed; it names ids and states,
+  never the words of either fact. A store that already met this keeps the entry closed as
+  confirmed and the old fact active, until you make the change yourself. The approved words
+  are still in that entry, in the `new_content` column of the `pending_contradictions` table
+  of `.synapt/recall/index/recall.db` (`index.db` in a split store); no command of recall
+  lists a closed entry or confirms it again. Give them, with the old fact's id, to
+  `recall_contradict` with `action="correct"` and `new_content`, once a sync or a finished
+  consolidate has brought the old fact into the index. The sync that copies `knowledge.jsonl`
+  into the index now holds the lock every save to that file takes, from its read to the end of
+  its index write, so a save that lands while it runs, a confirm or any other, waits and is
+  written to both stores after it, where before the sync wrote over the index what it had read
+  before the save. A store this already happened to, with the old fact replaced in
+  `knowledge.jsonl` and still active in the index, is put right by the next sync, which
+  consolidate runs when it has new entries to read; until then search still shows the old fact.
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is
   concerned; a store in one file has no `CURRENT` and was never affected. In a split store, recall keeps

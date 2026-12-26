@@ -3258,7 +3258,7 @@ def recall_contradict(
             new_id = _contradiction_node_id(pending_row)
             try:
                 if pending_row["old_node_id"]:
-                    _apply_supersession(
+                    applied = _apply_supersession(
                         index._db,
                         old_node_id=pending_row["old_node_id"],
                         new_content=pending_row["new_content"],
@@ -3272,6 +3272,15 @@ def recall_contradict(
                         valid_until=pending_row["valid_until"],
                         new_id=new_id,
                     )
+                    if not applied:
+                        # Only ids and states: a model reads any words of the
+                        # facts as the change having been made.
+                        return (
+                            f"Nothing was changed. Contradiction #{contradiction_id} is NOT "
+                            f"confirmed and stays pending: its old fact "
+                            f"'{pending_row['old_node_id']}' is in neither knowledge.jsonl nor "
+                            "the index. Dismiss it to close it."
+                        )
                 else:
                     # Free-text claim confirmed — create a new knowledge node
                     _create_knowledge_from_claim(index._db, pending_row, new_id)
@@ -3566,11 +3575,16 @@ def _apply_supersession(
     valid_from: str | None = None,
     valid_until: str | None = None,
     new_id: str | None = None,
-) -> None:
+) -> bool:
     """Execute a confirmed supersession: mark old node, create replacement.
 
     *new_id* names the replacement for a caller that may run again (a queue
     entry confirmed twice); a write that is already done is not made twice.
+
+    The old node is taken from the index, else from knowledge.jsonl: consolidate
+    queues a contradiction against a fact in the file and copies the file into
+    the index only at its end. Returns False, having written nothing, when
+    neither store holds it.
 
     *valid_from*/*valid_until* are the queued contradiction's candidate bounds (BLOCKER 2 fix,
     Sentinel 2026-07-15) — the candidate's bound is preferred over the confirm-time ``now()``
@@ -3597,9 +3611,23 @@ def _apply_supersession(
     valid_until = _validate_iso_date(valid_until)
     now = datetime.now(timezone.utc).isoformat()
 
+    from synapt.recall.knowledge import (
+        KnowledgeNode,
+        _knowledge_path,
+        append_node,
+        read_nodes,
+    )
+
+    kn_path = _knowledge_path()
     old_node = db.get_knowledge_node(old_node_id)
+    indexed = old_node is not None
     if old_node is None:
-        return
+        # A fact in the file alone was passed over here, and the caller closed
+        # the queue entry with the approved words written nowhere.
+        in_file = next((n for n in read_nodes(kn_path) if n.id == old_node_id), None)
+        if in_file is None:
+            return False
+        old_node = in_file.to_dict()
 
     lineage_id = old_node.get("lineage_id", "") or old_node["id"]
     old_version = old_node.get("version", 1)
@@ -3618,14 +3646,6 @@ def _apply_supersession(
     # change survive dedup by construction rather than by append position: the
     # contradicted record is a strictly newer version of this node id, so no
     # ordering question arises even if the records are ever read out of order.
-    from synapt.recall.knowledge import (
-        KnowledgeNode,
-        _knowledge_path,
-        append_node,
-        read_nodes,
-    )
-
-    kn_path = _knowledge_path()
     if new_id is None and old_node.get("status", "active") == "active":
         # A correction stopped before the old fact was marked left its new fact
         # standing; the same words in the same line are that fact, not a new one.
@@ -3687,13 +3707,20 @@ def _apply_supersession(
     except sqlite3.Error as exc:
         index_error = exc
     if old_node.get("superseded_by") == new_id and index_error is None:
-        return
+        if not indexed:
+            # Stopped after the file was marked: the index gets the row it lacks.
+            try:
+                db.upsert_knowledge_node(old_node)
+            except sqlite3.Error as exc:
+                raise _IndexBehind(exc) from exc
+        return True
     _mark_superseded(
         db, old_node, successor_id=new_id, lineage_id=lineage_id, reason=reason, now=now,
         index=index_error is None,
     )
     if index_error is not None:
         raise _IndexBehind(index_error) from index_error
+    return True
 
 
 def _mark_superseded(
