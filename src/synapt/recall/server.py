@@ -4484,10 +4484,11 @@ def recall_save(
                 backfill_knowledge_embeddings(
                     db, provider, limit=KNOWLEDGE_BACKFILL_PER_SAVE
                 )
-            # A NEW node gets one line naming its closest earlier node and the call that flags it, so the
-            # writer (who holds the context) can judge a conflict now. Nothing is queued or held. An
-            # update of an existing node is not checked. Best-effort: the helper never raises, and a save
-            # with no vector says the check was skipped.
+            # A NEW node gets one line naming its closest earlier node as one that may conflict, with its
+            # words and the call that flags it, so the writer (who holds the context) can judge now; only a
+            # node with the same words is called a repeat. Nothing is queued or held. An update of an
+            # existing node is not checked. Best-effort: the helper never raises, and a save with no
+            # vector says what a words-only check cannot see.
             conflict_note = ""
             if not existing:
                 from synapt.recall.core import closest_save_neighbor_note

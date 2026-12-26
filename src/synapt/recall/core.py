@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -78,32 +79,57 @@ def _pair_clears_floor(vec_a: list[float], vec_b: list[float]) -> bool:
 # restatement (the two real contradictions measured 0.614 and 0.673; the top hits at 0.70 and above were
 # duplicates, updates and overlapping rules). 0.60 names a node for about a third of saves.
 SAVE_NEIGHBOR_FLOOR = 0.60
-# Keyword overlap at or above this reads as the SAME text (a repeat), and is named as a duplicate instead of a
-# neighbour. 0.9 is a choice, not a measurement: a one-word addition to a seven-word note stays below it.
-SAVE_DUPLICATE_OVERLAP = 0.9
+# With no vector, a save names the earlier node sharing the most words when it shares at least this fraction
+# of them (keyword jaccard). On made-up pairs in stores of 10 and 300 it named a negation or a changed value in
+# 40 of 40 and a rule changed in other words in 0 of 20, and named a node for 14 of 20 unlike pairs. Between
+# 0.30 and 0.40 the two stores picked the same nodes; at 0.15 the larger store picked wrong ones.
+SAVE_NEIGHBOR_WORDS_FLOOR = 0.35
+# The old words in the line are cut at this many characters.
+SAVE_NEIGHBOR_QUOTE_CHARS = 160
+
+
+def _quoted_line(text: str, limit: int = SAVE_NEIGHBOR_QUOTE_CHARS) -> str:
+    """Stored words as one quoted line: breaks and control characters become spaces, cut at ``limit``.
+
+    The reply reaches a model through the tool, so the old words must read as a quotation and never as
+    more of the reply: on one line, and as a JSON string, where an inner quote mark is written \\" and
+    cannot end the quotation.
+    """
+    text = "".join(" " if unicodedata.category(ch) in ("Cc", "Zl", "Zp") else ch for ch in text)
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[: limit - 3].rstrip() + "..."
+    return json.dumps(text, ensure_ascii=False)
 
 
 def closest_save_neighbor_note(db, node, embedding) -> str:
     """The note a NEW save appends to its reply: the single closest earlier node, and how to flag it.
 
     Nothing is queued and nothing is written: this is a notice for the writer, who holds the context to
-    judge in a moment whether the new note contradicts the old one. The candidate is an active node of the
-    same category, not in the new node's lineage, with keyword jaccard under 0.3 (a high overlap reads as a
-    restatement) and the highest embedding cosine at or above ``SAVE_NEIGHBOR_FLOOR``.
+    judge in a moment whether the new note contradicts the old one. The pool is the active nodes of the
+    same category, confidence 0.4 or more, not in the new node's lineage.
 
-    A save whose keyword overlap with an earlier same-category node is at or above ``SAVE_DUPLICATE_OVERLAP``
-    is a repeat: the note names that node (no vector needed) and says to update it instead of adding a copy.
+    A pool node that says the same words (``_same_fact``, the one rule by which the build and consolidate
+    merge two facts) is a repeat: the note says so and to save with its id instead of adding a copy. Nothing
+    else is ever called a repeat; a negation or a changed number shares nearly every word and is a change.
 
-    Returns ``""`` when there is no such node, ``"Closest-node check skipped (no embedding)."`` when the save
-    has no vector to compare (so the skip is never silent), and otherwise one sentence naming the node and the
-    exact ``recall_contradict`` call that flags it. BEST-EFFORT: any failure returns ``""`` and never fails
-    the save, which has already committed.
+    Otherwise the note names the closest node as one that may conflict, with the exact ``recall_contradict``
+    call that flags it and the node's words: with a vector, the highest cosine at or above
+    ``SAVE_NEIGHBOR_FLOOR``; with none, the most shared words at or above ``SAVE_NEIGHBOR_WORDS_FLOOR``.
+
+    Returns ``""`` with a vector and no node near it, a sentence saying which notes were compared and what a
+    words-only check cannot see when there is no vector and none of them shares enough words, and otherwise one
+    sentence as above.
+    BEST-EFFORT: any failure returns ``""`` and never fails the save, which has already committed.
     """
     try:
+        from synapt.recall.consolidate import _same_fact  # here: consolidate imports this module
+
+        content = getattr(node, "content", "")
         new_id = getattr(node, "id", "")
         category = getattr(node, "category", "")
         new_lineage = getattr(node, "lineage_id", "") or ""
-        new_tokens = set(_tokenize(getattr(node, "content", "")))
+        new_tokens = set(_tokenize(content))
         if not new_id or not new_tokens:
             return ""
         pool = []
@@ -121,7 +147,7 @@ def closest_save_neighbor_note(db, node, embedding) -> str:
         # the new text. Both lines need such a node, so the answer is the same, and tokenizing every node of a
         # large category was most of the cost: 0.66 s of 0.94 s for 4,966 nodes, where 4 cleared the floor.
         # A node with no stored vector is kept, since only the repeat line can name it.
-        cos_by_id = {}
+        cos_by_id: dict[str, float] = {}
         if embedding is not None and pool:
             vecs = db.get_knowledge_embeddings_by_ids([p["id"] for p in pool])
             near = []
@@ -135,38 +161,41 @@ def closest_save_neighbor_note(db, node, embedding) -> str:
                     cos_by_id[other["id"]] = cos
                     near.append(other)
             pool = near
-        candidates = []
-        duplicate_id, duplicate_overlap = "", 0.0
         for other in pool:
-            other_tokens = set(_tokenize(other.get("content", "")))
-            if not other_tokens:
-                continue
-            overlap = len(new_tokens & other_tokens) / len(new_tokens | other_tokens)
-            if overlap >= SAVE_DUPLICATE_OVERLAP:
-                if overlap > duplicate_overlap:
-                    duplicate_id, duplicate_overlap = other["id"], overlap
-                continue
-            if overlap >= 0.3:
-                continue
-            candidates.append(other)
-        if duplicate_id:
-            # Needs no vector: a save that repeats an earlier node's text is told so, whatever the embedding.
-            return (
-                f"Existing node {duplicate_id} already says this ({duplicate_overlap:.0%} keyword overlap); "
-                f"to change it, save with node_id='{duplicate_id}' instead of adding a copy."
-            )
-        if embedding is None:
-            return "Closest-node check skipped (no embedding)."
-        best_id, best_cos = "", -1.0
-        for other in candidates:
-            cos = cos_by_id.get(other["id"])
-            if cos is not None and cos > best_cos:
-                best_id, best_cos = other["id"], cos
-        if not best_id:
-            return ""
+            if _same_fact(content, other.get("content", "")):
+                # Needs no vector: a save that repeats an earlier node's words is told so, whatever the embedding.
+                return (
+                    f"Existing node {other['id']} already says this; "
+                    f"to change it, save with node_id='{other['id']}' instead of adding a copy."
+                )
+        best, best_score = None, -1.0
+        if embedding is not None:
+            for other in pool:
+                cos = cos_by_id.get(other["id"])
+                if cos is not None and cos > best_score:
+                    best, best_score = other, cos
+            if best is None:
+                return ""
+            how = f"cos {best_score:.2f}"
+        else:
+            for other in pool:
+                other_tokens = set(_tokenize(other.get("content", "")))
+                if not other_tokens:
+                    continue
+                shared = len(new_tokens & other_tokens) / len(new_tokens | other_tokens)
+                if shared >= SAVE_NEIGHBOR_WORDS_FLOOR and shared > best_score:
+                    best, best_score = other, shared
+            if best is None:
+                return (
+                    f"None of the earlier notes it was compared with (category '{category}') shares "
+                    f"{SAVE_NEIGHBOR_WORDS_FLOOR:.0%} of this note's words; without an embedding a rule changed in "
+                    f"other words is not found."
+                )
+            how = f"{best_score:.0%} shared words; no embedding"
         return (
-            f"Closest existing node: {best_id} (cos {best_cos:.2f}). If your note conflicts with it: "
-            f"recall_contradict(action='flag', old_node_id='{best_id}', claim='<what conflicts>')."
+            f"Closest existing node: {best['id']} ({how}) may conflict with this note; if it does: "
+            f"recall_contradict(action='flag', old_node_id='{best['id']}', claim='<what conflicts>'). "
+            f"It says: {_quoted_line(best.get('content', ''))}"
         )
     except Exception:  # noqa: BLE001 - best-effort: the save has already committed
         logging.getLogger("synapt.recall").debug("closest-node check failed", exc_info=True)

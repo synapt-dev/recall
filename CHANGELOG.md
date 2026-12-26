@@ -240,6 +240,17 @@ All notable changes to synapt are documented here.
   only the difference, and prints how many facts it brought in. A retracted or forgotten
   fact stays hidden. A damaged line in the file is left out and counted, and the other
   facts still come in.
+- **When a new save is close to an earlier note, the reply names that note, quotes its words
+  and says it may conflict; it says "already says this" only when the words are the same.** A
+  long rule with "does not run" for "runs" was called a copy, with the advice to save over the
+  old rule; with an embedding model, a rule with one number changed got no line at all. Now
+  any close note that is not the same words is named as one that may conflict, with the
+  `recall_contradict` call that flags it. Without a model it is the note that shares the most
+  words, if it shares 35% or more; otherwise the reply says that a rule changed in other
+  words is not found. Only notes of the same category, with a confidence of 0.4 or more, are
+  compared, as before. About one save in ten gets the line that way, and how many of those
+  truly conflict is not known. Rules saved before this are not looked at again: one that was
+  written over is gone after the next `synapt recall build`, and two that disagree both stay.
 - **A saved fact keeps its meaning-search vector when it is written again.** Each
   write used to replace the stored row, and with it the vector, so after a sync of
   knowledge, or a correction or merge that rewrites a fact, a search by meaning no longer
