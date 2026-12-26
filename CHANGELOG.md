@@ -4,6 +4,13 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+After the update, restart your agents: a recall from before it that is still running can
+lose a journal entry or a saved fact. If an earlier build said `ERROR` beside a transcript,
+or a Codex session lacks turns, run `synapt recall build --full` once. `synapt recall hidden`
+lists facts an earlier build hid although their words differ. If you ran `synapt recall
+redact` before, stop your agents and run the same
+command again with `--clean-file`.
+
 ### Fixed
 - **A proxy password no longer reaches recall's log, screen or answers when a model call, a model download or an
   index load fails.** With HTTPS_PROXY set to an address whose password holds a '#', '/' or '?', or a ':' where the
@@ -18,7 +25,8 @@ All notable changes to synapt are documented here.
   left out. Still open: enrichment, clustering and three other consolidation steps log whatever their model backend
   raised; a llama.cpp download error is now safe there, but another backend that puts an address into its errors would
   still reach those lines. sentence-transformers itself still logs a line holding the address ("Could not resolve the
-  revision of ...").
+  revision of ..."); and some commands and tool replies, `recall build` among
+  them, can still show the start of a damaged stored text when they stop on it or could not finish.
   **A store that already has this fault:** if your proxy setting holds such a password, an earlier run could have
   written the password, or the part of it before that sign, wherever a failed model call or index load was
   reported: the terminal where you ran recall; the log your MCP host keeps of the recall server's output;
@@ -39,7 +47,9 @@ All notable changes to synapt are documented here.
   nothing; the session start says it in one line and still starts. An add first copies the
   file beside itself as `reminders.json.damaged-<time>`, with its mode and never over an
   earlier copy, then saves the new reminder and says where the copy is; if no copy can be
-  made, the reminder is not saved. An entry that is not a reminder, or has a wrong kind of
+  made, the reminder is not saved. For scripts: when the file cannot be read, `--list` and
+  `--clear` now end with exit code 1, and so does an add that saved nothing; `--pending` and
+  the session start still end with 0. An entry that is not a reminder, or has a wrong kind of
   value in one of its fields, and a key this version does not know, now go back into the file
   as they were (they used to be dropped by the next save; an entry that was no object at all
   stopped every reminder command, and one with a count written as text stopped `--list` and
@@ -65,14 +75,19 @@ All notable changes to synapt are documented here.
   like it.** The step that skips near-duplicate results compared whole printed blocks,
   heading and date line included, so `recall_search` printed "feeds the cat two cups" and
   left out "feeds the cat three cups", with no line saying so; the newer value saved second
-  was the one hidden. Now two saved facts that differ in any word both print, and a fact
-  saved twice in the same words (the test the build merges by) and the same standing (the
-  same status and `valid_until`) prints once, with a line
+  was the one hidden. Now two saved facts that do not say the same words both print while
+  the answer still has room for facts, and a fact
+  saved twice in the same words (the test the build merges by, in its entry below) and the
+  same standing (the same status and `valid_until`) prints once, with a line
   `[Also saved as #<id> in the same words; not shown]`; with history asked for, a retracted
   fact and today's fact in the same words both print, each under its own heading. Pieces of talk are folded as before,
-  with the same thresholds. The cap on facts an answer goes from two to five by the kind of
-  question, and some kinds have none; a fact the old step would have skipped is printed beside
-  it without taking a place, so the facts that filled the cap before still fill it. Such a
+  with the same thresholds. In a store that reads as code, the cap on facts in an answer is
+  two to five by the kind of question asked (about time, an error, a decision and so on), and
+  some kinds have none; in a store of mixed talk the cap is at least five, and a store of
+  personal talk shows facts only for the kinds that have a cap. A fact the old step would
+  have skipped, met before the cap is full, is printed beside it without taking a place, so
+  the facts that filled the cap before still fill it; once the cap is full, a lower fact is
+  left out with no line, as before. Such a
   fact does spend tokens, so near the token limit a later result can fall out. Not covered: the check that warns
   of a contradiction between facts found together still looks only at pairs that share
   few words, so it says nothing for these pairs.
@@ -95,12 +110,14 @@ All notable changes to synapt are documented here.
   now looks no further than the workspace the worktree lies in, or the worktree itself, and
   with no store there uses the main folder's, as a worktree inside its main folder always
   did. `GRIPSPACE_ROOT`, `SYNAPT_RECALL_ROOT` and the saved root marker are read as before.
-  Entries written from such a worktree before stay where they are, in
-  `.synapt/recall/worktrees/<worktree folder name>/` in the store above, and recall run in
+  Transcripts and journal entries written from such a worktree before stay where they are, in
+  `.synapt/recall/worktrees/<worktree folder name>/` in the store above, and facts it saved
+  stay in that store's `knowledge.jsonl`; recall run in
   the worktree no longer sees them; nothing is moved or deleted. That folder is filed by
   name only, so in a shared folder it can as well hold the entries of another project's
   worktree of the same name. When a store above holds a folder of this worktree's name,
-  recall says so once on stderr, and says that the entries there are this worktree's only
+  recall says so on stderr, once in each process (each command, or a server once while it
+  runs), and says that the entries there are this worktree's only
   if recall was run here before.
 - **A server building vectors starts a second embedding helper only when free memory reads
   enough for it.** When a store needed vectors, the server started a helper of the build's
@@ -110,8 +127,9 @@ All notable changes to synapt are documented here.
   yet, as when the build starts with the store opening); else, or when the memory cannot be
   read, it builds with the search's helper, and a search may wait for the batch in flight.
   While it holds its own, it reads again every 15 seconds and gives it back, once, if memory
-  runs short, losing nothing it has built. The first search reply during such a build says
-  so in one line, with the memory figure. 2 GB is a chosen number, not a measured one;
+  runs short, losing nothing it has built. The first `recall_search` reply during
+  such a build says so in one line, with the free memory it read; on a Mac that reports memory
+  pressure the line says 0.0 GB, whatever is free. 2 GB is a chosen number, not a measured one;
   `RECALL_EMBED_SECOND_HELPER_MIN_MB` changes it, and `RECALL_EMBED_BUILD_NICE=0` still
   means always share. Memory is read from `/proc/meminfo` and the container's memory
   limit on Linux, `vm_stat` and the kernel's pressure level on a Mac, and
@@ -124,12 +142,10 @@ All notable changes to synapt are documented here.
   chunk to decide whether vectors need building. A store split into shards with
   `synapt recall split`, once a build has written it again, keeps each shard oldest first
   on disk, and that read walked it backwards, which with the disk cache empty is slow. It
-  now reads each shard in ranges in the order it lies on disk, for the same result. On
-  made-up split stores with the cache empty, 10,000 chunks (190 MB) went from 12.9 to 2.6
-  seconds and 30,000 chunks (567 MB) from 40.8 to 8.3 seconds. A store that was never
-  split, which is what the usual build makes, is read as before: about 22 seconds at
-  30,000 chunks (320 MB) with the cache empty, before and after. A much larger store was
-  not measured.
+  now reads each shard in ranges in the order it lies on disk, for the same result, and on
+  made-up split stores with the cache empty the first search came much sooner. A
+  store that was never split, which is what the usual build makes, is read as before. A much
+  larger store was not measured.
 - **A large transcript replaced by a new file under the same name is indexed as the new text
   alone.** When a file over the size limit is put in place of an older one, as a rename over
   it does, the first part of the new file replaces the older file's rows in the same write, and
@@ -152,26 +168,33 @@ All notable changes to synapt are documented here.
 - **Consolidate no longer drops a new fact, or hides a saved one, because the words of one
   stand inside the other.** "Deploy to staging in web-api v2.1" was dropped beside a saved
   "do not deploy to staging in web-api v2.1", and the saved fact gained sources and
-  confidence from its own opposite; "use tabs only in Makefiles" hid "use tabs". Now a new
-  fact is dropped, and the saved one credited, only when the two say the same words in the
-  same order; capitals, spaces and the end mark do not count. If two saved facts come close,
-  the one with the same words is the match. Every other close pair stays, both in search. So
-  a newer "never deploy ..." no longer takes the place of an older "deploy ...": both stay
-  until you retract one. A question and a statement in the same words are now one fact here,
+  confidence from its own opposite; "use tabs only in Makefiles" hid "use tabs". Now, when
+  the model that reads your journal offers a new fact, it is dropped, and the saved one
+  given its sources and more confidence, only when the two say the same words in the same
+  order, by the rule in the build's entry below. If two saved facts come close, the one with
+  the same words is the match. Every other close pair stays, both in search. So a newer
+  "never deploy ..." no longer takes the place of an older "deploy ...": both stay until you
+  retract one. When the model instead names a saved fact that the new one backs, that fact
+  is given the sources and confidence and the new words are not kept, as before, with no
+  look at the words. A question and a statement in the same words are now one fact here,
   as they already were in the clean-up at the end of the same run. With
   `SYNAPT_USE_EXTRACT` on (it is off unless you set it), such a kept pair goes to the
-  conflict check, one model call each; if the check finds a conflict, both leave search and
-  wait for your review. Your store is not gone back over: a fact dropped before this was
-  never written, one that was hidden stays hidden until consolidate meets its words again,
-  and credit given wrongly stays.
+  conflict check, one model call each, when both facts record the journal entry they came
+  from; a pair where either does not is kept with no call. If the check finds a conflict,
+  both leave search and wait for your review. Your store is not gone back over: a fact
+  dropped before this was never written, one that was hidden stays hidden until consolidate
+  meets its words again, and credit given wrongly stays. `synapt recall hidden` does not
+  list such a fact; to bring one back now, save it again by its id with
+  `recall_save(node_id="<id>", content="<the fact>", restore=true)`.
 - **Consolidate no longer writes a new fact over a saved one that has other words.** A fact's
   id comes from its first 300 characters, so a new fact that began like a long saved one took
   its id and replaced it, words and sources. A short fact you had corrected in place was
   written over too, when old notes said its first wording again. Now the new fact gets an id
   of its own, and the saved one stays as it was. Ids already in your store do not change. A
   fact already written over is not brought back: its old words are still a line in
-  `knowledge.jsonl`, but only until the next `synapt recall build`. `recall_save` and
-  `recall_correct` still make ids the old way.
+  `knowledge.jsonl`, but only until the next `synapt recall build` that finds new input
+  to read (one that says "Up to date" leaves the file as it is). `recall_correct` still makes
+  ids the old way; `recall_save` makes them from the whole text.
 - **A search keeps its answer when the source results cannot be counted.** When a search
   matched a memory file (such as a Claude Code `memory/` folder), it needed tiktoken and its
   o200k file to cut that part to size. Without tiktoken (a plain `pip install synapt`), or
@@ -187,7 +210,9 @@ All notable changes to synapt are documented here.
   special token such as `<|endoftext|>` no longer fails the search either. With a working
   counter nothing changes.
 - **A retraction or a correction that stops halfway no longer loses what you said.**
-  Both write `knowledge.jsonl` and the index, and they wrote the index first. If the
+  A retraction (`recall_save` with `retract=true`) and a correction made with
+  `recall_contradict(action="correct", ...)` both write `knowledge.jsonl` and the index, and
+  they wrote the index first. If the
   process stopped between the two (killed, out of memory), a
   retracted fact came back into search after the next sync, and a correction could
   leave the old fact superseded by a new fact that neither store held. Now the file is
@@ -196,7 +221,8 @@ All notable changes to synapt are documented here.
   old one is marked leaves both facts active; nothing is lost. When the index cannot
   be written (another process holds it, or the disk is full), the reply now says the
   change is in `knowledge.jsonl` and that search can show the old state until the
-  next sync, instead of saying the save failed.
+  next sync, instead of saying the save failed. A retracted fact that came back before this
+  update stays in search; retract it again with `recall_save(node_id="<id>", retract=true)`.
 - **Confirming a queued contradiction that stops halfway no longer drops the change.**
   The entry was marked confirmed before the correction was written, so a stop left the old
   fact standing and the entry never asked again. The new fact is written first now, with an id
@@ -209,6 +235,9 @@ All notable changes to synapt are documented here.
   through and the old fact stays, and confirming it instead changes nothing and says so.
   A confirmed claim that names no saved fact is now written to
   `knowledge.jsonl` too, so it is no longer lost when the index is lost and built again.
+  An entry that a stop before this update left confirmed with the old fact standing is not
+  asked again; make the change by hand with
+  `recall_contradict(action="correct", old_node_id="<id>", new_content="<the new fact>")`.
 - **Answering a contested pair that stops halfway no longer leaves a fact the person took down
   standing, or one they kept hidden.** The answer now goes to `knowledge.jsonl` before the index,
   the fact that stays before the one taken down, and answering again after a stop, the same way
@@ -219,8 +248,9 @@ All notable changes to synapt are documented here.
   stops there, and the saved facts stay as they were.
 - **The catch-up a session start sets off reads each waiting transcript once, not once
   for each transcript folder.** On a project with several folders it ran far longer than
-  needed: each folder's journal run read every session not yet in the journal again, so
-  with four folders such a session was read whole four times at every start. Now every
+  needed: each folder's journal run read again every session that had given no journal
+  entry, since there was nothing in it worth one, so with four folders such a session was
+  read whole four times at every start. Now every
   folder is copied first and the journal runs once over all of them.
 - **On Windows with Python 3.13, the journal leaves other projects' files out again.** The
   journal lists the files a session changed and skips those outside the project. From
@@ -235,8 +265,9 @@ All notable changes to synapt are documented here.
   "off", or "use X" and "do not use X" counted as one fact, and one of each pair left
   search without a word. Now a fact is hidden by itself only when both say the same words
   in the same order; case, the marks . , ; : ! ? at the end of a word, quote marks (but
-  not the ' and " of 5' and 5") and a small-letter "the", "a" or "an" do not count. The two measures only find look-alikes:
-  the build lists them and leaves both in search, so near-doubles stay until somebody
+  not the ' and " of 5' and 5") and a small-letter "the", "a" or "an" do not count. Close
+  keywords or a close meaning now only find look-alikes: the build says how many pairs it
+  found, shows the first five and leaves both in search, so near-doubles stay until somebody
   merges them. To find facts an earlier build hid this way, run
   `synapt recall hidden`; `synapt recall hidden --restore <id>` brings one back. The build
   says in one line when there are any. The clean-up at the end of `synapt recall
@@ -265,8 +296,10 @@ All notable changes to synapt are documented here.
   History already lost this way does not come back.
 - **A store SQLite could not check is no longer moved aside as damaged.** When the check of a
   full-text table said "unable to validate ...: database is locked" (or out of memory), as a row
-  or as an error, a load took the whole store for damaged and moved it aside. Now only a reason
-  that names damage (malformed, corrupt) counts; a store that could not be checked stays where it is.
+  or as an error, a load took the whole store for damaged and moved it aside. Now an "unable
+  to validate" answer counts as damage only when its reason names damage (malformed, corrupt);
+  a store that could not be checked stays where it is. This is for the "unable to validate"
+  answer only.
 - **A running assistant sees an import right away.** After `synapt recall import`, an
   assistant that was already running kept searching the old index for up to five minutes,
   so it could miss what was just imported, and a contradiction flagged in that time was
@@ -275,19 +308,6 @@ All notable changes to synapt are documented here.
   that only grew still waits as before, and so does one whose file is only gone for a
   moment while an import puts the new one in place. Restarting your agent after an import is still the
   surest way, and an assistant from before this update still needs it.
-- **A damaged pack index line beside a session cut short now has a way on.** When the
-  transcript pack index had a damaged line and the pack held a session that was cut short,
-  `synapt recall pack`, `--verify`, `push` and `fetch` sent you to `synapt recall pack repair`,
-  and the repair stopped too, since the line may be that session's row; nothing could be
-  done. The stop is still the default, and its message now names the step that goes on, as
-  a line to copy: `synapt recall pack repair --drop-damaged --write`, with the remote and
-  `--index` you gave. Without `--write`, `--drop-damaged` changes nothing and says how many
-  lines it would drop and which bytes of the pack they may be the rows of. With `--write`
-  it sets the old index aside under a new name it prints, never deleted, drops the lines
-  and says the same again with where the old index lies. A packed session with no name
-  still stops the run, and the message says that is what is left. Afterwards a seal packs
-  again, once, a session whose loose transcript is still there and whose row was dropped.
-  On Windows, where `--write` is refused, the stop names no step.
 - **`synapt recall pack repair` mends a damaged transcript pack index.** Without `--write` it
   only reads and reports. With `--write` it holds the index lock for the whole run, sets
   the old index aside under a new name it prints, and renames a new index over it. A lost
@@ -298,7 +318,16 @@ All notable changes to synapt are documented here.
   The repair reads the whole pack, going on past a session that was cut short, so a row
   after it is made again too; a missing or empty pack index is said, and `--write` makes
   every row again. A damaged line beside a session cut short stops the run with nothing
-  changed, and a refused run leaves no new file in the folder. A seal running beside a
+  changed by default, since the line may be that session's row, and the message names the
+  step that goes on, as a line to copy: `synapt recall pack repair --drop-damaged --write`,
+  with the remote and `--index` you gave. Without `--write`, `--drop-damaged` changes nothing
+  and says how many lines it would drop and which bytes of the pack they may be the rows of.
+  With `--write` it sets the old index aside under a new name it prints, never deleted, drops
+  the lines and says the same again with where the old index lies. A packed session with no
+  name still stops the run, and the message says that is what is left. Afterwards
+  `synapt recall pack` packs again, once, a session whose loose transcript is still there and
+  whose row was dropped. On Windows `--write` is refused, so a stop there names no step. A
+  refused run leaves no new file in the folder. A seal running beside a
   repair leaves one row for its session. When a whole row has no whole session of its
   sha256 at its place in the pack (the pack cut before or inside it, missing, empty, or
   bytes that hash to another sha256, or a raw or compressed length that is not the one
@@ -307,9 +336,11 @@ All notable changes to synapt are documented here.
   `gunzip -c` line that never writes over a file, for a session name a file can have) or
   which folders and remote were looked at, names a loose file of
   that session's name with another sha256 and whether its start holds the session, and
-  exits 1. `synapt recall pack --verify` says such a session in one line,
-  `UNREADABLE`, checks the rest and exits 1; `synapt recall pack fetch` refuses a damaged
-  segment in its own words where it stopped with a traceback. On Python 3.10 and 3.11
+  exits 1. `synapt recall pack --verify` says such a session in one line (`UNREADABLE` when
+  its bytes are cut short or damaged, `SHA_MISMATCH` or `LENGTH_MISMATCH` when they read
+  but are not the session of that row), checks the rest and exits 1;
+  `synapt recall pack fetch` refuses a damaged segment in its own words where it stopped
+  with a traceback. On Python 3.10 and 3.11
   every pack verb now takes its options before, after or between its words: an option
   before the remote, as in `synapt recall pack repair --write REMOTE`, left the remote
   "unrecognized", and the same held for `synapt recall pack push` and `synapt recall pack fetch`.
@@ -320,8 +351,9 @@ All notable changes to synapt are documented here.
   that names the line and the file and points to `synapt recall pack repair`, and exit with
   code 1. Nothing in the pack folder is changed.
 - **Tidying the journal no longer deletes a line it cannot read, and such a line no longer
-  stops reading the journal.** At every session start recall tidies `journal.jsonl`,
-  removing copies and sorting by time. A line it could not read (cut short, not JSON, JSON
+  stops reading the journal.** At every session start recall tidies `journal.jsonl`: when it
+  finds copies, it removes them and sorts the rest by time.
+  A line it could not read (cut short, not JSON, JSON
   but no entry, or missing its time) was left out of the tidied file, so it was gone for
   good. A line that was no UTF-8, JSON that was a list or a number, or an entry whose time
   was not text, a text holding half of an emoji alone (recall writes one, as `\ud83d`,
@@ -359,7 +391,8 @@ All notable changes to synapt are documented here.
   journal, so a stop leaves the old journal or the new one, never half. An entry written
   while a compaction was running is kept too, and a journal that is a link stays a link.
   An import that merges a journal now waits for a running compaction as well. On Windows
-  the journal is still rewritten in place, so a stop there can still cut it short.
+  the journal is still rewritten in place, so a stop there can still cut it short. What a
+  stop cut off before this update does not come back.
   Restart your agent after the update: a recall from before it that is still running
   can write an entry to the old journal while a new one compacts, and that entry is lost.
 - **A save written after a cut last line is no longer lost.** recall keeps saved facts,
@@ -419,13 +452,15 @@ All notable changes to synapt are documented here.
   `knowledge.jsonl` that was not UTF-8 made every save, list, update, compact and merge
   import fail; a line that was not a fact was deleted the next time the file was
   compacted or merged. Now such a line is passed over, recall warns once how many lines
-  it could not read, and every rewrite of the file keeps them as they were. Importing the
-  same archive twice adds its unreadable lines once.
+  it could not read, and a compact or a merge that rewrites the file keeps them as they were.
+  Importing the same archive twice adds its unreadable lines once. `synapt recall redact`
+  still stops with a Python error when the file holds a line that is not UTF-8.
 - **A fact saved while the saved facts are tidied is no longer lost.** Compact, the dedup
   pass and a merge import rewrote `knowledge.jsonl` under a lock on another file, so a
   save that landed between their read and their replace was dropped without a word. Now
   each holds the lock a save takes, on the file itself, from its read to its replace, and
-  a save that waited writes to the new file.
+  a save that waited writes to the new file. Restart your agent after the update: a recall
+  from before it that is still running can still lose a save this way.
 - **A line cut inside a letter no longer hides every correction.** Corrections and messages
   from another workspace are saved with their letters as written; a save cut short inside a
   letter of more than one byte made the whole file unreadable, new saves too. Now that line
@@ -441,13 +476,15 @@ All notable changes to synapt are documented here.
   and says it may conflict; it says "already says this" only when the words are the same.** A
   long rule with "does not run" for "runs" was called a copy, with the advice to save over the
   old rule; with an embedding model, a rule with one number changed got no line at all. Now
-  any close note that is not the same words is named as one that may conflict, with the
-  `recall_contradict` call that flags it. Without a model it is the note that shares the most
+  the closest note that is not the same words is named as one that may conflict, with the
+  `recall_contradict` call that flags it; one note at most is named. With a model it is the
+  note closest in meaning, if it is close enough, and otherwise nothing is said. Without a
+  model it is the note that shares the most
   words, if it shares 35% or more; otherwise the reply says that a rule changed in other
   words is not found. Only notes of the same category, with a confidence of 0.4 or more, are
-  compared, as before. About one save in ten gets the line that way, and how many of those
-  truly conflict is not known. Rules saved before this are not looked at again: one that was
-  written over is gone after the next `synapt recall build`, and two that disagree both stay.
+  compared, as before. How many of the notes named truly conflict is not known. Rules saved
+  before this are not looked at again: one that was written over is gone after the next
+  `synapt recall build` that finds new input to read, and two that disagree both stay.
 - **A saved fact keeps its meaning-search vector when it is written again.** Each
   write used to replace the stored row, and with it the vector, so after a sync of
   knowledge, or a correction or merge that rewrites a fact, a search by meaning no longer
@@ -462,10 +499,14 @@ All notable changes to synapt are documented here.
   called it corrupt, moved it aside and started with an empty index. The two files are now
   read together before anything is moved. If you have files named `recall.db.corrupt-*`
   from an earlier version, keep them: they can be a whole store.
-- Anthropic memory tool: in a later session, `delete`, `rename`, `str_replace`
-  and `insert` change the record the file was listed from. They used to leave
-  the earlier text in recall. An edit keeps the category, tags and confidence of
-  a fact that was saved another way.
+- Anthropic memory tool: in a later session, `delete`, `str_replace` and `insert`
+  change the record the file was listed from. They used to leave the earlier text
+  in recall. `rename` writes nothing to recall: the next session lists the file
+  under a name made from its words again. An edit keeps the category, tags and
+  confidence of a fact that was saved another way. What was cleared with an
+  earlier release, or deleted or edited in a later session than the one that
+  wrote it, is still listed after the update; delete the old text again, which
+  now hides it.
 - Anthropic memory tool: `create` at a path used before is saved as a file of its
   own. At the path of a deleted or renamed file the new text was lost when the
   session ended; at a path from an earlier session it replaced the earlier text.
@@ -511,15 +552,19 @@ All notable changes to synapt are documented here.
   fills only what yours leaves empty.
 - A saved fact that is in the archive's file of facts but not in its index comes along in a merge.
 - **`synapt recall redact` can take the old bytes out of the index file.** It took a value
-  out of every row and out of the word index and answered that nothing was left, while the
+  out of the rows of the fact named by `--id`, out of the queue of contradictions and out of
+  the word index, and answered that nothing was left, while the
   file itself could still hold it, for example in small letters. With `--clean-file` it then
   rewrites the file and says whether the value is still in it. Stop your agents first: the
-  step gives up when another program uses the index, needs free space of a little more
-  than twice the file, and can take minutes on a large store. Without the flag the
-  command now says that old bytes can stay. It also names what it does not touch:
-  journals, saved transcripts, channel messages, compaction summaries, reminders, past
-  searches in `access.db`, shards, the `recall.db` that `synapt recall split` keeps (it
-  says not to delete that file when recall still reads your transcripts from it), a folder
+  step gives up when another program uses the index, needs free space of two and a quarter
+  times the file and 32 MiB more (split between two disks when SQLite's temporary folder is
+  on another), and writes the whole file twice. Without the flag the
+  command now says that old bytes can stay. If you ran `synapt recall redact` before, run
+  the same command again with `--clean-file` added. It also names what it does not touch:
+  the transcript text in the index, journals, saved transcripts, channel messages,
+  compaction summaries, reminders, past searches in `access.db`, shards, the `recall.db`
+  that `synapt recall split` keeps (it says not to delete that file when recall still reads
+  your transcripts from it), a folder
   left by a split that was stopped, any earlier store or index kept from an import, and
   any store that a load set aside as damaged.
 - `synapt recall redact` says so when another program holds the index, where it ended in a
