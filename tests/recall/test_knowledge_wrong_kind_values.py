@@ -584,6 +584,123 @@ def test_a_bad_line_with_no_number_for_its_revision_hides_the_fact_through_a_mer
     assert not _shown_by_search(monkeypatch, store, "laterwords")
 
 
+# --- a fact taken back while a bad line leaves it out ---------------------------------------------------------------
+
+def _take_back(verb):
+    from synapt.recall import server
+
+    if verb == "retract":
+        return server.recall_save(node_id=TID, retract=True), "retracted"
+    return server.recall_contradict(action="forget", old_node_id=TID), "archived"
+
+
+def _bad_after_a_save(bad, first=None):
+    """The fact saved to file and index, then *bad* written after it by another program."""
+    kn = K._knowledge_path()
+    K.save_knowledge_node(K.KnowledgeNode.from_dict(first or target()), kn, project_index_dir())
+    with open(kn, "ab") as f:
+        f.write(line(bad) + b"\n")
+    return kn
+
+
+def _status(kn):
+    return {n.id: n.status for n in K.read_nodes(kn)}.get(TID)
+
+
+TAKEN_BACK = {
+    "confidence-a-word": target(confidence="high", revision=5),
+    "sources-hold-a-number": target(source_sessions=["s1", 7], revision=5),
+    "content-null": target(content=None, revision=5),
+    "status-a-list": target(status=["a"], revision=5),
+}
+
+
+@pytest.mark.parametrize("bad", TAKEN_BACK.values(), ids=TAKEN_BACK.keys())
+@pytest.mark.parametrize("verb", ["retract", "forget"])
+def test_a_fact_taken_back_stays_so_when_the_bad_line_is_put_right(root, monkeypatch, verb, bad):
+    """The answer said it is gone. In the index alone, that would last until the line is mended and read again."""
+    from synapt.recall.consolidate import _sync_knowledge_to_db
+
+    monkeypatch.setenv("SYNAPT_NO_EMBED", "1")
+    kn = _bad_after_a_save(bad)
+    before = lines_of(kn)[:2]
+    said, status = _take_back(verb)
+    assert not said.startswith("Error") and "no number" not in said, said
+    assert _status(kn) == status
+    assert lines_of(kn)[:2] == before
+    kn.write_bytes(kn.read_bytes().replace(line(bad), line(target(revision=5))))
+    assert _status(kn) == status
+    _sync_knowledge_to_db(None, kn)
+    assert _index_rows(root)[TID]["status"] == status
+
+
+@pytest.mark.parametrize("way", ["into", "from"])
+@pytest.mark.parametrize("verb", ["retract", "forget"])
+def test_a_merge_carries_a_fact_taken_back_after_the_bad_line(root, tmp_path, monkeypatch, verb, way):
+    monkeypatch.setenv("SYNAPT_NO_EMBED", "1")
+    _bad_after_a_save(TAKEN_BACK["confidence-a-word"])
+    _, status = _take_back(verb)
+    store = _merge(root, tmp_path, way)
+    assert _status(K._knowledge_path(store)) == status
+    assert _index_rows(store)[TID]["status"] == status
+
+
+@pytest.mark.parametrize("verb", ["retract", "forget"])
+def test_a_fact_whose_own_save_wrote_the_bad_line_is_taken_back_with_its_words(root, monkeypatch, verb):
+    """An older release saved a number among the sources, so the index row holds it too. It is not written again."""
+    monkeypatch.setenv("SYNAPT_NO_EMBED", "1")
+    kn = K._knowledge_path()
+    K.save_knowledge_node(
+        K.KnowledgeNode.from_dict(target(source_sessions=["s1", 7])), kn, project_index_dir())
+    assert _status(kn) is None
+    _, status = _take_back(verb)
+    [node] = [n for n in K.read_nodes(kn) if n.id == TID]
+    assert (node.status, node.source_sessions, node.content) == (status, ["s1"], target()["content"])
+
+
+@pytest.mark.parametrize("verb", ["retract", "forget"])
+def test_a_line_with_no_number_for_its_revision_is_named_in_the_answer(root, monkeypatch, verb):
+    """Such a line hides whatever is written after it, so the answer says what to do when it is put right."""
+    monkeypatch.setenv("SYNAPT_NO_EMBED", "1")
+    kn = _bad_after_a_save(target(revision="high"))
+    said, status = _take_back(verb)
+    assert "no number" in said and f"status to {status}" in said, said
+    assert _status(kn) is None
+    assert json.loads(lines_of(kn)[2])["status"] == status
+
+
+@pytest.mark.parametrize("verb", ["retract", "forget"])
+def test_control_a_fact_no_bad_line_names_is_taken_back_as_before(root, monkeypatch, verb):
+    """With a good line: one line more. With no line in the file at all: the index alone, and no file is made."""
+    monkeypatch.setenv("SYNAPT_NO_EMBED", "1")
+    kn = _bad_after_a_save(target(revision=5))
+    said, status = _take_back(verb)
+    assert "no number" not in said, said
+    assert [json.loads(x)["revision"] for x in lines_of(kn) if x] == [0, 5, 6]
+    assert _status(kn) == status
+    kn.unlink()
+    _take_back(verb)
+    assert not kn.exists()
+    assert _index_rows(root)[TID]["status"] == status
+
+
+def test_the_answer_says_so_when_the_index_cannot_be_written(root, monkeypatch):
+    import sqlite3
+
+    from synapt.recall.storage import RecallDB
+
+    monkeypatch.setenv("SYNAPT_NO_EMBED", "1")
+    kn = _bad_after_a_save(TAKEN_BACK["confidence-a-word"])
+
+    def fails(self, node):
+        raise sqlite3.OperationalError("disk is full")
+
+    monkeypatch.setattr(RecallDB, "upsert_knowledge_node", fails)
+    said, status = _take_back("retract")
+    assert "retracted in knowledge.jsonl" in said and "disk is full" in said, said
+    assert _status(kn) == status
+
+
 # --- the caller's own settings, and a file with no bad line ---------------------------------------------------------
 
 def test_with_the_callers_default_settings(root):

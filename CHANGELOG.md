@@ -254,6 +254,12 @@ All notable changes to synapt are documented here.
   Before, a refusal that ends "Nothing was saved" was counted as synced: a memory file over
   the length limit was reported as synced and was not in the store. The next sync names
   such a file; it is stored once it is short enough.
+- **A fact taken back while a damaged line hides it stays taken back.** When the newest line
+  of a fact holds the wrong kind of value, `recall_save` with `retract` and
+  `recall_contradict` with `forget` also write the retracted or archived fact into
+  `knowledge.jsonl`, after the damaged line. In the index alone it would have been active
+  again once that line was put right. If the damaged line's own revision is no number, the
+  answer says so and names the status to give the line when you put it right.
 - **One damaged line in the saved facts no longer stops saving.** A line of
   `knowledge.jsonl` that was not UTF-8 made every save, list, update, compact and merge
   import fail; a line that was not a fact was deleted the next time the file was

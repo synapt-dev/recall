@@ -3241,12 +3241,15 @@ def recall_contradict(
             node = index._db.get_knowledge_node(old_node_id)
             if not node:
                 return f"Knowledge node '{old_node_id}' not found."
-            from synapt.recall.knowledge import update_node, _knowledge_path
-            update_node(old_node_id, {"status": "archived"}, _knowledge_path())
+            from synapt.recall.knowledge import _knowledge_path
+            _mark_in_file(node, {"status": "archived"}, _knowledge_path())
             # Same status in the knowledge DB (index.db when sharded, recall.db when monolithic):
             # search and quick read it there, so a jsonl-only archive left the node still being served.
             index._db.upsert_knowledge_node({**node, "status": "archived"})
-            return f"Forgotten: node '{old_node_id}' archived. Content was: {scrub_text(node['content'])[:100]}"
+            return (
+                f"Forgotten: node '{old_node_id}' archived. Content was: {scrub_text(node['content'])[:100]}"
+                f"{_still_hidden_note(old_node_id, _knowledge_path(), 'archived')}"
+            )
 
         if action == "correct":
             if not old_node_id:
@@ -4210,6 +4213,35 @@ def _stored_list(value) -> list[str]:
     return [v for v in value if v and isinstance(v, str)] if isinstance(value, list) else []
 
 
+def _mark_in_file(row: dict, updates: dict, path: Path) -> bool:
+    """Write *updates* for the fact of the index row *row* to the facts file. True when the file has a line of them.
+
+    ``update_node`` does not find a fact that a line of the wrong kind leaves out. The state would then be in the index
+    alone, and the fact would be back once that line is put right. The row is written whole for it, at a higher
+    revision than the bad line. A fact the file has no line of stays in the index alone, as before.
+    """
+    from synapt.recall.knowledge import KnowledgeNode, _max_revision_for_id, append_node, update_node
+
+    if update_node(row["id"], updates, path):
+        return True
+    if _max_revision_for_id(row["id"], path) is None:
+        return False
+    lists = {name: _stored_list(row.get(name)) for name in ("tags", "source_sessions", "source_turns")}
+    now = datetime.now(timezone.utc).isoformat()
+    append_node(KnowledgeNode.from_dict({**row, **lists, "updated_at": now, **updates}), path)
+    return True
+
+
+def _still_hidden_note(node_id: str, path: Path, status: str) -> str:
+    """What to say when a bad line whose revision is no number goes on hiding the fact, or ""."""
+    from synapt.recall.knowledge import left_out
+
+    if not path.exists() or left_out(path).get(node_id) != math.inf:
+        return ""
+    return (f" A line of it in {path.name} holds a revision that is no number: if you put that line right by hand, "
+            f"set its status to {status} too, or it can show the fact again.")
+
+
 @_memory_op_tap("mem_write")
 def recall_save(
     content: str = "",
@@ -4317,8 +4349,8 @@ def recall_save(
                 # FILE FIRST. The sync copies knowledge.jsonl over the index, so a
                 # process stopped between the two writes must leave the file ahead:
                 # index first meant the next sync made the fact active again.
-                from synapt.recall.knowledge import update_node, _knowledge_path
-                in_file = update_node(node_id, updates, _knowledge_path())
+                from synapt.recall.knowledge import _knowledge_path
+                in_file = _mark_in_file(existing, updates, _knowledge_path())
                 try:
                     db.upsert_knowledge_node(existing)
                 except sqlite3.Error as exc:
@@ -4332,7 +4364,10 @@ def recall_save(
                     )
                 # db.close() handled by finally below
                 _invalidate_cache()
-                return f"Knowledge node retracted: {node_id}. Hidden from search, preserved for audit."
+                return (
+                    f"Knowledge node retracted: {node_id}. Hidden from search, preserved for audit."
+                    f"{_still_hidden_note(node_id, _knowledge_path(), 'retracted')}"
+                )
 
             # --- Create/update path ---
             from synapt.recall.scrub import scrub_text, scrub_to_save
