@@ -7,6 +7,7 @@ from pathlib import Path
 
 from synapt.recall.reminders import (
     Reminder,
+    RemindersUnreadable,
     add_reminder,
     clear_reminder,
     format_for_session_start,
@@ -54,8 +55,11 @@ class TestReminderStorage(unittest.TestCase):
         self.assertTrue(loaded[1].sticky)
 
     def test_load_corrupt_file(self):
+        # Read as empty, the next save would write over it.
         self.path.write_text("not json")
-        self.assertEqual(load_reminders(self.path), [])
+        with self.assertRaises(RemindersUnreadable):
+            load_reminders(self.path)
+        self.assertEqual(self.path.read_text(), "not json")
 
     def test_save_creates_parent_dirs(self):
         nested = Path(self.tmpdir) / "a" / "b" / "reminders.json"
@@ -203,7 +207,8 @@ class TestLoadRobustness(unittest.TestCase):
 
     def test_non_list_json(self):
         self.path.write_text('{"not": "a list"}')
-        self.assertEqual(load_reminders(self.path), [])
+        with self.assertRaises(RemindersUnreadable):
+            load_reminders(self.path)
 
 
 class TestReminderFormatting(unittest.TestCase):

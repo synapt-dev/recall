@@ -217,6 +217,17 @@ def test_the_closing_text_names_each_store_set_aside_as_damaged(store):
     assert all(p.read_bytes() == b"not a database, " + VALUE.encode() for p in kept)
 
 
+def test_the_closing_text_names_each_reminders_file_kept_as_unreadable(store):
+    assert "reminders file that could not be read" not in store.run().stdout
+    kept = [store.root / f"reminders.json.damaged-20261225T010203Z{end}" for end in ("", "-2")]
+    for p in kept:
+        p.write_bytes(b'[{"text": "' + VALUE.encode() + b'"')
+    run = store.run()
+    lines = [x for x in run.stdout.splitlines() if "reminders file that could not be read" in x]
+    assert len(lines) == len(kept) and all(any(f"{p}," in x for x in lines) for p in kept)
+    assert all(p.read_bytes() == b'[{"text": "' + VALUE.encode() + b'"' for p in kept)
+
+
 def _split(store):
     """Split the store with the real function; from here the live file is index.db."""
     split_monolithic_db(store.idx, threshold=10)

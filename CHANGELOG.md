@@ -5,6 +5,24 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **A reminders file that cannot be read is no longer taken as empty and saved over.** When
+  `reminders.json` was not JSON (an editor dropped a bracket), was JSON but not a list, or
+  held a byte that is not UTF-8, `remind --list` said "No reminders." and the next
+  `remind <text>` wrote a list of one over it, with no word. Now a read (`--list`,
+  `--pending`, the session start, `recall_remind`) says the file cannot be read and changes
+  nothing; the session start says it in one line and still starts. An add first copies the
+  file beside itself as `reminders.json.damaged-<time>`, with its mode and never over an
+  earlier copy, then saves the new reminder and says where the copy is; if no copy can be
+  made, the reminder is not saved. An entry that is not a reminder, or has a wrong kind of
+  value in one of its fields, and a key this version does not know, now go back into the file
+  as they were (they used to be dropped by the next save; an entry that was no object at all
+  stopped every reminder command, and one with a count written as text stopped `--list` and
+  `--pending` and hid every reminder from the session start); `--list` says how many there
+  are. `import --merge` keeps an unreadable reminders file the same way,
+  and names an archive's reminders file it cannot read instead of passing over it (one that
+  was not UTF-8 failed the import). `--clear <id>` with an id nobody has says so and how many
+  stand, and writes nothing. `recall redact` names the kept copies. A file that was already
+  written over before this change cannot be brought back.
 - **A proxy password no longer reaches recall's log when the embedding model cannot load.**
   With HTTPS_PROXY set to an address such as `http://user:pass#word@proxy.example:8080` (a
   '#', '/' or '?' in the password, a bad port, or a ':' where the '@' belongs), the model

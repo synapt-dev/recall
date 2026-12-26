@@ -2976,6 +2976,9 @@ def cmd_redact(args: argparse.Namespace) -> None:
     for kept in sorted(p for p in index_dir.glob("*.corrupt-*") if p.is_file()):
         print(f"redact: also not touched: {kept}, set aside by an earlier load as damaged. It can still hold the value, "
               "and facts that are nowhere else. Delete it when you no longer need them.")
+    for kept in sorted(p for p in store.glob("reminders.json.damaged-*") if p.is_file()):
+        print(f"redact: also not touched: {kept}, a reminders file that could not be read, kept as it was. It can "
+              "still hold the value. Delete it when you no longer need it.")
     file_clean = True
     if db.exists() and not args.clean_file:
         print("redact: old bytes of the value can still be in the index file. To clear them, stop your agents and "
@@ -4117,39 +4120,51 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
 def cmd_remind(args: argparse.Namespace) -> None:
     """Manage session reminders."""
     from synapt.recall.reminders import (
+        RemindersUnreadable,
         add_reminder,
-        clear_reminder,
-        load_reminders,
+        clear_and_say,
+        read_reminders,
         pop_pending,
         format_for_session_start,
+        said_for_failure,
+        unread_sentence,
     )
 
     if args.pending:
-        pending = pop_pending()  # Single load-save cycle
+        try:
+            pending = pop_pending()  # Single load-save cycle
+        except (RemindersUnreadable, OSError) as exc:
+            print(f"Reminders: {said_for_failure(exc)}")  # one line, exit 0: a hook runs this
+            return
         if not pending:
             return  # Silent — no reminders (hook context)
         print(format_for_session_start(pending))
         return
 
     if args.list:
-        reminders = load_reminders()
-        if not reminders:
+        try:
+            got = read_reminders()
+        except (RemindersUnreadable, OSError) as exc:
+            print(f"Reminders: {said_for_failure(exc)}", file=sys.stderr)
+            sys.exit(1)
+        if not got.reminders:
             print("No reminders.")
-            return
-        for r in reminders:
+        for r in got.reminders:
             sticky = " [sticky]" if r.sticky else ""
             shown = f" (shown {r.shown_count}x)" if r.shown_count > 0 else ""
             print(f"  {r.id}  {r.text}{sticky}{shown}")
+        if got.unread:
+            print(unread_sentence(len(got.unread)))
         return
 
     if args.clear is not None:
         # --clear with optional ID (empty string means clear all)
         rid = args.clear if args.clear else None
-        count = clear_reminder(rid)
-        if count:
-            print(f"Cleared {count} reminder(s).")
-        else:
-            print("No reminders to clear.")
+        try:
+            print(clear_and_say(rid))
+        except (RemindersUnreadable, OSError) as exc:
+            print(f"Reminders: {said_for_failure(exc)}", file=sys.stderr)
+            sys.exit(1)
         return
 
     # Default: add a reminder
@@ -4157,9 +4172,16 @@ def cmd_remind(args: argparse.Namespace) -> None:
         print("Usage: synapt recall remind \"text to remember\"", file=sys.stderr)
         sys.exit(1)
 
-    reminder = add_reminder(args.text, sticky=args.sticky)
+    said: list[str] = []
+    try:
+        reminder = add_reminder(args.text, sticky=args.sticky, said=said)
+    except (RemindersUnreadable, OSError) as exc:
+        print(f"Reminder not added: {said_for_failure(exc)}", file=sys.stderr)
+        sys.exit(1)
     sticky_label = " (sticky)" if args.sticky else ""
     print(f"Added reminder{sticky_label}: {reminder.text} (id: {reminder.id})")
+    for line in said:
+        print(line)
     if reminder.text != args.text:
         from synapt.recall.scrub import TAKEN_OUT
 
@@ -4956,8 +4978,14 @@ def generate_startup_context(
 
     # 7. Pending reminders
     try:
-        from synapt.recall.reminders import pop_pending, format_for_session_start as fmt_reminders
-        pending = pop_pending()
+        from synapt.recall.reminders import (
+            RemindersUnreadable, pop_pending, said_for_failure, format_for_session_start as fmt_reminders,
+        )
+        try:
+            pending = pop_pending()
+        except (RemindersUnreadable, OSError) as exc:
+            pending = []
+            lines.append(f"Reminders: {said_for_failure(exc)}")
         if pending:
             lines.append(fmt_reminders(pending))
     except Exception:
