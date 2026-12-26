@@ -62,7 +62,7 @@ def test_a_failed_load_is_remembered_within_the_bound(monkeypatch, clock):
     loads: list = []
     _raising_model(monkeypatch, loads)
     p = emb.LocalEmbeddings(device="cpu")
-    with pytest.raises(OSError):
+    with pytest.raises(emb.EmbeddingUnavailable):
         p.embed(["a"])
     with pytest.raises(emb.EmbeddingUnavailable):
         p.embed(["a"])
@@ -73,7 +73,7 @@ def test_dim_and_embed_share_the_memory(monkeypatch, clock):
     loads: list = []
     _raising_model(monkeypatch, loads)
     p = emb.LocalEmbeddings(device="cpu")
-    with pytest.raises(OSError):
+    with pytest.raises(emb.EmbeddingUnavailable):
         p.dim
     clock.now += 10
     with pytest.raises(emb.EmbeddingUnavailable):
@@ -85,10 +85,10 @@ def test_the_memory_ends_with_the_bound(monkeypatch, clock):
     loads: list = []
     _raising_model(monkeypatch, loads)
     p = emb.LocalEmbeddings(device="cpu")
-    with pytest.raises(OSError):
+    with pytest.raises(emb.EmbeddingUnavailable):
         p.embed(["a"])
     clock.now += 601
-    with pytest.raises(OSError):
+    with pytest.raises(emb.EmbeddingUnavailable):
         p.embed(["a"])
     assert len(loads) == 2
 
@@ -98,13 +98,13 @@ def test_the_bound_is_read_from_the_environment(monkeypatch, clock):
     loads: list = []
     _raising_model(monkeypatch, loads)
     p = emb.LocalEmbeddings(device="cpu")
-    with pytest.raises(OSError):
+    with pytest.raises(emb.EmbeddingUnavailable):
         p.embed(["a"])
     clock.now += 29
     with pytest.raises(emb.EmbeddingUnavailable):
         p.embed(["a"])
     clock.now += 2
-    with pytest.raises(OSError):
+    with pytest.raises(emb.EmbeddingUnavailable):
         p.embed(["a"])
     assert len(loads) == 2
 
@@ -120,7 +120,7 @@ def test_a_success_after_the_bound_clears_the_memory(monkeypatch, clock):
     loads: list = []
     _raising_model(monkeypatch, loads, fail_times=1)
     p = emb.LocalEmbeddings(device="cpu")
-    with pytest.raises(OSError):
+    with pytest.raises(emb.EmbeddingUnavailable):
         p.embed(["a"])
     clock.now += 601
     assert len(p.embed(["a"])) == 1
@@ -132,7 +132,7 @@ def test_one_warning_per_failure_not_per_call(monkeypatch, clock, caplog):
     _raising_model(monkeypatch, loads)
     p = emb.LocalEmbeddings(device="cpu")
     caplog.set_level(logging.DEBUG, logger="synapt.recall.embeddings")
-    with pytest.raises(OSError):
+    with pytest.raises(emb.EmbeddingUnavailable):
         p.embed(["a"])
     for _ in range(3):
         clock.now += 1
@@ -140,13 +140,13 @@ def test_one_warning_per_failure_not_per_call(monkeypatch, clock, caplog):
             p.embed(["a"])
     warnings = [r for r in caplog.records if r.name == "synapt.recall.embeddings" and r.levelno >= logging.WARNING]
     assert len(warnings) == 1, [r.getMessage() for r in warnings]
-    assert "no network (test)" in warnings[0].getMessage()
+    assert "(OSError)" in warnings[0].getMessage()
 
 
 def test_a_missing_package_is_remembered_too(monkeypatch, clock):
     monkeypatch.setitem(sys.modules, "sentence_transformers", None)  # import raises ImportError
     p = emb.LocalEmbeddings(device="cpu")
-    with pytest.raises(ImportError):
+    with pytest.raises(emb.EmbeddingUnavailable):
         p.embed(["a"])
     with pytest.raises(emb.EmbeddingUnavailable):
         p.embed(["a"])

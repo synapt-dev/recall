@@ -155,7 +155,7 @@ def test_a_load_that_fails_both_ways_is_one_failure_for_the_retry_bound(monkeypa
 
     _fake_sentence_transformers(monkeypatch, calls, fail)
     p = emb.LocalEmbeddings(device="cpu")
-    with pytest.raises(OSError):
+    with pytest.raises(emb.EmbeddingUnavailable):
         p.embed(["a"])
     before = len(calls)
     with pytest.raises(emb.EmbeddingUnavailable):
@@ -300,7 +300,7 @@ def test_a_type_error_from_inside_the_load_is_raised_without_a_second_load(monke
         raise TypeError("a bad config value (test)")
 
     _fake_sentence_transformers(monkeypatch, calls, fail)
-    with pytest.raises(TypeError):
+    with pytest.raises(emb.EmbeddingUnavailable, match=r": TypeError\. "):
         emb.LocalEmbeddings(device="cpu").embed(["a"])
     assert len(calls) == 1
 

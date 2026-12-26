@@ -48,6 +48,25 @@ class EmbeddingUnavailable(RuntimeError):
     """The model failed to load recently and is not retried until the bound passes; callers fall back to keywords."""
 
 
+# What a person can do about a failed load, since the line names only the error's kind.
+_LOAD_HINT = ("The model is fetched once from the Hugging Face hub and then read from the local cache: check the "
+              "network, the proxy setting and the cache folder.")
+_IMPORT_HINT = "sentence-transformers or a package it needs did not import: reinstall it."
+
+
+def _load_hint(exc: Exception) -> str:
+    return _IMPORT_HINT if isinstance(exc, ImportError) else _LOAD_HINT
+
+
+def _load_failed_line(kind: str, hint: str, age: float, bound: float) -> str:
+    """The line a failed model load leaves in a search's note and in errors further out.
+
+    It names the error's kind (its class name) and never its text: requests and urllib3 put a proxy address they
+    cannot parse into the text whole, password and all.
+    """
+    return f"model load failed {age:.0f}s ago, next try in {bound - age:.0f}s: {kind}. {hint}"
+
+
 def _retry_seconds() -> float:
     """The bound from ``RECALL_EMBED_RETRY_S``; missing is the default, anything not a positive finite number is a
     ValueError, never read as "retry now" or "never retry"."""
@@ -236,7 +255,7 @@ def _load_cached_first(cls, model_name: str, **kwargs):
         except OSError as exc:
             import logging
             logging.getLogger(__name__).info(
-                "cached copy of %s did not load (%s); loading from the hub", repo, exc)
+                "cached copy of %s did not load (%s); loading from the hub", repo, type(exc).__name__)
     return cls(model_name, **kwargs)
 
 
@@ -279,6 +298,7 @@ class LocalEmbeddings(EmbeddingProvider):
         self._dim_cached: int | None = None
         self._failed_at: float | None = None
         self._failed_reason = ""
+        self._failed_hint = ""
 
     def _ensure_model(self) -> None:
         """Load the model on first use, not at init time.
@@ -292,18 +312,22 @@ class LocalEmbeddings(EmbeddingProvider):
             age = _clock() - self._failed_at
             bound = _retry_seconds()
             if age < bound:
-                raise EmbeddingUnavailable(
-                    f"model load failed {age:.0f}s ago, next try in {bound - age:.0f}s: {self._failed_reason}")
+                raise EmbeddingUnavailable(_load_failed_line(self._failed_reason, self._failed_hint, age, bound))
         try:
             self._load_model()
+            return
         except Exception as exc:
             self._failed_at = _clock()
-            self._failed_reason = f"{type(exc).__name__}: {exc}"
-            import logging
-            logging.getLogger(__name__).warning(
-                "embedding model %s did not load (%s); semantic search is off for %.0fs, keyword search continues",
-                self._model_name, self._failed_reason, _retry_seconds())
-            raise
+            self._failed_reason = type(exc).__name__  # its kind, never its text: see _load_failed_line
+            self._failed_hint = _load_hint(exc)
+        # Past the except block, so nothing raised from here on, _retry_seconds on a bad setting included, is chained
+        # to the library's error: its text, and a traceback's chain to it, would carry the address.
+        bound = _retry_seconds()
+        import logging
+        logging.getLogger(__name__).warning(
+            "embedding model %s did not load (%s); semantic search is off for %.0fs, keyword search continues. %s",
+            self._model_name, self._failed_reason, bound, self._failed_hint)
+        raise EmbeddingUnavailable(_load_failed_line(self._failed_reason, self._failed_hint, 0.0, bound)) from None
 
     def _load_model(self) -> None:
         if self._model is None:

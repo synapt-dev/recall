@@ -62,7 +62,7 @@ from synapt.recall.core import (
     project_data_dir,
     project_index_dir,
 )
-from synapt.recall.embeddings import get_embedding_provider
+from synapt.recall.embeddings import EmbeddingUnavailable, get_embedding_provider
 from synapt.recall.hybrid import classify_query_intent, intent_search_params
 from synapt.recall.session_start import _pid_alive
 
@@ -587,6 +587,18 @@ def _store_unavailable(index_dir: Path, e: Exception) -> "RecallStoreUnavailable
 
 class RecallStoreUnavailable(RuntimeError):
     """The store at the named path is locked or damaged; the server stays up and the next call loads again."""
+
+
+def _failure_text(exc: Exception) -> str:
+    """What a failed search shows of its error: the whole text where it is ours or the store's, else the kind alone.
+
+    A library that cannot parse a proxy address puts the address into its error whole, password and all, and such a
+    text cannot be told from a harmless one. A store fault (sqlite3, or the store named unavailable) and recall's own
+    fixed lines hold no address, and their text tells a person what to do.
+    """
+    if isinstance(exc, (sqlite3.Error, RecallStoreUnavailable, EmbeddingUnavailable, SourceCounterUnavailable)):
+        return str(exc)
+    return f"{type(exc).__name__} (its text is left out, as it can hold a network address)"
 
 
 def _invalidate_cache() -> None:
@@ -1457,7 +1469,8 @@ def recall_search(
             freshness_line,
         )
     except Exception as exc:
-        return _with_query_freshness(_with_source_note(f"Search failed: {exc}", source_note), freshness_line)
+        return _with_query_freshness(
+            _with_source_note(f"Search failed: {_failure_text(exc)}", source_note), freshness_line)
 
 
 @_memory_op_tap("mem_read")
@@ -1652,7 +1665,7 @@ def _recall_quick_impl(
             return _with_query_freshness(diag.format_message(), freshness_line)
         return _with_query_freshness("No results found.", freshness_line)
     except Exception as exc:
-        return _with_query_freshness(f"Search failed: {exc}", freshness_line)
+        return _with_query_freshness(f"Search failed: {_failure_text(exc)}", freshness_line)
 
 
 def no_chunk_search_message(query: str, held: str) -> str:
@@ -1841,7 +1854,7 @@ def _recall_code_members(query: str, root: Path, members, max_symbols: int, max_
     try:
         memories = recall_search(query, max_chunks=max_chunks)
     except Exception as exc:
-        memories = f"Memory search failed: {exc}"
+        memories = f"Memory search failed: {_failure_text(exc)}"
 
     lines = [f"Code hits for \"{query}\" across the {len(cloned)} declared members of {root.name}:"]
     lines.extend(f"  ({n})" for n in notes)
