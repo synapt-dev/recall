@@ -397,7 +397,7 @@ def _facts(db, tmp_path, facts: list[tuple[str, float]], query: str, **kwargs) -
         rowid: [close[node["id"]], (1 - close[node["id"]] ** 2) ** 0.5]
         for rowid, node in db.knowledge_by_rowid(list(range(1, len(facts) + 1))).items()
     }
-    index._ensure_embeddings_loaded = lambda: None
+    index._ensure_knowledge_embeddings_loaded = lambda: None
     return [node["content"] for node in index._search_knowledge(query, **kwargs)]
 
 

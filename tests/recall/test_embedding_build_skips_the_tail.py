@@ -55,6 +55,7 @@ def _start(path):
     provider = _Provider()
     with patch(_PROVIDER, return_value=provider):
         index = TranscriptIndex.load(path, use_embeddings=True)
+        index._ensure_embeddings_loaded()  # an opened store checks its text at the first search that needs the vectors
         thread = getattr(index, "_embedding_build_thread", None)
         if thread is not None:
             thread.join(30)

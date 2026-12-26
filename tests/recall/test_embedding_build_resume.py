@@ -65,6 +65,7 @@ def store(tmp_path, monkeypatch):
 def _build(index_dir, provider):
     with patch(_PROVIDER, return_value=provider):
         index = TranscriptIndex.load(index_dir, use_embeddings=True)
+        index._ensure_embeddings_loaded()  # an opened store checks its text at the first search that needs the vectors
         thread = getattr(index, "_embedding_build_thread", None)
         if thread is not None:
             thread.join(30)

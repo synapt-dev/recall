@@ -312,6 +312,9 @@ class LocalEmbeddings(EmbeddingProvider):
         self._failed_at: float | None = None
         self._failed_reason = ""
         self._failed_hint = ""
+        # One load or batch at a time: a search and the fill of facts share this provider, two threads could each
+        # load the model, and a tokenizer is not shown safe to share.
+        self._lock = threading.Lock()
 
     def _ensure_model(self) -> None:
         """Load the model on first use, not at init time.
@@ -354,12 +357,14 @@ class LocalEmbeddings(EmbeddingProvider):
 
     @property
     def dim(self) -> int:
-        self._ensure_model()
+        with self._lock:
+            self._ensure_model()
         return self._dim_cached  # type: ignore[return-value]
 
     def embed(self, texts: List[str]) -> List[List[float]]:
-        self._ensure_model()
-        embeddings = self._model.encode(texts, batch_size=32, show_progress_bar=False)
+        with self._lock:  # held for one batch, so a search waits for one batch at most
+            self._ensure_model()
+            embeddings = self._model.encode(texts, batch_size=32, show_progress_bar=False)
         return embeddings.tolist()
 
 

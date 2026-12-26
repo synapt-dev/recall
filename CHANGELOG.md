@@ -74,6 +74,29 @@ All notable changes to synapt are documented here.
   says "correct an active node". The same words again (or the same successor) still finish
   a correction that stopped part way. Not covered: confirming a queued contradiction whose
   old fact was replaced meanwhile still goes through and leaves two current facts.
+- **A concise search answers its first search after a rest much sooner.** Opening a store
+  read the text of every chunk at once, to see whether its vectors were still current, and a
+  concise search then loaded every chunk vector as well, though it searches only saved facts
+  and topic summaries. Both now wait for the first search that needs the chunk vectors: any
+  depth but concise, a search limited to the newest sessions, and the cross-session links.
+  On made-up stores of 30,000 chunks with the disk cache empty, on a test machine whose disk
+  reads about 130 MB a second, a concise search went from 4.94 to 0.69 seconds on a store
+  that was never split (319 MB), and from 2.94 to 0.75 seconds on one split into 3 shards
+  and published (284 MB read). The wait moves; it does not go away. The first plain search
+  after a concise one now pays it: 4.20 and 2.35 seconds on those stores, against 0.13 on
+  both before. A plain search on its own takes as long as before. A store whose text changed now
+  starts its rebuild at the first search that needs the chunk vectors, not when it opens, so
+  new or edited chunks are searched by meaning only after the first plain search has started
+  that rebuild. A store with no chunk vectors yet still starts its first build when it opens.
+  Saved facts with no vector (left by consolidation, an import, or a save while no model was
+  there) no longer wait for that rebuild: the first concise search fills them in beside its
+  answer, with the model it already holds, and the next concise search finds them by
+  meaning. A fill that fails is tried once more by a later concise search, and its last
+  warning says recall will not try again until the store is opened anew. A store that
+  already holds such facts is healed the same way. On the stores above
+  with 10 such facts, the next concise search took 0.12 and 0.13 seconds, against 0.05
+  on both before: it reads the facts' vectors again. When the check or a fill fails, the log
+  names the kind of error, or the column SQLite could not read, and never a stored turn's words.
 
 ## [0.31.1] - 2026-12-26
 
