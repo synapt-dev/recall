@@ -26,7 +26,9 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 from synapt.recall.sharding import is_sharded, list_shards, shard_name_for_index
-from synapt.recall.storage import RecallDB, _schema_reads_alone, load_embedding_matrix
+from synapt.recall.storage import (
+    RecallDB, _ReadByQuery, _chunk_content_digest, _chunks_newest_first, _schema_reads_alone, load_embedding_matrix,
+)
 
 
 def _flat_vector_count(path: Path) -> "int | None":
@@ -836,26 +838,25 @@ class ShardedRecallDB:
         if not self._data_dbs:
             return self._index.content_hash()
 
-        import hashlib
-
         def _rows(db: RecallDB):
             return db._conn.execute(
                 "SELECT timestamp, rowid, id, user_text, assistant_text, tool_content "
                 "FROM chunks ORDER BY timestamp DESC, rowid DESC"
             )
 
-        h = hashlib.sha256()
-        merged = heapq.merge(
-            *(_rows(db) for db in self._data_dbs),
-            key=lambda row: (row[0], row[1]),
-            reverse=True,
-        )
-        for _, _, chunk_id, user_text, assistant_text, tool_content in merged:
-            h.update(
-                f"{chunk_id}|{user_text or ''}|{assistant_text or ''}|{tool_content or ''}\n"
-                .encode()
-            )
-        return h.hexdigest()[:16]
+        def _merged(walks):
+            return heapq.merge(*walks, key=lambda row: (row[0], row[1]), reverse=True)
+
+        # Each shard in rowid ranges, as RecallDB.content_hash does; one shard the ranges cannot read sends all to the query.
+        walks = [_chunks_newest_first(db._conn) for db in self._data_dbs]
+        try:
+            return _chunk_content_digest(_merged(walks))
+        except _ReadByQuery:
+            pass
+        finally:
+            for walk in walks:
+                walk.close()   # ends each shard's read transaction before the query below reads it again
+        return _chunk_content_digest(_merged(_rows(db) for db in self._data_dbs))
 
     def chunk_session_map(self) -> dict[int, str]:
         """Return a global ``{rowid: session_id}`` mapping for all chunks."""

@@ -68,6 +68,84 @@ def vectors_by_chunk_id(conn: sqlite3.Connection) -> "dict[str, tuple[bytes, byt
     return {r[0]: (_chunk_text_digest(r[1], r[2], r[3], r[4], r[5], r[6]), r[7]) for r in rows}
 
 
+# The content hash reads the chunks newest first: ORDER BY timestamp DESC, rowid DESC. A flat store keeps its chunks
+# newest first by rowid, so that order is its order on disk. A publish writes each shard oldest first with new rowids,
+# and there the timestamp index walks the table backwards, which on a cold disk read at a fifth of the speed of a
+# forward walk. (A split keeps the flat store's rowids, newest first, and is read by the query, as before.)
+# The hash of such a store reads ranges of this many rowids from the last, each forward, and turns each range round.
+_HASH_RANGE = 256
+_HASH_COLUMNS = "timestamp, rowid, id, user_text, assistant_text, tool_content"
+_ROWID_MIN = -(2**63)
+
+
+class _ReadByQuery(Exception):
+    """The rowid ranges would not give the hash's order, or nothing to gain; the hash reads through the query."""
+
+
+def _walk_bounds(conn: sqlite3.Connection) -> "tuple[int, int] | None":
+    """The first and last rowid of a store kept oldest first, None for an empty one; raises ``_ReadByQuery`` for a
+    store kept newest first, a timestamp that is not text at either end, or a timestamp column with its own collation."""
+    table = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunks'").fetchone()
+    if table is None or "collate" in (table[0] or "").lower():
+        raise _ReadByQuery
+    low, high = conn.execute("SELECT min(rowid), max(rowid) FROM chunks").fetchone()
+    if low is None:
+        return None
+    first = conn.execute("SELECT timestamp FROM chunks WHERE rowid = ?", (low,)).fetchone()[0]
+    last = conn.execute("SELECT timestamp FROM chunks WHERE rowid = ?", (high,)).fetchone()[0]
+    if type(first) is not str or type(last) is not str or first > last:
+        raise _ReadByQuery
+    return low, high
+
+
+def _chunks_newest_first(conn: sqlite3.Connection, span: int | None = None):
+    """Yield ``(timestamp, rowid, id, user_text, assistant_text, tool_content)`` of a store kept oldest first.
+
+    The same rows in the same order as ``ORDER BY timestamp DESC, rowid DESC``, read in rowid ranges from the
+    last. Raises ``_ReadByQuery`` before the first range for a store kept newest first, a timestamp that is not
+    text at either end, or a timestamp column with its own collation; and as soon as a row would come out of
+    the query's order (a timestamp newer than the row after it, or not text). Rows already yielded are then
+    worthless to the caller.
+
+    All ranges are read in one read transaction, so they see one snapshot of the store, as one query does.
+    """
+    span = span or _HASH_RANGE
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")
+    try:
+        bounds = _walk_bounds(conn)
+        if bounds is None:
+            return
+        low, high = bounds
+        select = f"SELECT {_HASH_COLUMNS} FROM chunks WHERE rowid >= ? AND rowid <= ? ORDER BY rowid"
+        prev = None
+        end = high
+        while end is not None:
+            start = max(end - span + 1, _ROWID_MIN)
+            for row in reversed(conn.execute(select, (start, end)).fetchall()):
+                ts = row[0]
+                if type(ts) is not str or (prev is not None and ts > prev):
+                    raise _ReadByQuery
+                yield row
+                prev = ts
+            # The next range ends at the next rowid that is there, so a gap wider than a range is stepped over.
+            end = None if start == _ROWID_MIN else conn.execute(
+                "SELECT max(rowid) FROM chunks WHERE rowid < ?", (start,)).fetchone()[0]
+    finally:
+        if own:
+            conn.rollback()
+
+
+def _chunk_content_digest(rows) -> str:
+    """The content hash of chunk rows already in the hash's order; the last four columns are id and the texts."""
+    h = hashlib.sha256()
+    for row in rows:
+        chunk_id, user_text, assistant_text, tool_content = row[-4:]
+        h.update(f"{chunk_id}|{user_text or ''}|{assistant_text or ''}|{tool_content or ''}\n".encode())
+    return h.hexdigest()[:16]
+
+
 def pack_embedding(embedding: "list[float]") -> bytes:
     """Pack ONE embedding into the store's fixed-width blob.
 
@@ -3649,19 +3727,18 @@ class RecallDB:
         Streams rows in timestamp-descending order to match the ordering
         used by TranscriptIndex (sorted newest-first).  This ensures the
         hash is identical to the old _materialize_all_chunks() path.
+        A store kept oldest first is read in rowid ranges instead, for the
+        same digest (see ``_chunks_newest_first``).
         """
-        import hashlib
-        h = hashlib.sha256()
-        cursor = self._conn.execute(
+        try:
+            return _chunk_content_digest(_chunks_newest_first(self._conn))
+        except _ReadByQuery:
+            pass
+        # From nothing: whatever the ranges fed before a break is dropped with their hash object.
+        return _chunk_content_digest(self._conn.execute(
             "SELECT id, user_text, assistant_text, tool_content "
             "FROM chunks ORDER BY timestamp DESC, rowid DESC"
-        )
-        for row in cursor:
-            h.update(
-                f"{row[0]}|{row[1] or ''}|{row[2] or ''}|{row[3] or ''}\n"
-                .encode()
-            )
-        return h.hexdigest()[:16]
+        ))
 
     def get_all_embeddings(self) -> dict[int, list[float]]:
         """Load ALL chunk embeddings into memory for embedding-only search.
