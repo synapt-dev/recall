@@ -27,7 +27,7 @@ import threading
 import urllib.request
 from typing import List, Optional
 
-from synapt._models._utils import MODEL_FETCH_HINT, KindOnlyError
+from synapt._models._utils import MODEL_FETCH_HINT, KindOnlyError, ShownValueError, setting_number
 
 # The ONE cosine for the package lives in vector_math, which refuses a width
 # mismatch instead of truncating the dot product. This name is re-exported
@@ -86,9 +86,9 @@ def _retry_seconds() -> float:
     raw = os.environ.get("RECALL_EMBED_RETRY_S", "").strip()
     if not raw:
         return DEFAULT_RETRY_S
-    value = float(raw)
+    value = setting_number(raw)
     if not value > 0 or value == float("inf"):
-        raise ValueError(f"RECALL_EMBED_RETRY_S must be a positive finite number, got {raw!r}")
+        raise ShownValueError(f"RECALL_EMBED_RETRY_S must be a positive finite number, got {raw!r}")
     return value
 
 

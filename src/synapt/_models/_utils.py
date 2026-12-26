@@ -15,8 +15,37 @@ MODEL_BACKEND_HINT = ("The model backend did not answer: check that it is instal
 STORE_HINT = "check that the folder and its files can be read."
 
 
-class KindOnlyError(RuntimeError):
+class ShownError(Exception):
+    """An error whose whole text recall wrote for a person, so the tool door and the command line show it whole.
+
+    Its text holds only recall's own words and what the person gave (a setting's value, a path), never a library's
+    text. It is defined here and not in cli.py: ``python -m synapt.recall.cli`` runs cli.py as __main__ while other
+    modules import synapt.recall.cli, so a class defined there would exist twice and an isinstance check could miss.
+    """
+
+
+class ShownValueError(ShownError, ValueError):
+    """A refusal of a value the person gave (such as a setting), in recall's own words."""
+
+
+class ShownRuntimeError(ShownError, RuntimeError):
+    """A failure recall describes in its own words."""
+
+
+class KindOnlyError(ShownRuntimeError):
     """An error whose text recall built from an error's kind and a fixed hint, so it can be shown whole."""
+
+
+def setting_number(raw: str) -> float:
+    """``float(raw)``, or nan for a text that is no number, so the setting's check refuses it in its own words.
+
+    float's own refusal ("could not convert string to float") names no setting, and the tool door shows it by its
+    kind alone.
+    """
+    try:
+        return float(raw)
+    except ValueError:
+        return float("nan")
 
 
 def error_kind_line(exc: BaseException, hint: str) -> str:
@@ -24,12 +53,13 @@ def error_kind_line(exc: BaseException, hint: str) -> str:
 
     A library that cannot parse a proxy address (a password holding '#', '/' or '?', or ':' typed for '@') puts the
     address into its error, password and all, and such a text cannot be told from a harmless one. Three texts pass:
-    a KindOnlyError's, which is ours, a missing module's, which the import system writes from a name, and an error
-    SQLite reports (such as a full disk), which says what to do, as sqlite_error_text gives it.
+    a ShownError's (a KindOnlyError among them), which is ours, a missing module's, which the import system writes
+    from a name, and an error SQLite reports (such as a full disk), which says what to do, as sqlite_error_text gives
+    it.
     """
     if isinstance(exc, sqlite3.Error):
         return sqlite_error_text(exc)
-    if isinstance(exc, (KindOnlyError, ModuleNotFoundError)):
+    if isinstance(exc, (ShownError, ModuleNotFoundError)):
         return str(exc)
     return f"{type(exc).__name__}: {hint}"
 
@@ -46,6 +76,26 @@ def sqlite_error_text(exc: sqlite3.Error) -> str:
     if text.startswith("Could not decode to UTF-8"):
         return text.split(" with text ", 1)[0]
     return text
+
+
+# Recall's own fixed words for a refresh of the transcript tail that stopped (query_freshness raises them); a reason
+# may show them whole.
+REFRESH_STOP_WORDS = frozenset({"source_shorter_than_cursor", "malformed_complete_record"})
+
+
+def error_reason(exc: BaseException, sep: str = ":") -> str:
+    """What a freshness line may say of a failed refresh: the error's kind, then SQLite's words or one of ours.
+
+    The line stands under a good answer, and an error's text can hold anything: a stored text SQLite quotes (a
+    transcript path, a session's words) or a proxy address a library could not parse. SQLite's words are kept as
+    sqlite_error_text gives them, so a lock or a full disk is still named; anything else shows its kind alone.
+    """
+    kind = type(exc).__name__
+    if isinstance(exc, sqlite3.Error):
+        return f"{kind}{sep}{sqlite_error_text(exc)}"
+    if str(exc) in REFRESH_STOP_WORDS:
+        return f"{kind}{sep}{exc}"
+    return kind
 
 
 def read_adapter_config(model: str) -> dict | None:

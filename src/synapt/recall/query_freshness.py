@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
+from synapt._models._utils import error_reason
 from synapt.recall.cli import (
     _acquire_build_lock,
     _release_build_lock,
@@ -733,7 +734,7 @@ def refresh_current_session(
             ),
             wall_seconds=time.monotonic() - started,
             cut_short=True,
-            reason=f"{type(exc).__name__}:{exc}",
+            reason=error_reason(exc),
         )
     finally:
         # The store is closed and the build lock let go whatever the probe does: a lock kept by a
@@ -1141,7 +1142,7 @@ def index_oversize_source(
             ),
             wall_seconds=time.monotonic() - started,
             cut_short=True,
-            reason=f"{type(exc).__name__}:{exc}",
+            reason=error_reason(exc),
         )
     finally:
         if db is not None:

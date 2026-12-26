@@ -167,7 +167,7 @@ def test_the_catch_all_with_saved_in_a_path_is_not_counted_as_synced(place, monk
 
     assert replies[0].startswith("Knowledge save failed: ") and "saved" in replies[0], replies
     assert message.startswith("Memory sync FAILED: 0 synced, 0 skipped, 1 error."), message
-    assert f"{path}: Knowledge save failed: " in message, message
+    assert f"{path}: {server.SYNC_SAVE_FAILED_LINE}" in message, message
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a read-only folder is a POSIX mode")

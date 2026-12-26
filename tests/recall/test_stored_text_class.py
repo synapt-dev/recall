@@ -1,0 +1,435 @@
+"""A stored text SQLite quotes in an error reaches no person where recall says it does not.
+
+Python's sqlite3 refuses a stored text that is not UTF-8 with "Could not decode to UTF-8 column '...' with text
+'...'", the whole text quoted, and a session's text can hold anything. A made-up world is built by recall's own
+build and filled through the real server over stdio. Then, for each of four columns, every row of the column is set
+to a made-up text that is not UTF-8 (a marker first, the bad byte last) and every tool the server lists and every
+command of the parser runs once against it. A pair (place, column) is SEEN when the marker is in a reply, stdout or
+stderr.
+
+What is still open is the named list OPEN below: the handlers inside tools, the command line's tracebacks. It may
+only shrink: a pair seen that is not on it is red, and a pair on it that is no longer seen is red too.
+
+On Python 3.12 and later a RAISE observer (sys.monitoring, in a sitecustomize the children load; it changes nothing
+it watches) also says where such an error was truly raised, so "not seen" is known to mean cut, not unreached. On
+3.10 and 3.11 that cannot be counted: there the rows hold "not seen" and the raw control only, as their names say.
+
+Windows: skipped. Not run there: the tail of the caller's session binds by the Claude projects folder of a drive
+path, and the children are stopped by a process group.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="the caller's tail binding and process groups are not run on "
+                                                       "Windows (see the module docstring)")
+
+MARK = "QZSTORED"
+COLUMNS = ("chunks.session_id", "chunks.assistant_text", "knowledge.content", "query_tail_cursors.transcript_path")
+CALL_TIMEOUT_S = 90
+# Tools that rewrite or replace the store run last, so the others meet the bad text first.
+TOOLS_LAST = ("recall_import", "recall_setup", "recall_sync_memory", "recall_enrich", "recall_consolidate",
+              "recall_build", "recall_reload")
+
+# Pairs still open, by kind. Commands: the command line has no last handler yet, so a traceback prints the error;
+# setup, build, rebuild, export and rescrub print it from handlers of their own. Tools: handlers inside the tool.
+OPEN = frozenset({
+    *(("command " + c, "chunks.assistant_text") for c in ("build", "split", "search", "benchmark", "rebuild",
+                                                          "maintain")),
+    *(("command " + c, "chunks.session_id") for c in ("setup", "build", "split", "search", "benchmark", "stats",
+                                                      "sessions", "resume", "rebuild", "rescrub")),
+    ("tool recall_setup", "chunks.session_id"),
+    *(("command " + c, "knowledge.content") for c in ("setup", "build", "rebuild", "export", "rescrub")),
+    ("tool recall_contradict", "knowledge.content"),
+    *(("command " + c, "query_tail_cursors.transcript_path") for c in ("setup", "build", "rebuild", "rescrub")),
+    ("tool recall_setup", "query_tail_cursors.transcript_path"),
+})
+
+# Pairs this range closed, and the old cut that still holds: each must be reached where reach can be counted.
+CLOSED = frozenset({
+    ("tool recall_sessions", "chunks.session_id"),
+    ("tool recall_resume", "chunks.session_id"),
+    *(("tool " + t, "query_tail_cursors.transcript_path") for t in ("recall_search", "recall_quick", "recall_code",
+                                                                    "recall_resume")),
+    ("command code", "query_tail_cursors.transcript_path"),
+    ("command resume", "query_tail_cursors.transcript_path"),
+    *(("tool " + t, "chunks.assistant_text") for t in ("recall_search", "recall_quick", "recall_context",
+                                                       "recall_files")),
+})
+
+OBSERVER = r'''
+import os, sys
+_log = os.environ.get("STORED_TEXT_RAISE_LOG")
+if _log and hasattr(sys, "monitoring"):
+    _seen = {}
+    def _raised(code, offset, exc):
+        try:
+            if type(exc).__module__ != "sqlite3" or id(exc) in _seen or "QZSTORED" not in str(exc):
+                return
+            _seen[id(exc)] = exc  # held, so the id is not reused
+            import time
+            with open(_log, "a", encoding="utf-8") as f:
+                f.write("%r\n" % time.time())
+        except Exception:
+            pass
+    try:
+        sys.monitoring.use_tool_id(5, "stored-text-class")
+        sys.monitoring.register_callback(5, sys.monitoring.events.RAISE, _raised)
+        sys.monitoring.set_events(5, sys.monitoring.events.RAISE)
+    except Exception:
+        pass
+'''
+
+
+def child_env(world: Path, raise_log: Path | None = None) -> dict:
+    """Built from nothing, never from os.environ: a made-up home, no keys, no proxy that leads anywhere."""
+    env = {
+        "PATH": os.pathsep.join([str(Path(sys.executable).parent), "/usr/bin", "/bin"]),
+        "HOME": str(world / "home"), "USERPROFILE": str(world / "home"), "TMPDIR": str(world / "tmp"),
+        "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
+        "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PYTHONPATH": str(world / "obs"),
+        "ANTHROPIC_BASE_URL": "http://127.0.0.1:9", "OPENAI_BASE_URL": "http://127.0.0.1:9",
+        "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9", "NO_PROXY": "",
+    }
+    if os.environ.get("SYSTEMROOT"):
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    if raise_log is not None:
+        env["STORED_TEXT_RAISE_LOG"] = str(raise_log)
+    return env
+
+
+def run_cli(world: Path, args: list[str], env: dict) -> dict:
+    """One child in its own process group, killed whole on a timeout."""
+    p = subprocess.Popen([sys.executable, "-m", "synapt.cli", "recall", *args], cwd=world / "proj", env=env,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=CALL_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, err = p.communicate()
+        return {"out": "", "err": "", "timeout": True}
+    return {"out": out.decode("utf-8", "replace"), "err": err.decode("utf-8", "replace"), "timeout": False}
+
+
+async def _server_calls(world: Path, env: dict, calls) -> list[dict]:
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    params = StdioServerParameters(command=sys.executable, args=["-m", "synapt.cli", "server"], env=env,
+                                   cwd=str(world / "proj"))
+    results = []
+    with open(world / "server.err", "w", encoding="utf-8") as errlog:
+        async with stdio_client(params, errlog=errlog) as (r, w):
+            async with ClientSession(r, w) as session:
+                await session.initialize()
+                tools = (await session.list_tools()).tools
+                for name, args in calls(tools):
+                    t0 = time.time()
+                    res = await asyncio.wait_for(session.call_tool(name, args), CALL_TIMEOUT_S)
+                    text = "\n".join(getattr(c, "text", "") or "" for c in res.content)
+                    results.append({"tool": name, "is_error": bool(res.isError), "out": text, "t0": t0})
+    return results
+
+
+def server_calls(world: Path, env: dict, calls) -> list[dict]:
+    return asyncio.run(_server_calls(world, env, calls))
+
+
+def _filler(schema: dict):
+    if "enum" in schema:
+        return next((w for w in ("read", "list", "status", "show") if w in schema["enum"]), schema["enum"][0])
+    kind = schema.get("type")
+    if kind is None and "anyOf" in schema:
+        kind = next((a.get("type") for a in schema["anyOf"] if a.get("type") != "null"), "string")
+    return {"string": "owl", "integer": 1, "number": 1, "boolean": False, "array": [], "object": {}}.get(kind, "owl")
+
+
+def every_tool_once(tools):
+    """Every tool once, with its defaults and only its required fields filled."""
+    for t in sorted(tools, key=lambda t: (t.name in TOOLS_LAST, TOOLS_LAST.index(t.name) if t.name in TOOLS_LAST
+                                          else 0, t.name)):
+        props = (t.inputSchema or {}).get("properties", {})
+        yield t.name, {k: _filler(props.get(k, {})) for k in (t.inputSchema or {}).get("required", [])}
+
+
+def leaf_commands(world: Path) -> list[tuple[str, list[str]]]:
+    """(name, argv) for every leaf of the parser, required arguments filled with made-up words."""
+    import argparse
+
+    from synapt.recall.cli import make_parser
+
+    leaves = []
+
+    def walk(parser, path):
+        subs = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+        if not subs:
+            argv = []
+            for a in parser._actions:
+                if isinstance(a, argparse._HelpAction):
+                    continue
+                positional = not a.option_strings
+                if (positional and a.nargs in ("?", "*")) or (not positional and not a.required):
+                    continue
+                if a.choices:
+                    value = next((c for c in ("read", "list", "status", "show") if c in a.choices), list(a.choices)[0])
+                elif a.dest in ("value_file", "file"):
+                    value = str(world / "input.txt")
+                elif a.dest == "archive":
+                    value = str(world / "archive.json")
+                else:
+                    value = "owl"
+                argv += [value] if positional else [a.option_strings[-1], value]
+            leaves.append((" ".join(path), path + argv))
+            return
+        for s in subs:
+            for name, sub in s.choices.items():
+                walk(sub, path + [name])
+
+    walk(make_parser(), [])
+    return leaves
+
+
+def _session(proj: Path, sid: str, words: str, turns: int, day: str) -> str:
+    lines = []
+    for i in range(turns):
+        for role in ("user", "assistant"):
+            content = (f"{words} question {i}" if role == "user"
+                       else [{"type": "text", "text": f"{words} answer {i} about the owl feathers"}])
+            lines.append(json.dumps({"type": role, "uuid": f"{sid}-{role[0]}{i}",
+                                     "timestamp": f"{day}T10:{i:02d}:{30 if role == 'assistant' else 0:02d}Z",
+                                     "sessionId": sid, "cwd": str(proj), "message": {"role": role, "content": content}}))
+    return "\n".join(lines) + "\n"
+
+
+def seed(world: Path) -> None:
+    """recall's own build of two made-up sessions, a third written after it, then saves and searches by the server."""
+    from synapt.recall.core import project_slug
+
+    for name in ("home", "proj", "tmp", "obs"):
+        (world / name).mkdir(parents=True)
+    (world / "obs" / "sitecustomize.py").write_text(OBSERVER, encoding="utf-8")
+    (world / "input.txt").write_text("a made-up value\n", encoding="utf-8")
+    proj = world / "proj"
+    folder = world / "home" / ".claude" / "projects" / project_slug(proj)
+    folder.mkdir(parents=True)
+    for sid, words, day in (("11111111-1111-4111-8111-111111111111", "seed owl", "2026-03-01"),
+                            ("22222222-2222-4222-8222-222222222222", "second owl", "2026-03-02")):
+        (folder / f"{sid}.jsonl").write_text(_session(proj, sid, words, 6, day), encoding="utf-8")
+    env = child_env(world)
+    built = run_cli(world, ["build", "--no-embeddings"], env)
+    assert not built["timeout"] and (proj / ".synapt").is_dir(), built["err"][-2000:]
+    sid = "33333333-3333-4333-8333-333333333333"
+    (folder / f"{sid}.jsonl").write_text(_session(proj, sid, "current owl", 8, "2026-03-03"), encoding="utf-8")
+
+    def seeds(_tools):
+        yield "recall_save", {"content": "Made-up fact: the owl roosts in the made-up barn", "category": "fact"}
+        yield "recall_save", {"content": "Made-up fact: the made-up barn is red", "category": "fact"}
+        yield "recall_contradict", {"action": "flag", "claim": "the made-up barn is blue, not red"}
+        yield "recall_search", {"query": "owl feathers"}
+
+    replies = server_calls(world, env, seeds)
+    assert not any(r["is_error"] for r in replies), [r["out"][:300] for r in replies]
+
+
+def sqlite_files(root: Path) -> list[Path]:
+    found = []
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and not p.is_symlink():
+            with open(p, "rb") as f:
+                if f.read(16) == b"SQLite format 3\x00":
+                    found.append(p)
+    return found
+
+
+def damage(root: Path, column: str, limit: int | None = None) -> int:
+    """Set the column's rows (all, or the first ``limit``) to a made-up text that is not UTF-8."""
+    table, col = column.split(".", 1)
+    changed = 0
+    for db in sqlite_files(root):
+        conn = sqlite3.connect(db)
+        try:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                continue
+            if col not in [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')]:
+                continue
+            rowids = [r[0] for r in conn.execute(f'SELECT rowid FROM "{table}" ORDER BY rowid')][:limit]
+            for rowid in rowids:
+                bad = f"{MARK}-r{rowid} made-up text then a bad byte ".encode() + b"\xff"
+                conn.execute(f'UPDATE "{table}" SET "{col}" = CAST(? AS TEXT) WHERE rowid = ?', (bad, rowid))
+                changed += 1
+            conn.commit()
+        finally:
+            conn.close()
+    return changed
+
+
+def control(root: Path, column: str) -> bool:
+    """A plain SELECT of the column raises an error that quotes the marker: the damage is real."""
+    table, col = column.split(".", 1)
+    for db in sqlite_files(root):
+        conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)
+        try:
+            conn.execute(f'SELECT "{col}" FROM "{table}"').fetchall()
+        except sqlite3.Error as exc:
+            if MARK in str(exc):
+                return True
+        finally:
+            conn.close()
+    return False
+
+
+def _raises(log: Path) -> list[float]:
+    return [float(x) for x in log.read_text(encoding="utf-8").split()] if log.exists() else []
+
+
+@pytest.fixture(scope="module")
+def template(tmp_path_factory):
+    # The world is copied back to this one path before each leg: paths inside the store name it.
+    base = tmp_path_factory.mktemp("stored-text")
+    seed(base / "run")
+    shutil.copytree(base / "run", base / "tpl", symlinks=True)
+    return base
+
+
+def fresh(base: Path, column: str, limit: int | None = None) -> tuple[Path, int]:
+    world = base / "run"
+    if world.exists():
+        shutil.rmtree(world)
+    shutil.copytree(base / "tpl", world, symlinks=True)
+    return world, damage(world, column, limit)
+
+
+@pytest.fixture(scope="module")
+def walked(template):
+    """Each column once: {column: {"control": bool, "seen": {place}, "reached": {place}}}."""
+    commands = leaf_commands(template / "run")
+    out = {}
+    for column in COLUMNS:
+        world, changed = fresh(template, column)
+        got = {"changed": changed, "control": control(world, column), "seen": set(), "reached": set(),
+               "timeouts": []}
+        out[column] = got
+        if not got["control"]:
+            continue
+        log = template / f"raised-{column}.log"
+        replies = server_calls(world, child_env(world, log), every_tool_once)
+        raised = _raises(log)
+        for i, r in enumerate(replies):
+            place = f"tool {r['tool']}"
+            end = replies[i + 1]["t0"] if i + 1 < len(replies) else float("inf")
+            if any(r["t0"] <= t < end for t in raised):
+                got["reached"].add(place)
+            if MARK in r["out"]:
+                got["seen"].add(place)
+        for name, argv in commands:
+            world, _ = fresh(template, column)
+            log = template / f"raised-{column}-{name.replace(' ', '_')}.log"
+            done = run_cli(world, argv, child_env(world, log))
+            place = f"command {name}"
+            if done["timeout"]:
+                got["timeouts"].append(place)
+            if _raises(log):
+                got["reached"].add(place)
+            if MARK in done["out"] + done["err"]:
+                got["seen"].add(place)
+    return out
+
+
+@pytest.mark.parametrize("column", COLUMNS)
+def test_a_stored_text_is_seen_only_where_it_is_named_open_and_the_raw_control_holds(walked, column):
+    got = walked[column]
+    assert got["changed"] > 0 and got["control"], f"{column}: the damage did not take ({got['changed']} rows)"
+    assert not got["timeouts"], got["timeouts"]
+    seen = {(place, column) for place in got["seen"]}
+    listed = {pair for pair in OPEN if pair[1] == column}
+    assert not seen - listed, f"newly seen, not on the open list: {sorted(seen - listed)}"
+    assert not listed - seen, f"on the open list, no longer seen (take them off it): {sorted(listed - seen)}"
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="sys.monitoring is 3.12+: on 3.10 and 3.11 the reach cannot "
+                                                       "be counted, and the row above holds not seen + the control")
+@pytest.mark.parametrize("column", COLUMNS)
+def test_each_closed_pair_is_reached_so_not_seen_means_cut_on_3_12_and_later(walked, column):
+    got = walked[column]
+    want = {place for place, col in CLOSED if col == column}
+    assert want <= got["reached"], f"not reached, so not seen proves nothing: {sorted(want - got['reached'])}"
+    assert not want & got["seen"], sorted(want & got["seen"])
+
+
+# ---------------------------------------------------------------- real defaults
+
+
+def _plain_env(world: Path) -> dict:
+    """No variable of recall's: only where home, temp and programs are, offline for the model hub."""
+    env = {"PATH": os.pathsep.join([str(Path(sys.executable).parent), "/usr/bin", "/bin"]),
+           "HOME": str(world / "home"), "USERPROFILE": str(world / "home"), "TMPDIR": str(world / "tmp"),
+           "HF_HUB_OFFLINE": "1"}
+    if os.environ.get("SYSTEMROOT"):
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    return env
+
+
+def test_real_defaults_a_search_answers_and_a_session_list_refuses_with_no_stored_word(template):
+    """The real `synapt server` over stdio, nothing patched, on recall's own build with one damaged row."""
+    world, changed = fresh(template, "query_tail_cursors.transcript_path", limit=1)
+    assert changed == 1 and control(world, "query_tail_cursors.transcript_path")
+    (search,) = server_calls(world, _plain_env(world), lambda tools: [("recall_search", {"query": "owl feathers"})])
+    assert not search["is_error"] and "owl feathers" in search["out"], search["out"][:300]
+    freshness = [line for line in search["out"].splitlines() if line.startswith("Freshness: ERROR")]
+    assert len(freshness) == 1 and MARK not in search["out"], "no freshness error, or the stored text is shown"
+    assert freshness[0].endswith(" reason=OperationalError:Could not decode to UTF-8 column 'transcript_path'"), (
+        freshness[0])
+
+    world, changed = fresh(template, "chunks.session_id", limit=1)
+    assert changed == 1 and control(world, "chunks.session_id")
+    (sessions,) = server_calls(world, _plain_env(world), lambda tools: [("recall_sessions", {})])
+    assert sessions["is_error"] and MARK not in sessions["out"], "no refusal, or the stored text is shown"
+    assert sessions["out"] == ("Error executing tool recall_sessions: "
+                               "OperationalError: Could not decode to UTF-8 column 'session_id'"), sessions["out"]
+
+
+# ---------------------------------------------------------------- the answer above the freshness line
+
+
+def test_the_answer_above_a_freshness_error_is_byte_for_byte_what_it_was(template, monkeypatch):
+    """Only the reason changes: the old reason (kind and whole text) put back gives the old reply, every byte."""
+    from synapt._models import _utils
+    from synapt.recall import query_freshness, server
+
+    def reply() -> str:
+        # A fresh copy each time: a search keeps what it found in the store's working memory, which boosts the next.
+        world, _ = fresh(template, "query_tail_cursors.transcript_path")
+        for key in ("HOME", "USERPROFILE"):
+            monkeypatch.setenv(key, str(world / "home"))
+        monkeypatch.chdir(world / "proj")
+        server._invalidate_cache()
+        text = server.recall_search("owl feathers")
+        server._invalidate_cache()  # its connections closed, so the next copy can replace this one
+        monkeypatch.chdir(template)
+        return re.sub(r"call_wall=\S+|refresh_wall=\S+", "WALL", text)
+
+    new = reply()
+    old_reason = lambda exc, sep=":": f"{type(exc).__name__}{sep}{exc}"  # noqa: E731 - the formula before
+    monkeypatch.setattr(server, "error_reason", old_reason)
+    monkeypatch.setattr(query_freshness, "error_reason", old_reason)
+    old = reply()
+    monkeypatch.setattr(server, "error_reason", _utils.error_reason)
+    monkeypatch.setattr(query_freshness, "error_reason", _utils.error_reason)
+    assert MARK in old and MARK not in new, "the planted text is not where the old reason put it"
+    cut = "reason=OperationalError:Could not decode to UTF-8 column 'transcript_path'"
+    (whole,) = re.findall(r"reason=OperationalError:Could not decode[^\n]*", old)
+    assert new.count(cut) == 1 and new.replace(cut, whole) == old, "the reply differs beyond the reason"

@@ -66,7 +66,17 @@ from synapt.recall.core import (
     saved_facts_note,
     working_folder,
 )
-from synapt._models._utils import STORE_HINT, KindOnlyError, error_kind_line, sqlite_error_text
+from synapt._models._utils import (
+    STORE_HINT,
+    KindOnlyError,
+    ShownError,
+    ShownRuntimeError,
+    ShownValueError,
+    error_kind_line,
+    error_reason,
+    setting_number,
+    sqlite_error_text,
+)
 from synapt.recall.embeddings import EmbeddingUnavailable, get_embedding_provider
 from synapt.recall.hybrid import classify_query_intent, intent_search_params
 from synapt.recall.session_start import _pid_alive
@@ -107,7 +117,7 @@ _source_counter_failed_at: float | None = None
 _source_counter_failed_reason = ""
 
 
-class SourceCounterUnavailable(RuntimeError):
+class SourceCounterUnavailable(ShownRuntimeError):
     """The source token counter cannot be had now; the message is the line a search shows instead of the source part."""
 
 
@@ -300,9 +310,9 @@ def _reload_min_age_seconds() -> float:
     raw = os.environ.get("RECALL_RELOAD_MIN_AGE_S", "").strip()
     if not raw:
         return RELOAD_MIN_AGE_S
-    value = float(raw)
+    value = setting_number(raw)
     if not value >= 0 or value == float("inf"):
-        raise ValueError(f"RECALL_RELOAD_MIN_AGE_S must be a finite number >= 0, got {raw!r}")
+        raise ShownValueError(f"RECALL_RELOAD_MIN_AGE_S must be a finite number >= 0, got {raw!r}")
     return value
 _cached_loaded_at: float | None = None
 _reload_requested: bool = False
@@ -619,7 +629,7 @@ def _sqlite_store_unavailable(index_dir: Path, e: sqlite3.Error, text: str) -> "
     return RecallStoreUnavailable(f"recall store {index_dir} could not be read ({text})")
 
 
-class RecallStoreUnavailable(RuntimeError):
+class RecallStoreUnavailable(ShownRuntimeError):
     """The store at the named path is locked or damaged; the server stays up and the next call loads again."""
 
     # Whether the error it was made from may be chained to it: not where that error's text was left out.
@@ -675,9 +685,9 @@ def _idle_release_seconds() -> float:
     raw = os.environ.get("RECALL_IDLE_RELEASE_S", "").strip()
     if not raw:
         return DEFAULT_IDLE_RELEASE_S
-    value = float(raw)
+    value = setting_number(raw)
     if not value > 0 or value == float("inf"):
-        raise ValueError(f"RECALL_IDLE_RELEASE_S must be a positive finite number, got {raw!r}")
+        raise ShownValueError(f"RECALL_IDLE_RELEASE_S must be a positive finite number, got {raw!r}")
     return value
 
 
@@ -751,9 +761,9 @@ def _quick_late_keep_seconds() -> float:
     raw = os.environ.get("RECALL_QUICK_LATE_KEEP_S", "").strip()
     if not raw:
         return DEFAULT_QUICK_LATE_KEEP_S
-    value = float(raw)
+    value = setting_number(raw)
     if not value >= 0 or value == float("inf"):
-        raise ValueError(f"RECALL_QUICK_LATE_KEEP_S must be a non-negative finite number, got {raw!r}")
+        raise ShownValueError(f"RECALL_QUICK_LATE_KEEP_S must be a non-negative finite number, got {raw!r}")
     return value
 
 
@@ -772,9 +782,9 @@ def _quick_budget_seconds() -> float:
     raw = os.environ.get("RECALL_QUICK_BUDGET_S", "").strip()
     if not raw:
         return DEFAULT_QUICK_BUDGET_S
-    value = float(raw)
+    value = setting_number(raw)
     if not value > 0 or value == float("inf"):
-        raise ValueError(f"RECALL_QUICK_BUDGET_S must be a positive finite number, got {raw!r}")
+        raise ShownValueError(f"RECALL_QUICK_BUDGET_S must be a positive finite number, got {raw!r}")
     return value
 
 
@@ -1052,7 +1062,7 @@ def _query_freshness_line(index_dir: Path) -> str:
         except Exception as exc:
             result = QueryFreshnessResult(
                 state=QueryFreshnessState.ERROR,
-                reason=f"{type(exc).__name__}:{exc}",
+                reason=error_reason(exc),
             )
         ours = _only_our_write(before, probe)
         if result.index_changed:
@@ -4830,6 +4840,14 @@ def _still_hidden_note(node_id: str, path: Path, status: str) -> str:
             f"set its status to {status} too, or it can show the fact again.")
 
 
+# What recall_sync_memory says of a file it could not sync, in our words only: its failure is raised and shown whole.
+SAVE_FAILED_PREFIX = "Knowledge save failed: "
+SYNC_SAVE_FAILED_LINE = ("the save failed (its words are left out, as they can hold a network address or a stored "
+                         "text); sync again in a moment.")
+SYNC_FILE_HINT = ("check that the file is UTF-8 text whose frontmatter between the --- lines is YAML (a value holding "
+                  "': ' needs quotes), then sync again.")
+
+
 @_memory_op_tap("mem_write")
 def recall_save(
     content: str = "",
@@ -5200,7 +5218,7 @@ def _save_knowledge(
             + (f" {conflict_note}" if conflict_note else "")
         )
     except Exception as exc:
-        return SAVE_FAILED, f"Knowledge save failed: {exc}"
+        return SAVE_FAILED, f"{SAVE_FAILED_PREFIX}{exc}"
 
 
 def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
@@ -5323,12 +5341,15 @@ def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
                 # and an update that got its vector says "updated" and no "saved".
                 if getattr(result, "outcome", None) in SAVE_WROTE_THE_FACT:
                     synced += 1
+                elif result.startswith(SAVE_FAILED_PREFIX):
+                    # The save's own handler puts its error's text after these words, and that can hold a library's
+                    # text (a proxy address, a stored text SQLite quotes); the error below is shown whole.
+                    failures.append(f"{md_file}: {SYNC_SAVE_FAILED_LINE}")
                 else:
                     failures.append(f"{md_file}: {result.strip().splitlines()[0] if result.strip() else 'recall_save returned nothing'}")
 
             except Exception as exc:
-                detail = str(exc).splitlines()[0] if str(exc) else ""
-                failures.append(f"{md_file}: {type(exc).__name__}" + (f": {detail}" if detail else ""))
+                failures.append(f"{md_file}: {error_kind_line(exc, SYNC_FILE_HINT)}")
 
     summary = (
         f"Memory sync {'FAILED' if failures else 'complete'}: {synced} synced, {skipped} skipped, "
@@ -5336,7 +5357,7 @@ def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
         f"Read {', '.join(str(d) for d in dirs) or 'no directory'}."
     )
     if failures:
-        raise RuntimeError(summary + "\n" + "\n".join(f"  {line}" for line in failures))
+        raise ShownRuntimeError(summary + "\n" + "\n".join(f"  {line}" for line in failures))
     return summary
 
 
@@ -6003,6 +6024,32 @@ def recall_reload() -> str:
     )
 
 
+# What the tool door says of an error whose text it leaves out, after the error's kind. Our own words.
+DOOR_HINT = "its text is left out, as it can hold a network address or a stored text; call the tool again in a moment"
+
+
+def _door_text(name: str, exc: Exception, arguments_title: str | None) -> str:
+    """What a failed tool call replies, from the ToolError FastMCP made of the tool's error (its ``__cause__``).
+
+    FastMCP replies "Error executing tool NAME: " and the error's whole text, and a text can hold anything: a stored
+    text SQLite quotes, a proxy address a library could not parse. Shown whole: recall's own refusals (ShownError),
+    pydantic's account of the caller's own arguments (an error of the model titled arguments_title, the title of
+    the tool's published input schema; another model's error can quote a stored value), and a ToolError with no cause
+    (FastMCP's own, such as an unknown tool). SQLite's words are kept as sqlite_error_text gives them, so a lock or a
+    full disk is still named. Any other error, a plugin tool's too, shows its kind and DOOR_HINT.
+    """
+    from pydantic import ValidationError
+
+    cause = exc.__cause__
+    arguments = isinstance(cause, ValidationError) and arguments_title is not None and cause.title == arguments_title
+    if cause is None or arguments or isinstance(cause, ShownError):
+        return str(exc)
+    head = f"Error executing tool {name}: {type(cause).__name__}"
+    if isinstance(cause, sqlite3.Error):
+        return f"{head}: {sqlite_error_text(cause)}"
+    return f"{head} ({DOOR_HINT})"
+
+
 def _build_validating_fastmcp_class():
     """Build the ``ValidatingFastMCP`` class on first use.
 
@@ -6048,6 +6095,9 @@ def _build_validating_fastmcp_class():
         afterward (e.g. inside ``register_tools()``, which receives an
         already-built instance) has no effect; the handler reference was
         already captured at construction time.
+
+        It is also the door every failed call's reply passes, a plugin
+        tool's too: ``_door_text`` says what of the error is shown.
         """
 
         async def call_tool(self, name: str, arguments: dict) -> object:
@@ -6064,8 +6114,12 @@ def _build_validating_fastmcp_class():
             _call_started()  # counted, so an idle release never drops the index under a call
             try:
                 return await super().call_tool(name, arguments)
+            except ToolError as exc:
+                shown = _door_text(name, exc, (tool.inputSchema or {}).get("title") if tool is not None else None)
             finally:
                 _call_finished()
+            # Past the except block, so the error the text was cut from is neither chained nor its context.
+            raise ToolError(shown)
 
     return ValidatingFastMCP
 
