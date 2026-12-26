@@ -420,6 +420,13 @@ All notable changes to synapt are documented here.
   fetch tiktoken's o200k_base file,** and say so, instead of failing every run there.
   They ask tiktoken once per run and stop waiting after 20 seconds. Any other error
   still fails them, and in CI (`CI=true`) the missing file fails them too.
+- **Six tests no longer leave files outside their own folders.** Two left a store
+  (`.synapt/recall/knowledge.jsonl`) at the root of the temp folder, where tests run later
+  under that folder could find it; one wrote a direct message from "a" to "b" under the
+  home folder's `.synapt/channels`; two took the build lock `recall-build.lock` in the home
+  folder's `.synapt`; one left a `build.lock` in the folder that all tests of a run share.
+  Files that earlier runs left there stay until they are removed by hand; nothing here
+  removes them.
 
 ## [0.31.0] - 2026-12-24
 
