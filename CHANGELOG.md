@@ -5,6 +5,17 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **Recall run in a git worktree beside its main folder uses the main folder's store, not one
+  it happens to find above.** A worktree made beside its main folder (`projects/repo-feat`
+  next to `projects/repo`) never passes the main folder on the way up, so recall looked on
+  to the home folder, or to the top of the disk outside it, and used the first `.synapt`
+  store it met: one in a shared projects folder, or one left at the temp folder's root. It
+  now looks no further than the workspace the worktree lies in, or the worktree itself, and
+  with no store there uses the main folder's, as a worktree inside its main folder always
+  did. `GRIPSPACE_ROOT`, `SYNAPT_RECALL_ROOT` and the saved root marker are read as before.
+  Entries written from such a worktree before stay where they are, in
+  `.synapt/recall/worktrees/<worktree folder name>/` in the folder above, and recall run in
+  the worktree no longer sees them; nothing is moved or deleted.
 - **A split store answers its first search after a rest much sooner; a store that was never
   split sees no change.** Before the first search answers, the load reads the text of every
   chunk to decide whether vectors need building. A store split into shards with
