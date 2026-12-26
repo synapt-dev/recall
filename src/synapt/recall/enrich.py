@@ -21,7 +21,11 @@ from typing import Iterator
 from synapt.recall.journal import (
     JournalEntry,
     append_entry,
+    _journal_flag,
+    _journal_line_object,
     _journal_path,
+    _read_all_entries,
+    _read_all_session_ids,
 )
 from synapt.recall.core import (
     parse_transcript,
@@ -326,19 +330,12 @@ def iter_enrichable_entries(
     if not path.exists():
         return
 
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = JournalEntry.from_dict(json.loads(line))
-            except (json.JSONDecodeError, KeyError, TypeError):
-                continue
-            if entry.auto and not entry.enriched and not (
-                entry.done or entry.decisions or entry.next_steps
-            ):
-                yield entry
+    # The journal's own reader passes over a damaged line.
+    for entry in _read_all_entries(path):
+        if entry.auto and not entry.enriched and not (
+            entry.done or entry.decisions or entry.next_steps
+        ):
+            yield entry
 
 
 def _detect_content_type(transcript_text: str) -> str:
@@ -812,20 +809,7 @@ def enrich_transcript_segments(
     journal_path = _journal_path(project_dir)
 
     # Check which segment IDs already exist in journal
-    existing_sids: set[str] = set()
-    if journal_path.exists():
-        with open(journal_path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    d = json.loads(line)
-                    sid = d.get("session_id", "")
-                    if sid:
-                        existing_sids.add(sid)
-                except (json.JSONDecodeError, TypeError):
-                    continue
+    existing_sids = _read_all_session_ids(journal_path)
 
     segments = _segment_transcript(transcript_path, gap_minutes=gap_minutes)
     if not segments:
@@ -928,20 +912,19 @@ def enrich_all(
     all_journaled: set[str] = set()
     existing_non_auto: set[str] = set()
     if journal_path.exists():
-        with open(journal_path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    d = json.loads(line)
-                    sid = d.get("session_id", "")
-                    if sid:
-                        all_journaled.add(sid)
-                    if not d.get("auto", False) and sid:
-                        existing_non_auto.add(sid)
-                except (json.JSONDecodeError, TypeError):
-                    continue
+        # Bytes, one line at a time: a damaged line is passed over.
+        for line in journal_path.read_bytes().split(b"\n"):
+            d = _journal_line_object(line)
+            if d is None:
+                continue
+            try:
+                sid = d.get("session_id", "")
+                if sid:
+                    all_journaled.add(sid)
+                if not _journal_flag(d.get("auto", False)) and sid:
+                    existing_non_auto.add(sid)
+            except TypeError:
+                continue
 
     # Backfill: create auto-stubs for archived transcripts with no journal entry
     _backfill_stubs(project_dir, journal_path, all_journaled)

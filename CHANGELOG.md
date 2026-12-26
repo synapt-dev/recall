@@ -197,6 +197,39 @@ All notable changes to synapt are documented here.
   `synapt recall pack fetch` stopped with a Python traceback. They now print the one sentence
   that names the line and the file and points to `synapt recall pack repair`, and exit with
   code 1. Nothing in the pack folder is changed.
+- **Tidying the journal no longer deletes a line it cannot read, and such a line no longer
+  stops reading the journal.** At every session start recall tidies `journal.jsonl`,
+  removing copies and sorting by time. A line it could not read (cut short, not JSON, JSON
+  but no entry, or missing its time) was left out of the tidied file, so it was gone for
+  good. A line that was no UTF-8, JSON that was a list or a number, or an entry whose time
+  was not text, a text holding half of an emoji alone (recall writes one, as `\ud83d`,
+  when a focus or a done item was cut inside an emoji), or a list such as `done` holding
+  an item that is not text (`[5]`, `[null]`, an object) stopped the tidy or a reading of
+  the journal with an error: the
+  handoff at session start, `synapt recall build`, the enrichment, and an import of an
+  archive whose journal held a line that was no UTF-8. Two lines that read the same
+  counted as copies even when one held a field this version does not know or a value of
+  the wrong type, so one of them was removed. Now every reader in recall skips a line it
+  cannot read, the build and the enrichment included, and the tidy keeps it exactly as it
+  was, after the readable entries, in its own order. An import carries such a line over
+  byte for byte, and once however often it runs; channel files and dedup decisions are
+  merged the same way. Any other field of the
+  wrong type is read as empty (a text where a list belongs as a list of that text), and
+  an item of a list that is not text is dropped while the text items stay, so its entry
+  is no longer skipped, and every kept line is written back with its own bytes. A flag
+  (`auto`, `enriched`, `repair`) is true only when it is `true`: an entry whose `auto` was
+  the text `"false"`, a number, a list or an object counted as written by recall, so the
+  tidy removed it beside a manual entry of its session, and now it is read as false and
+  kept, by the enrichment too. Half of
+  an emoji alone is read as the replacement sign U+FFFD, as in a transcript, so its entry
+  is shown at session start and found by search; the line on disk keeps it.
+  Two lines are copies only when reading lost nothing that tells them apart.
+  A damaged line alone never makes the journal rewrite, tidying twice gives the same
+  file, and this holds on Windows too, where the journal is rewritten in place. A line or
+  an entry that an earlier tidy removed is gone, and nothing here brings it back. Not yet
+  covered: the session start does not say that it kept a line it could not read, and the
+  dashboard's memento pages read the journal on their own, so a JSON list there, or a
+  time that is a number, can still fail those pages.
 - **A stopped journal compaction no longer loses your journal.** Compaction rewrote
   `journal.jsonl` in place, so a session-start hook or import that was killed partway
   through left the journal cut short: the handoff and every checkpoint after the stop

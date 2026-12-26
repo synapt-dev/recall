@@ -7149,27 +7149,20 @@ def parse_journal_entries(journal_path: Path) -> list[TranscriptChunk]:
     Returns:
         List of TranscriptChunks, one per selected journal entry.
     """
-    from synapt.recall.journal import JournalEntry
+    from synapt.recall.journal import _read_all_entries
     from synapt.recall.scrub import scrub_text
 
     if not journal_path.exists():
         return []
 
-    # Phase 1: Read all entries, grouped by session_id
+    # Phase 1: Read all entries, grouped by session_id. The journal's own
+    # reader passes over a damaged line, so one cannot stop the build.
     entries_by_session: dict[str, list] = {}
-    with open(journal_path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = JournalEntry.from_dict(json.loads(line))
-            except (json.JSONDecodeError, KeyError, TypeError):
-                continue
-            if not entry.has_content():
-                continue
-            key = entry.session_id or entry.timestamp
-            entries_by_session.setdefault(key, []).append(entry)
+    for entry in _read_all_entries(journal_path):
+        if not entry.has_content():
+            continue
+        key = entry.session_id or entry.timestamp
+        entries_by_session.setdefault(key, []).append(entry)
 
     # Phase 2: For each session, drop auto-stubs if a better entry exists
     selected = []

@@ -18,10 +18,7 @@ def read_entry(line: bytes | str) -> dict | None:
     """
     try:
         text = line.decode("utf-8", "replace") if isinstance(line, bytes) else line
-        entry = json.loads(text)
-        if "\\ud" in text or "\\uD" in text:
-            whole = json.dumps(entry, ensure_ascii=False).encode("utf-16", "surrogatepass").decode("utf-16", "replace")
-            entry = json.loads(whole)
+        entry = whole_signs(json.loads(text), text)
     except (ValueError, RecursionError):  # no JSON, or nested too deep to read
         return None
     if not isinstance(entry, dict):
@@ -43,6 +40,16 @@ def read_entry(line: bytes | str) -> dict | None:
             for part in _dicts(block.get("content")):
                 _strings(part, "text")
     return entry
+
+
+def whole_signs(value, text: str):
+    """*value*, read by json from *text*, with each half of an emoji that stands alone as U+FFFD, in keys and values
+    at any depth. Two halves side by side are the one emoji they make. Only an escape ("\\ud83d") holds a half.
+    """
+    if "\\ud" not in text and "\\uD" not in text:
+        return value
+    whole = json.dumps(value, ensure_ascii=False).encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return json.loads(whole)
 
 
 def _dicts(content) -> list[dict]:
