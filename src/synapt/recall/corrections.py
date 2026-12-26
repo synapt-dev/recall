@@ -80,7 +80,7 @@ def read_corrections(project: Path | None = None) -> list[dict]:
         return []
 
     entries = []
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8", errors="replace") as f:  # a line cut inside a letter fails as JSON below
         for line in f:
             line = line.strip()
             if not line:

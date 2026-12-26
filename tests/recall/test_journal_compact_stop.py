@@ -27,11 +27,10 @@ from synapt.recall.journal import JournalEntry
 ENTRIES = 31
 SRC = str(Path(journal_mod.__file__).resolve().parents[2])
 
-# The child stops (or pauses) at the Nth json.dumps call made without
-# keyword arguments: that is the rewrite's own write of one entry.  The
-# dedup step's json.dumps(..., sort_keys=True) is not counted.
+# The child stops (or pauses) at its Nth write to the second file, the one
+# the tidy renames over the journal: it holds the lock there.
 CHILD = r"""
-import json, os, signal, sys, time
+import os, signal, sys, time
 from pathlib import Path
 import synapt.recall.journal as j
 
@@ -39,24 +38,31 @@ path, mode, stop_at = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 tag = sys.argv[4] if len(sys.argv) > 4 else ""
 seen = [0]
 
-class Shim:
+class Paused:
+    def __init__(self, f):
+        self._f = f
     def __getattr__(self, name):
-        return getattr(json, name)
-    def dumps(self, obj, **kw):
-        if not kw:
-            seen[0] += 1
-            if seen[0] == stop_at:
-                if mode == "kill":
-                    os.kill(os.getpid(), getattr(signal, "SIGKILL", 9))
-                    os._exit(9)
-                (path.parent / ("ready" + tag)).touch()
-                while not (path.parent / ("go" + tag)).exists():
-                    time.sleep(0.02)
-        return json.dumps(obj, **kw)
+        return getattr(self._f, name)
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return self._f.__exit__(*a)
+    def write(self, s):
+        seen[0] += 1
+        if seen[0] == stop_at:
+            if mode == "kill":
+                os.kill(os.getpid(), getattr(signal, "SIGKILL", 9))
+                os._exit(9)
+            (path.parent / ("ready" + tag)).touch()
+            while not (path.parent / ("go" + tag)).exists():
+                time.sleep(0.02)
+        return self._f.write(s)
 
-j.json = Shim()
+real_fdopen = os.fdopen
+os.fdopen = lambda *a, **kw: Paused(real_fdopen(*a, **kw))
 j.compact_journal(path)
 """
+
 
 APPEND = r"""
 import sys
@@ -250,13 +256,10 @@ def test_append_waiting_on_the_lock_during_compact_is_kept(tmp_path):
     """A second process appends while compact holds the lock mid-rewrite."""
     path = _store(tmp_path)
     env = _env(tmp_path)
-    compactor = subprocess.Popen([sys.executable, "-c", CHILD, str(path), "pause", "10"], env=env)
+    compactor = subprocess.Popen([sys.executable, "-c", CHILD, str(path), "pause", "1"], env=env)
     writer = None
     try:
-        deadline = time.monotonic() + 60
-        while not (tmp_path / "ready").exists():
-            assert compactor.poll() is None and time.monotonic() < deadline
-            time.sleep(0.02)
+        _wait_for(tmp_path / "ready", compactor)
         writer = subprocess.Popen([sys.executable, "-c", APPEND, str(path)], env=env)
         time.sleep(1.0)
         assert writer.poll() is None, "append did not wait for compact's lock"
@@ -275,7 +278,9 @@ def test_append_waiting_on_the_lock_during_compact_is_kept(tmp_path):
 def _wait_for(flag: Path, proc: subprocess.Popen) -> None:
     deadline = time.monotonic() + 60
     while not flag.exists():
-        assert proc.poll() is None and time.monotonic() < deadline
+        assert proc.poll() is None, (
+            f"child ended (rc {proc.returncode}) before its pause point {flag.name}")
+        assert time.monotonic() < deadline, f"pause point {flag.name} not reached in 60 s"
         time.sleep(0.02)
 
 
@@ -289,12 +294,13 @@ def test_compact_waiting_on_the_lock_does_not_rename_old_entries_back(tmp_path):
     """
     path = _store(tmp_path)
     env = _env(tmp_path)
-    first = subprocess.Popen([sys.executable, "-c", CHILD, str(path), "pause", "10", "1"], env=env)
+    first = subprocess.Popen([sys.executable, "-c", CHILD, str(path), "pause", "1", "1"], env=env)
     second = None
     try:
         _wait_for(tmp_path / "ready1", first)
-        # The second one pauses at its first rewrite entry, which it reaches
-        # only if it woke on the old file (the new one has nothing to remove).
+        # The second one pauses at the write of its second file, which it
+        # reaches only if it woke on the old file (the new one has nothing to
+        # remove).
         second = subprocess.Popen([sys.executable, "-c", CHILD, str(path), "pause", "1", "2"], env=env)
         time.sleep(1.0)
         assert second.poll() is None, "second compact did not wait for the first one's lock"
@@ -375,7 +381,7 @@ def test_merge_waiting_on_the_lock_during_compact_is_kept(tmp_path):
         timestamp="2026-03-02T00:00:00+00:00", session_id="merged", focus="imported").to_dict()) + "\n",
         encoding="utf-8")
     env = _env(tmp_path)
-    compactor = subprocess.Popen([sys.executable, "-c", CHILD, str(path), "pause", "10"], env=env)
+    compactor = subprocess.Popen([sys.executable, "-c", CHILD, str(path), "pause", "1"], env=env)
     merger = None
     try:
         _wait_for(tmp_path / "ready", compactor)

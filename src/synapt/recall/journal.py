@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from synapt.recall._transcript_line import read_entry
+from synapt.recall._transcript_line import read_entry, whole_signs
 from synapt.recall.core import (
     project_index_dir,
     project_transcript_dir,
@@ -523,17 +523,7 @@ def read_entries(path: Path | None = None, n: int = 5) -> list[JournalEntry]:
 
 def _read_all_entries(path: Path) -> list[JournalEntry]:
     """Read every entry from a journal JSONL file."""
-    entries = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entries.append(JournalEntry.from_dict(json.loads(line)))
-            except (json.JSONDecodeError, TypeError):
-                continue
-    return entries
+    return _parse_journal_bytes(path.read_bytes())[0]
 
 
 def _entry_richness(entry: JournalEntry) -> tuple:
@@ -592,7 +582,9 @@ def _dedup_entries(entries: list[JournalEntry]) -> list[JournalEntry]:
     return list(best.values()) + no_sid
 
 
-def _compact_for_storage(entries: list[JournalEntry]) -> list[JournalEntry]:
+def _compact_for_storage(
+    entries: list[JournalEntry], lost: list[str] | None = None,
+) -> list[JournalEntry]:
     """Choose which entries journal.jsonl keeps on disk.
 
     Storage is not the read view. :func:`_dedup_entries` serves one entry per
@@ -604,12 +596,16 @@ def _compact_for_storage(entries: list[JournalEntry]) -> list[JournalEntry]:
     2. an auto entry whose session has a manual entry;
     3. in a session with only auto entries, every auto but the newest.
 
-    Entries without a session_id follow rule 1 only.
+    Entries without a session_id follow rule 1 only.  *lost* holds, for each
+    entry, what reading its line dropped or changed (see :func:`_lost_in_reading`);
+    two rows are identical only when that is the same too.
     """
     seen_rows: set[str] = set()
     unique: list[JournalEntry] = []
-    for entry in entries:
+    for i, entry in enumerate(entries):
         row = json.dumps(entry.to_dict(), sort_keys=True)
+        if lost is not None:
+            row += "\n" + lost[i]
         if row in seen_rows:
             continue
         seen_rows.add(row)
@@ -658,6 +654,10 @@ def compact_journal(path: Path | None = None) -> int:
     cannot sneak in entries that would be silently dropped; see
     :func:`_open_locked` for the waiters that wake on the renamed-over file.
 
+    A line that cannot be read is kept as it was, after the good ones (see
+    :func:`_parse_journal_bytes`); it never causes a rewrite on its own and is
+    never counted as removed.
+
     Note: entries with session_id="" are removed only when they are an exact
     copy of an earlier row; they are never collapsed by session.
 
@@ -693,36 +693,145 @@ def compact_journal(path: Path | None = None) -> int:
         if f.seek(0, 2) == 0:  # seek to EOF; position 0 means file is empty
             return 0
         f.seek(0)  # reset to start for reading
-        entries = []
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entries.append(JournalEntry.from_dict(json.loads(line)))
-            except (json.JSONDecodeError, TypeError):
-                continue
-        deduped = _compact_for_storage(entries)
+        # Read bytes, not text: a line that is no UTF-8 must not stop the
+        # whole tidy, and it has to go back into the file as it was.
+        entries, damaged, own = _parse_journal_bytes(f.buffer.read())
+        deduped = _compact_for_storage(
+            entries, [_lost_in_reading(e, line) for e, line in zip(entries, own)])
         removed = len(entries) - len(deduped)
         if removed == 0:
             return 0
         deduped.sort(key=lambda e: _timestamp_order(e.timestamp))
-        text = "".join(json.dumps(entry.to_dict()) + "\n" for entry in deduped)
+        # A kept entry goes back as its own line: a value read as empty, or a
+        # key this version does not know, is not the reader's to drop.
+        # By id(): this holds only while _compact_for_storage hands back the
+        # entry objects it was given, never copies of them.
+        line_of = {id(entry): line for entry, line in zip(entries, own)}
+        text = b"".join(line_of[id(entry)] + b"\n" for entry in deduped)
+        # A line the reader could not read is kept, byte for byte, after the
+        # good ones and in the order it had among the damaged.  Every reader
+        # sorts what it reads, so where it stands changes nothing it shows.
+        data = text + b"".join(line + b"\n" for line in damaged)
         if not _RENAME_OVER_OPEN:
-            f.seek(0)
-            f.truncate(0)  # explicit arg: truncate to zero bytes regardless of buffer position
-            f.write(text)
-            f.flush()
+            f.buffer.seek(0)
+            f.buffer.truncate(0)
+            f.buffer.write(data)
+            f.buffer.flush()
             return removed
         # The lock on f is the lock _replace_text asks for: every compaction
         # holds it on the file at path, so the second name has one writer.
+        # Bytes, not text: a damaged line may be no UTF-8.
         from synapt.recall.archive import _replace_text
         try:
-            _replace_text(path, text)
+            _replace_text(path, data)
         except OSError:
             half.unlink(missing_ok=True)
             return 0
     return removed
+
+
+def _parse_journal_bytes(
+    raw: bytes,
+) -> tuple[list[JournalEntry], list[bytes], list[bytes]]:
+    """Split a journal's bytes into the entries read and the lines that could not be.
+
+    A damaged line is one that is no strict UTF-8, no JSON, JSON but no object,
+    or an object JournalEntry will not take: a needed field missing, a time
+    that is not text, or a session that is a list or an object (the readers
+    sort by the time and hash the session).  Any other wrong type is read: a
+    text where a list belongs is a list of that text, an item of a list that is
+    not text is dropped, and every other wrong value, null among them, is the
+    field's empty value; a flag is true only when it is true.  Half of an
+    emoji that stands alone is read as U+FFFD (see
+    :func:`_journal_line_object`).  A damaged line comes back as it stood,
+    without its line end; blank lines are dropped.  The third list holds
+    each entry's own line, in the order of the entries.
+    """
+    entries: list[JournalEntry] = []
+    damaged: list[bytes] = []
+    own: list[bytes] = []
+    for line in raw.split(b"\n"):
+        if not line.strip():
+            continue
+        d = _journal_line_object(line)
+        try:
+            if d is None:
+                raise TypeError("not an object")
+            entry = JournalEntry.from_dict(d)
+            if not isinstance(entry.timestamp, str):
+                raise TypeError("timestamp is not text")
+            if isinstance(entry.session_id, (list, dict)):
+                raise TypeError("session_id cannot be one")
+            for name, kind in _JOURNAL_FIELD_TYPES.items():
+                value = getattr(entry, name)
+                if kind is list and isinstance(value, str):
+                    setattr(entry, name, [value])
+                elif not isinstance(value, kind):
+                    setattr(entry, name, kind())
+                elif kind is list and not all(isinstance(v, str) for v in value):
+                    # Recall writes text here and the readers join, strip and
+                    # split the items, so an item that is not text is dropped.
+                    setattr(entry, name, [v for v in value if isinstance(v, str)])
+            for name in ("auto", "enriched", "repair"):
+                setattr(entry, name, _journal_flag(getattr(entry, name)))
+            entries.append(entry)
+            own.append(line)
+        except TypeError:
+            damaged.append(line)
+    return entries, damaged, own
+
+
+def _journal_flag(value: object) -> bool:
+    """A flag (auto, enriched, repair) as the journal reads it.
+
+    Only true is true.  Any other value, the text "false" among them, is
+    false, the empty value every field of a wrong type is read as: an entry
+    whose auto flag cannot be read counts as written by a person, so the tidy
+    keeps it.
+    """
+    return value is True
+
+
+# The type each journal field is read as.  The flags (auto, enriched, repair)
+# are read by :func:`_journal_flag`.
+_JOURNAL_FIELD_TYPES = {
+    "timestamp": str, "session_id": str, "branch": str, "focus": str,
+    "griptree": str, "agent_id": str, "done": list, "decisions": list,
+    "next_steps": list, "files_modified": list, "git_log": list,
+}
+
+
+def _lost_in_reading(entry: JournalEntry, line: bytes) -> str:
+    """What reading *line* into *entry* dropped or changed, as one string.
+
+    The keys JournalEntry does not know, and the values it read as something
+    else (a wrong type).  A line written out with the defaults filled in loses
+    nothing, so it is still a copy of the short line it came from.
+    """
+    d = _journal_line_object(line, whole=False) or {}
+    fields = JournalEntry.__dataclass_fields__
+    return json.dumps(
+        {k: v for k, v in d.items() if k not in fields or getattr(entry, k) != v},
+        sort_keys=True)
+
+
+def _journal_line_object(line: bytes, whole: bool = True) -> dict | None:
+    """The JSON object on one journal line, or None when the line holds none.
+
+    None for a line that is no strict UTF-8, no JSON, JSON but no object, a
+    number json will not convert (ValueError) or nesting too deep (RecursionError).
+    Half of an emoji written alone as an escape ("\\ud83d") is read as U+FFFD,
+    as a transcript line is (the readers hash, store and print the text); with
+    *whole* false it is read as it stands, so two lines apart only in it differ.
+    """
+    try:
+        text = line.decode("utf-8")
+        d = json.loads(text)
+        if whole:
+            d = whole_signs(d, text)
+    except (UnicodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return None
+    return d if isinstance(d, dict) else None
 
 
 def format_for_session_start(entry: JournalEntry) -> str:
@@ -1091,7 +1200,7 @@ def repair_journal(path: Path | None = None, dry_run: bool = False) -> dict:
     # Raw line count is reported alongside the parsed entry count on purpose.
     # Unparseable lines are skipped silently, so a store whose line count
     # exceeds its entry count has lost records that no other number reveals.
-    with open(path, encoding="utf-8") as f:
+    with open(path, "rb") as f:
         report["line_count"] = sum(1 for line in f if line.strip())
 
     entries = _read_all_entries(path)
@@ -1435,18 +1544,14 @@ def _read_all_session_ids(journal_path: Path) -> set[str]:
     ids: set[str] = set()
     if not journal_path.exists():
         return ids
-    with open(journal_path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                d = json.loads(line)
-                sid = d.get("session_id", "")
-                if sid:
-                    ids.add(sid)
-            except (json.JSONDecodeError, TypeError):
-                continue
+    for line in journal_path.read_bytes().split(b"\n"):
+        d = _journal_line_object(line)
+        sid = d.get("session_id", "") if d else ""
+        try:
+            if sid:
+                ids.add(sid)
+        except TypeError:
+            continue
     return ids
 
 
