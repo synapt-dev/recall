@@ -582,6 +582,12 @@ write before it does:
 
 `synapt recall setup` remains available as the explicit recall-scoped equivalent.
 
+To switch automatic capture off, put a file named `no-auto-capture` in a folder's `.synapt/recall` folder, at
+the top of a git checkout for the whole checkout. It holds for that folder and every folder below it, up to the
+checkout's top, a subfolder with a store of its own included, and the one in the store recall uses holds wherever
+that store lies. It stops what the `SessionStart` and `PreCompact` hooks capture; session start then prints one line
+naming the file. Commands you type by hand, such as `synapt recall build`, still work. To undo it, delete the file.
+
 ## Product tiers
 
 synapt is one memory system with a clear adoption ladder:

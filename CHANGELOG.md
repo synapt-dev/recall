@@ -138,6 +138,12 @@ All notable changes to synapt are documented here.
 - **The Claude Code and Codex plugins are now 0.3.1, so an update brings their new start hook.** The hook that
   starts recall after a compaction is a file of the plugin, and Claude Code keeps the copy it has until the
   plugin's version changes. A release now stops if a plugin's files changed and its version did not.
+- **A `no-auto-capture` file holds for every folder below it, up to the checkout's top.** Put in
+  `.synapt/recall` at the top of a git checkout, it now switches automatic capture off in every
+  subfolder too, one with a store of its own included; the one in the store in use still counts. In
+  0.31.1 only the file in the store in use counted, so a subfolder with its own store went on
+  capturing under a no at the top. Session start now prints one line naming the file instead of
+  saying nothing; `stats` and `setup` name it too. Commands typed by hand still work.
 
 ### Fixed
 - **A build after a first search makes the vectors at once.** With search by meaning installed, `synapt recall
