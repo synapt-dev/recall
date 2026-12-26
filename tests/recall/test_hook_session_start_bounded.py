@@ -365,6 +365,7 @@ class TestSessionStartContinuityPolicy:
             tmp_path.resolve(),
             include_continuity=False,
             current_session_id="hook-test-session",
+            reminders_to_mark=[],
         )
         assert "ambient" in out
 

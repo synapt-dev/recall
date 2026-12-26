@@ -4280,7 +4280,8 @@ def cmd_remind(args: argparse.Namespace) -> None:
         add_reminder,
         clear_and_say,
         read_reminders,
-        pop_pending,
+        get_pending,
+        mark_written,
         format_for_session_start,
         said_for_failure,
         unread_sentence,
@@ -4288,13 +4289,19 @@ def cmd_remind(args: argparse.Namespace) -> None:
 
     if args.pending:
         try:
-            pending = pop_pending()  # Single load-save cycle
+            pending = get_pending()
         except (RemindersUnreadable, OSError) as exc:
             print(f"Reminders: {said_for_failure(exc)}")  # one line, exit 0: a hook runs this
             return
         if not pending:
             return  # Silent — no reminders (hook context)
-        print(format_for_session_start(pending))
+        _print_facts_on_any_terminal()
+        text = format_for_session_start(pending)
+        print(text, flush=True)
+        try:  # only what was written out is shown; a print that failed took nothing out
+            mark_written(pending, text)
+        except (RemindersUnreadable, OSError) as exc:
+            print(f"Reminders: {said_for_failure(exc)}", file=sys.stderr)
         return
 
     if args.list:
@@ -4874,6 +4881,7 @@ def generate_startup_context(
     *,
     include_continuity: bool = True,
     current_session_id: str | None = None,
+    reminders_to_mark: list | None = None,
 ) -> list[str]:
     """Generate startup context lines for any tool (Claude, Codex, etc.).
 
@@ -4891,6 +4899,9 @@ def generate_startup_context(
     and cmd_startup (Codex / tool-agnostic startup). Side effects like
     background indexing, archiving, and enrichment are NOT included here;
     those belong in cmd_hook which runs inside Claude's hook lifecycle.
+
+    With *reminders_to_mark* the pending reminders are read, not taken out: they are put in that list, for the
+    caller to mark with reminders.mark_written once its text is written out. Without it they are taken out here.
     """
     continuity_lines: list[str] = []
     lines: list[str] = []
@@ -5135,10 +5146,14 @@ def generate_startup_context(
     # 7. Pending reminders
     try:
         from synapt.recall.reminders import (
-            RemindersUnreadable, pop_pending, said_for_failure, format_for_session_start as fmt_reminders,
+            RemindersUnreadable, get_pending, pop_pending, said_for_failure, format_for_session_start as fmt_reminders,
         )
         try:
-            pending = pop_pending()
+            if reminders_to_mark is None:
+                pending = pop_pending()
+            else:
+                pending = get_pending()
+                reminders_to_mark.extend(pending)
         except (RemindersUnreadable, OSError) as exc:
             pending = []
             lines.append(f"Reminders: {said_for_failure(exc)}")
@@ -5350,7 +5365,9 @@ def cmd_startup(args: argparse.Namespace) -> None:
         or os.environ.get("SYNAPT_SESSION_ID")
         or None
     )
-    context_lines = generate_startup_context(project, current_session_id=current_session_id)
+    reminders: list = []
+    context_lines = generate_startup_context(project, current_session_id=current_session_id,
+                                             reminders_to_mark=reminders)
 
     if not context_lines:
         if getattr(args, "json", False):
@@ -5359,7 +5376,8 @@ def cmd_startup(args: argparse.Namespace) -> None:
 
     if getattr(args, "json", False):
         import json
-        print(json.dumps({"context": "\n".join(context_lines)}, indent=2))
+        written = "\n".join(context_lines)  # looked through for the reminders before JSON escapes their letters
+        print(json.dumps({"context": written}, indent=2), flush=True)
     elif getattr(args, "compact", False):
         # The compact form is embedded directly into a runtime prompt. Give it
         # the same source-aware byte budget as SessionStart before flattening;
@@ -5383,10 +5401,17 @@ def cmd_startup(args: argparse.Namespace) -> None:
                 .rstrip()
                 + suffix
             )
-        print(compact)
+        written = compact
+        print(written, flush=True)
     else:
-        for line in context_lines:
-            print(line)
+        written = "\n".join(context_lines)
+        print(written, flush=True)
+    # As the hook: only a reminder in what was written out is shown.
+    try:
+        from synapt.recall.reminders import mark_written
+        mark_written(reminders, written)
+    except Exception:
+        pass
 
 
 def cmd_grep_intercept(args: argparse.Namespace) -> None:
@@ -5596,11 +5621,13 @@ def cmd_hook(args: argparse.Namespace) -> None:
 
         # 3. Surface startup context from EXISTING state (shared with
         #    cmd_startup for Codex parity) ...
+        reminders: list = []
         with run.phase("context"):
             lines = generate_startup_context(
                 project,
                 include_continuity=include_continuity,
                 current_session_id=str(payload.get("session_id") or "") or None,
+                reminders_to_mark=reminders,
             )
 
         # 4. ... rendered inside the byte budget, head line first, full text
@@ -5609,6 +5636,13 @@ def cmd_hook(args: argparse.Namespace) -> None:
             text = render_wake(lines, source=source, run=run,
                                warning=warning, banners=banners)
         sys.stdout.write(text)
+        sys.stdout.flush()
+        # Only a reminder in the text written out is shown: one the clip withheld stays for the next session.
+        try:
+            from synapt.recall.reminders import mark_written
+            mark_written(reminders, text)
+        except Exception:
+            pass
 
         # 5. Dev-loop activation prompt — deterministic hook replaces
         #    unreliable skill auto-activation (~20%). The agent reads this

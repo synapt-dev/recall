@@ -113,6 +113,21 @@ All notable changes to synapt are documented here.
   archive. An older version of a fact you changed can stand in
   the list too, if the change was made by a release that kept no date for it; read it with
   `--show`, then drop it, or leave it.
+- **A reminder is taken out of the file only after it was written out.** `remind --pending`
+  and the session start took the pending reminders out of `reminders.json` first and printed
+  after, so a print that failed (a closed pipe, or with `--pending` a terminal whose code page
+  has no sign for a letter in a reminder) lost every reminder it was about to show, and the
+  session start also took out the reminders past the eight it shows. Now the reminders are
+  read, printed, and marked after the print by id in a file read again, so a reminder another
+  session added meanwhile stays; a once-only reminder still goes after it is shown and a sticky
+  one still counts up. The session start leaves the reminders it withheld in the file for a
+  later start; with eight or more sticky ones ahead of it a once-only reminder is not reached
+  there, and `remind --pending` shows it. `--pending` prints a letter the terminal cannot show
+  as its escape (such as `\U0001f680`). Reminders a failed print or the clip already took out cannot be brought back.
+  As it stays: the MCP tool's `recall_remind` with `pending` takes them out when it answers, as
+  before, and two sessions starting at the same moment can still show one reminder in both
+  or lose one that was added between them, until that is mended on its own. A start that is
+  stopped between its print and its mark shows those reminders once more next time.
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is
   concerned; a store in one file has no `CURRENT` and was never affected. In a split store, recall keeps
