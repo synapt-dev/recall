@@ -2383,9 +2383,23 @@ class RecallDB:
         rewind_offset: int,
         chunks: list[TranscriptChunk],
         cursor: dict,
+        retire_other_generations: bool = False,
     ) -> None:
-        """Atomically replace one reparsed tail and advance its cursor."""
+        """Atomically replace one reparsed tail and advance its cursor.
+
+        ``retire_other_generations`` also takes away the session's rows and cursors under every other source key,
+        in the same transaction, so a replaced source never leaves a moment with neither generation searchable.
+        """
         with self._conn:
+            if retire_other_generations:
+                self._conn.execute(
+                    "DELETE FROM query_tail_chunks WHERE session_id = ? AND source_key != ?",
+                    (session_id, source_key),
+                )
+                self._conn.execute(
+                    "DELETE FROM query_tail_cursors WHERE session_id = ? AND source_key != ?",
+                    (session_id, source_key),
+                )
             self._conn.execute(
                 "DELETE FROM query_tail_chunks "
                 "WHERE source_key = ? AND byte_offset >= ?",
