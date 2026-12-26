@@ -412,6 +412,11 @@ def rebuild_and_publish(
         # Asked of CURRENT and not of a flag: the stop can land just after the switch, and then this
         # copy is the live one.
         if part:
+            # Our own writing handle, closed whatever CURRENT says: Windows cannot delete an open file, so a kept copy
+            # left open here would outlive the next build's gc_old_generations. A copy that went live closed it
+            # already, and a second close does nothing.
+            if part.get("db") is not None:
+                part["db"].close()
             try:
                 live = read_current_generation(index_dir)
             except OSError as exc:
@@ -420,8 +425,6 @@ def rebuild_and_publish(
                 logger.warning("Kept the part copy %s: the index pointer could not be read: %s", part["name"], exc)
             else:
                 if live != part["name"]:
-                    if part.get("db") is not None:
-                        part["db"].close()  # Windows cannot delete an open file
                     shutil.rmtree(generation_dir(index_dir, part["name"]), ignore_errors=True)
         raise
 

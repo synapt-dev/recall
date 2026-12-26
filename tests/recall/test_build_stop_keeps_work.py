@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -439,11 +440,21 @@ def test_a_stop_whose_pointer_cannot_be_read_is_still_said_as_a_stop(sharded, st
         return real_read(index_dir)
 
     monkeypatch.setattr(generations, "read_current_generation", read)
-    undo = stop_at(RecallDB, "save_chunks", after=True, when=lambda *a: not stopped.append(True))
+    landed: list[RecallDB] = []
+
+    def when(db, *a):
+        landed.append(db)
+        return not stopped.append(True)
+
+    undo = stop_at(RecallDB, "save_chunks", after=True, when=when)
     phases: list[str] = []
     assert sharded.build(progress=phases.append) is None
 
     assert stopped, "the build never reached the stop, so this row shows nothing"
+    # Closed by the stop itself, on every system: an open copy cannot be removed on Windows.
+    assert len(landed) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        landed[0]._conn.execute("SELECT 1")
     err = capsys.readouterr().err
     assert "Build STOPPED mid-run" in err and cli.BUILD_NOT_FINISHED["stopped_unsure_save"] in err
     assert NOT_CHANGED not in err and SAVED not in err and "Traceback" not in err
