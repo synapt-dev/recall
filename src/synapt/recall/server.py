@@ -62,6 +62,7 @@ from synapt.recall.core import (
     project_data_dir,
     project_index_dir,
 )
+from synapt._models._utils import STORE_HINT, KindOnlyError, error_kind_line, sqlite_error_text
 from synapt.recall.embeddings import EmbeddingUnavailable, get_embedding_provider
 from synapt.recall.hybrid import classify_query_intent, intent_search_params
 from synapt.recall.session_start import _pid_alive
@@ -567,26 +568,58 @@ def _get_index(use_embeddings: bool = True) -> TranscriptIndex | None:
         return _cached_index
     except Exception as e:
         # Nothing is cached for an error: _cached_index None makes the next call load again.
-        logging.getLogger("synapt.recall").warning("Index load failed: %s", e)
         _cached_index = None
-        raise _store_unavailable(index_dir, e) from e
+        unavailable = _store_unavailable(index_dir, e)
+        # The log says what the caller gets, so a text left out of the one is left out of the other.
+        logging.getLogger("synapt.recall").warning("Index load failed: %s", unavailable)
+        if unavailable.keeps_cause:
+            raise unavailable from e
+    # Past the except block: an error whose text is left out is not chained either, as a traceback would print it.
+    raise unavailable
 
 
 def _store_unavailable(index_dir: Path, e: Exception) -> "RecallStoreUnavailable":
     """Name the store (and for a stale quarantine lock, the lock file, which e's message names) a load failed on."""
+    from synapt.recall.generations import PointerUnreadable
     from synapt.recall.storage import QuarantineLockStale
 
-    if isinstance(e, sqlite3.OperationalError) and ("locked" in str(e) or "busy" in str(e)):
-        return RecallStoreUnavailable(f"recall store {index_dir} is locked ({e}); try again in a moment")
+    if isinstance(e, sqlite3.Error):
+        # Cut first, so no branch reads or shows a stored text the error quotes (one holding "busy" would look locked),
+        # and the error is not chained where it was cut, as a traceback would print it whole.
+        text = sqlite_error_text(e)
+        unavailable = _sqlite_store_unavailable(index_dir, e, text)
+        unavailable.keeps_cause = text == str(e)
+        return unavailable
     if isinstance(e, QuarantineLockStale):
         return RecallStoreUnavailable(f"recall store {index_dir} was not moved aside: {e}")
+    # An unreadable index pointer is shown whole: its text is ours alone (the pointer's path and the counts the retry
+    # used) and tells a person to search again in a moment. Any other error shows its kind only (its text can hold a
+    # proxy address), unless the text is recall's own.
+    if isinstance(e, PointerUnreadable):
+        return RecallStoreUnavailable(f"recall store {index_dir} could not be read ({e})")
+    unavailable = RecallStoreUnavailable(f"recall store {index_dir} could not be read ({error_kind_line(e, STORE_HINT)})")
+    unavailable.keeps_cause = isinstance(e, KindOnlyError)
+    return unavailable
+
+
+def _sqlite_store_unavailable(index_dir: Path, e: sqlite3.Error, text: str) -> "RecallStoreUnavailable":
+    """The store reply for a sqlite3 error, from text, what sqlite_error_text gives of it.
+
+    SQLite's words (such as a full disk) say what to do; the one error known to quote a stored text is cut before the
+    quote.
+    """
+    if isinstance(e, sqlite3.OperationalError) and ("locked" in text or "busy" in text):
+        return RecallStoreUnavailable(f"recall store {index_dir} is locked ({text}); try again in a moment")
     if isinstance(e, sqlite3.DatabaseError) and not isinstance(e, sqlite3.OperationalError):
-        return RecallStoreUnavailable(f"recall store {index_dir} is damaged ({e}); nothing was moved or deleted")
-    return RecallStoreUnavailable(f"recall store {index_dir} could not be read ({e})")
+        return RecallStoreUnavailable(f"recall store {index_dir} is damaged ({text}); nothing was moved or deleted")
+    return RecallStoreUnavailable(f"recall store {index_dir} could not be read ({text})")
 
 
 class RecallStoreUnavailable(RuntimeError):
     """The store at the named path is locked or damaged; the server stays up and the next call loads again."""
+
+    # Whether the error it was made from may be chained to it: not where that error's text was left out.
+    keeps_cause = True
 
 
 def _failure_text(exc: Exception) -> str:
@@ -594,9 +627,11 @@ def _failure_text(exc: Exception) -> str:
 
     A library that cannot parse a proxy address puts the address into its error whole, password and all, and such a
     text cannot be told from a harmless one. A store fault (sqlite3, or the store named unavailable) and recall's own
-    fixed lines hold no address, and their text tells a person what to do.
+    fixed lines tell a person what to do; the one sqlite3 error known to quote a stored text is cut before the quote.
     """
-    if isinstance(exc, (sqlite3.Error, RecallStoreUnavailable, EmbeddingUnavailable, SourceCounterUnavailable)):
+    if isinstance(exc, sqlite3.Error):
+        return sqlite_error_text(exc)
+    if isinstance(exc, (RecallStoreUnavailable, EmbeddingUnavailable, SourceCounterUnavailable)):
         return str(exc)
     return f"{type(exc).__name__} (its text is left out, as it can hold a network address)"
 

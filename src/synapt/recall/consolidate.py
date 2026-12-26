@@ -63,6 +63,7 @@ def _env_flag(name: str) -> bool:
     return value not in {"", "0", "false", "no", "off"}
 
 from synapt._models.base import Message
+from synapt._models._utils import MODEL_BACKEND_HINT, error_kind_line
 from synapt.recall._mlx import (  # noqa: F401
     MLX_AVAILABLE as _MLX_AVAILABLE,
     INSTALL_MSG as _INSTALL_MSG,
@@ -422,7 +423,7 @@ def failed_groups_detail(result: ConsolidationResult) -> str:
     """The line shown when some groups were not read: how many, why, and what happens to them."""
     done = result.clusters_found - result.groups_failed
     reasons = "; ".join(list(dict.fromkeys(result.group_errors))[:3])
-    line = f"{done} of {result.clusters_found} groups done, {result.groups_failed} failed: {reasons}."
+    line = f"{done} of {result.clusters_found} groups done, {result.groups_failed} failed: {reasons.rstrip('.')}."
     again = result.groups_failed - result.groups_newly_set_aside
     if again == result.groups_failed:
         return f"{line} The next run tries the failed ones again."
@@ -3969,7 +3970,7 @@ def _rejoin_create_actions(
         try:
             response = infer(request)
         except Exception as exc:
-            last_reason = f"compose inference backend unavailable, exception: {exc!r}"
+            last_reason = f"compose inference backend unavailable, exception: {error_kind_line(exc, MODEL_BACKEND_HINT)}"
             continue
 
         parsed = _parse_llm_response(response)
@@ -4501,11 +4502,14 @@ def consolidate(
                 max_tokens=response_budget,
             )
         except Exception as exc:
-            logger.warning("Inference failed for cluster: %s", exc)
+            # Its kind, never its text: the text can hold a proxy address, and this line reaches the log, the screen,
+            # the failed-groups line and the recall_consolidate answer.
+            line = error_kind_line(exc, MODEL_BACKEND_HINT)
+            logger.warning("Inference failed for cluster: %s", line)
             result.inference_failures += 1
             if not result.backend_error:
-                result.backend_error = f"{type(client).__name__}: {exc}"
-            error = f"{type(client).__name__}: {exc}"
+                result.backend_error = f"{type(client).__name__}: {line}"
+            error = f"{type(client).__name__}: {line}"
             return False
 
         parsed = _parse_llm_response(response)

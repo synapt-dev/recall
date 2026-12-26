@@ -16,6 +16,7 @@ import logging
 from pathlib import Path
 from typing import List
 
+from ._utils import MODEL_FETCH_HINT, KindOnlyError, error_kind_line
 from .base import Message, ModelClient
 
 logger = logging.getLogger(__name__)
@@ -62,8 +63,11 @@ def _resolve_model_path(model: str) -> str:
         logger.warning("huggingface_hub not installed — cannot download GGUF models")
         raise
     except Exception as e:
-        logger.warning("Failed to download model %s: %s", model, e)
-        raise
+        line = error_kind_line(e, MODEL_FETCH_HINT)
+    # Raised past the except block, so the hub's error (its text can hold a proxy address, password and all) is
+    # neither said nor chained.
+    logger.warning("Failed to download model %s (%s)", model, line)
+    raise KindOnlyError(line)
 
 
 class LlamaCppClient(ModelClient):

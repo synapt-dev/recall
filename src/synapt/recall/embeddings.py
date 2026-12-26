@@ -21,10 +21,13 @@ import importlib.util
 import json
 import math
 import os
+import re
 import sys
 import threading
 import urllib.request
 from typing import List, Optional
+
+from synapt._models._utils import MODEL_FETCH_HINT, KindOnlyError
 
 # The ONE cosine for the package lives in vector_math, which refuses a width
 # mismatch instead of truncating the dot product. This name is re-exported
@@ -44,13 +47,12 @@ DEFAULT_RETRY_S = 600.0
 _clock = __import__("time").monotonic  # a test seam
 
 
-class EmbeddingUnavailable(RuntimeError):
+class EmbeddingUnavailable(KindOnlyError):
     """The model failed to load recently and is not retried until the bound passes; callers fall back to keywords."""
 
 
 # What a person can do about a failed load, since the line names only the error's kind.
-_LOAD_HINT = ("The model is fetched once from the Hugging Face hub and then read from the local cache: check the "
-              "network, the proxy setting and the cache folder.")
+_LOAD_HINT = MODEL_FETCH_HINT
 _IMPORT_HINT = "sentence-transformers or a package it needs did not import: reinstall it."
 
 
@@ -65,6 +67,17 @@ def _load_failed_line(kind: str, hint: str, age: float, bound: float) -> str:
     cannot parse into the text whole, password and all.
     """
     return f"model load failed {age:.0f}s ago, next try in {bound - age:.0f}s: {kind}. {hint}"
+
+
+def _child_unavailable_line(error: str) -> str:
+    """What the parent says of the child's failed load: the child's reply where it is _load_failed_line's, word for
+    word, else the kind alone. EmbeddingUnavailable passes whole wherever it is caught, and a reply that only starts
+    like ours could carry any text."""
+    hints = "|".join(re.escape(hint) for hint in (_LOAD_HINT, _IMPORT_HINT))
+    ours = rf"EmbeddingUnavailable: model load failed -?\d+s ago, next try in -?\d+s: [^\W\d]\w*\. (?:{hints})"
+    if re.fullmatch(ours, error):
+        return f"the embedding child failed: {error}"
+    return "the embedding child failed: EmbeddingUnavailable (its reply is left out: it is not recall's own line)"
 
 
 def _retry_seconds() -> float:
@@ -473,9 +486,10 @@ class ChildEmbeddings(EmbeddingProvider):
         finally:
             self._lock.release()
         if "error" in answer:
-            error_class = (EmbedChildUnavailable if str(answer["error"]).startswith("EmbeddingUnavailable:")
-                           else EmbedChildError)
-            raise error_class(f"the embedding child failed: {answer['error']}")
+            error = str(answer["error"])
+            if error.startswith("EmbeddingUnavailable:"):
+                raise EmbedChildUnavailable(_child_unavailable_line(error))
+            raise EmbedChildError(f"the embedding child failed: {error}")
         return answer
 
     @property
