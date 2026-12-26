@@ -240,7 +240,9 @@ def test_b_list_says_how_many_entries_could_not_be_read(store, capsys, by):
 def test_b_a_good_file_is_written_byte_for_byte_as_today(store):
     store.write_text(json.dumps([ONE, TWO], indent=2), encoding="utf-8")
     r = R.add_reminder("a made-up note", path=store)
-    assert store.read_bytes() == json.dumps([ONE, TWO, r.to_dict()], indent=2).encode()
+    # The writer opens the file in text mode, so its line ends are the system's own: two bytes on Windows.
+    whole = json.dumps([ONE, TWO, r.to_dict()], indent=2).replace("\n", os.linesep)
+    assert store.read_bytes() == whole.encode()
     assert list(r.to_dict()) == ["id", "text", "created_at", "sticky", "shown_count"]
     R.pop_pending(store)
     assert store.read_bytes() == b"[]"
