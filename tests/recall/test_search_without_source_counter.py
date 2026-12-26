@@ -142,8 +142,15 @@ def _world(
     root: Path,
     memory: str | None = "# Decision\n\nThe amber lattice preserves the deployment boundary in the memory file.\n",
 ) -> dict:
-    """Make a store, build its transcript index for real, and return the row environment."""
+    """Make a store, build its transcript index for real, and return the row environment.
+
+    A row with a memory folder is skipped where recall takes in no source files at all, which is so on Windows.
+    """
     from synapt.recall.core import project_slug
+    from synapt.recall.source_index import SOURCE_INDEX_SUPPORTED
+
+    if memory is not None and not SOURCE_INDEX_SUPPORTED:
+        pytest.skip("descriptor adapter is POSIX-only: os.O_DIRECTORY unavailable")
 
     proj = root / "proj"
     proj.mkdir(parents=True)
