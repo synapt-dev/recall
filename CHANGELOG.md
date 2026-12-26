@@ -64,6 +64,10 @@ All notable changes to synapt are documented here.
   through and the old fact stays, and confirming it instead changes nothing and says so.
   A confirmed claim that names no saved fact is now written to
   `knowledge.jsonl` too, so it is no longer lost when the index is lost and built again.
+- **Answering a contested pair that stops halfway no longer leaves a fact the person took down
+  standing, or one they kept hidden.** The answer now goes to `knowledge.jsonl` before the index,
+  the fact that stays before the one taken down, and answering again after a stop, the same way
+  or another, finishes it with nothing written twice; a refused index leaves the entry pending.
 - **On Windows with Python 3.11, an import that stops at a saved fact the index cannot hold
   gives the real error.** It said that a file was being used by another process, since the
   index it was building was still open when its folder was cleared away. The import still

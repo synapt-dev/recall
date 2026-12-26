@@ -3109,12 +3109,20 @@ def recall_contradict(
                 # regardless, so the false no-op still reported "resolved". A resolution that
                 # cannot complete must FAIL LOUD, never report success, and must leave the
                 # pending row genuinely retryable (still 'pending'), not silently discarded.
-                applied = _apply_contest_resolution(
-                    index._db,
-                    old_node_id=pending_row["old_node_id"],
-                    new_node_id=pending_row["new_node_id"],
-                    resolution=resolution,
-                )
+                try:
+                    applied = _apply_contest_resolution(
+                        index._db,
+                        old_node_id=pending_row["old_node_id"],
+                        new_node_id=pending_row["new_node_id"],
+                        resolution=resolution,
+                    )
+                except _IndexBehind as exc:
+                    return (
+                        f"Contradiction #{contradiction_id} answered ({resolution}) in "
+                        f"knowledge.jsonl, but the index could not be written ({exc}), so "
+                        "search can still show the old state until the next sync. The queue "
+                        f"still lists #{contradiction_id} as pending; answer it again to finish."
+                    )
                 if not applied:
                     return (
                         f"Error: contradiction #{contradiction_id} could not be resolved -- "
@@ -3719,22 +3727,16 @@ def _apply_contest_resolution(
     tolerance is correct there because that path never claims a mutation succeeded when it
     didn't; this path's caller used to make exactly that false claim).
 
-    DUAL-STORE (Sentinel r2, PR#903 issuecomment-5037168639 -- blocking): persists to BOTH
-    SQLite (``db.upsert_knowledge_node``, immediate query-path correctness) AND
-    ``knowledge.jsonl`` (``update_node``, the consolidation source-of-truth). The first
-    version of this function wrote SQLite only, matching ``_apply_supersession``'s own
-    SQLite-only shape -- but ``_apply_supersession`` isn't consolidation's own write path
-    the way contest resolution effectively is: ``_sync_knowledge_to_db`` treats
-    ``knowledge.jsonl`` as authoritative and writes every node over the stored one
-    from it into SQLite for every node present. Writing SQLite alone meant the very next
-    sync silently reverted every valid resolution back to both-contested — deterministic,
-    not crash-dependent (Opus's r1 under-rated this as a rare crash-mid-sequence risk;
-    Sentinel's r2 found it fires on any ordinary sync). The update dicts below are computed
-    once per branch and applied identically to both stores so the two writes can't drift
-    apart from each other.
+    BOTH STORES, FILE FIRST: ``_sync_knowledge_to_db`` copies ``knowledge.jsonl`` over the
+    index, so an index-only answer was reverted by the next sync, and a stop between an
+    index write and its file write did the same. Both facts go to the file, then both to the
+    index, each from one update dict; the fact that stays or becomes active goes before the
+    one taken down, so no stop hides both. A write a store already holds is not made again,
+    so answering again after a stop finishes the change. A refused index raises
+    ``_IndexBehind``; the caller leaves the queue entry pending.
     """
     from synapt.recall.consolidate import compute_confidence
-    from synapt.recall.knowledge import update_node, _knowledge_path
+    from synapt.recall.knowledge import KnowledgeNode, _knowledge_path, append_node, read_nodes, update_node
 
     candidate = db.get_knowledge_node(new_node_id)
     existing = db.get_knowledge_node(old_node_id)
@@ -3752,13 +3754,17 @@ def _apply_contest_resolution(
         existing_updates = {
             "status": "superseded", "superseded_by": new_node_id, "updated_at": now,
         }
+        order = [(candidate, candidate_updates), (existing, existing_updates)]
     elif resolution == "existing_wins":
+        # superseded_by is cleared: a candidate_wins stopped halfway may have set it.
         existing_updates = {
             "status": "active",
             "confidence": compute_confidence(len(existing.get("source_sessions", []))),
+            "superseded_by": "",
             "updated_at": now,
         }
         candidate_updates = {"status": "stale", "updated_at": now}
+        order = [(existing, existing_updates), (candidate, candidate_updates)]
     elif resolution == "false_positive":
         candidate_updates = {
             "status": "active",
@@ -3768,19 +3774,34 @@ def _apply_contest_resolution(
         existing_updates = {
             "status": "active",
             "confidence": compute_confidence(len(existing.get("source_sessions", []))),
+            "superseded_by": "",
             "updated_at": now,
         }
+        order = [(candidate, candidate_updates), (existing, existing_updates)]
     else:
         return False  # unknown resolution -- caller already validated, defensive only
 
-    candidate.update(candidate_updates)
-    existing.update(existing_updates)
-    db.upsert_knowledge_node(candidate)
-    db.upsert_knowledge_node(existing)
+    def holds(record, updates):
+        return record is not None and all(
+            record.get(k) == v or (not record.get(k) and not v)
+            for k, v in updates.items() if k != "updated_at"
+        )
 
     kn_path = _knowledge_path()
-    update_node(new_node_id, candidate_updates, kn_path)
-    update_node(old_node_id, existing_updates, kn_path)
+    in_file = {n.id: n.to_dict() for n in read_nodes(kn_path)}
+    for node, updates in order:
+        if holds(in_file.get(node["id"]), updates):
+            continue
+        if not update_node(node["id"], updates, kn_path):
+            # A fact the file lacks is appended whole, as _mark_superseded does.
+            append_node(KnowledgeNode.from_dict({**node, **updates}), kn_path)
+    try:
+        for node, updates in order:
+            if not holds(node, updates):
+                node.update(updates)
+                db.upsert_knowledge_node(node)
+    except sqlite3.Error as exc:
+        raise _IndexBehind(exc) from exc
     return True
 
 
