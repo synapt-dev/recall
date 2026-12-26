@@ -22,6 +22,15 @@ All notable changes to synapt are documented here.
   store now keeps it out of git.
 
 ### Fixed
+- **After one section of a memory file is edited, recall keeps finding your memory files.** When Claude
+  edited one section of a memory file with two headings, the next start of recall could no longer index
+  the memory files, and nothing in any of them was found from then on; the one sign was a line on stderr,
+  `[claude_memory] iterator_failed: 0 file(s), generation None`. A memory file removed and put back
+  unchanged, or a text changed back to its older words, did the same. The section that had not changed
+  was refused as a duplicate of its own earlier copy, which was kept in the index marked deleted. Recall
+  now takes out a replaced or removed section instead of marking it. A store that already has this fault
+  stays stuck until the first start with this version and heals at that start, with nothing for you to do: the sections marked deleted by
+  an earlier version are taken out before the memory files are indexed again.
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is
   concerned; a store in one file has no `CURRENT` and was never affected. In a split store, recall keeps

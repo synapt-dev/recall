@@ -812,6 +812,15 @@ def sync_source(
             return SourceScanReceipt(scan_id, "generation_changed")
         next_generation = generation + 1
         indexed_at = _now()
+        # unit_id is UNIQUE and made from the document, the heading and the
+        # text, so a section that comes back unchanged gets the id it had
+        # before. Units an older version only marked deleted (their FTS and
+        # embedding rows were already removed) are taken out here, or their
+        # ids would refuse the insert below at every sync from now on.
+        connection.execute(
+            "DELETE FROM source_units WHERE source_id = ? AND lifecycle = 'deleted'",
+            (admission.source_id,),
+        )
         observed_paths = {document.relative_path for document in observed_documents}
         deleted_paths = set(current_documents) - observed_paths
         changed_paths = set(staged)
@@ -839,9 +848,8 @@ def sync_source(
                     "DELETE FROM source_units_embeddings WHERE unit_id = ?", (unit_id,)
                 )
             connection.execute(
-                "UPDATE source_units SET lifecycle = 'deleted', generation = ? "
-                "WHERE document_id = ? AND lifecycle = 'current'",
-                (next_generation, old["document_id"]),
+                "DELETE FROM source_units WHERE document_id = ? AND lifecycle = 'current'",
+                (old["document_id"],),
             )
             reason = "source_deleted" if relative_path in deleted_paths else "replaced"
             connection.execute(
