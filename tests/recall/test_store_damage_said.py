@@ -91,6 +91,35 @@ def test_a_damaged_middle_line_is_named_for_each_store_file(store, kind):
     assert _said() == [f"{path.name}: 1 line can't be read (line 2); it is skipped, not deleted"]
 
 
+def _set_aside_file(store) -> tuple[Path, list[bytes]]:
+    """A made-up file of set-aside facts beside this test's facts file: two entries round two damaged lines and a blank."""
+    path = store["knowledge"][0].with_name("knowledge-set-aside.jsonl")
+    entry = [json.dumps({"key": f"key{n}", "id": f"k{n}", "new_id": f"n{n}", "status": "active",
+                         "text": f"{SECRET} prune the figs {n}"}).encode() for n in (1, 2)]
+    return path, [entry[0], CUT, b"", b'{"key": 5}', entry[1]]
+
+
+@pytest.mark.parametrize("end", [b"\n", b"\r\n"])
+def test_a_damaged_line_among_the_set_aside_facts_is_named(store, end):
+    """It may be the last saved copy of a fact, so stats must not say that all lines were read."""
+    from synapt.recall.knowledge import drop_set_aside, set_aside_facts
+
+    path, lines = _set_aside_file(store)
+    _write(path, lines, end=end)
+    assert _said() == [f"{path.name}: 2 lines can't be read (lines 2 and 4); they are skipped, not deleted"]
+    assert [e["new_id"] for e in set_aside_facts()] == ["n1", "n2"]  # the reader passes over the lines that are named
+    # "Not deleted": taking an entry out of the file keeps both.
+    assert drop_set_aside("n1")
+    assert [len(numbers) for p, numbers in damaged_lines() if p == path] == [2]
+    assert CUT in path.read_bytes() and b'{"key": 5}' in path.read_bytes()
+
+
+def test_a_whole_set_aside_file_is_not_named(store):
+    path, lines = _set_aside_file(store)
+    _write(path, [lines[0], lines[4]])
+    assert (path, []) in damaged_lines() and _said() == []
+
+
 @pytest.mark.parametrize("kind", ["journal", "knowledge", "corrections", "channel", "inbox"])
 def test_crlf_line_ends_count_the_same_lines(store, kind):
     path, good = store[kind]

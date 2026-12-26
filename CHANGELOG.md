@@ -77,6 +77,42 @@ All notable changes to synapt are documented here.
   your store, or the store holds their older text: nothing records them as synced, so the next
   sync that can write the store takes them up by itself, and until then search does not see
   them, or sees the older text.
+- **A saved fact that another fact's id stood over is set aside, not deleted, when the store is
+  tidied.** Two long facts that begin with the same words could get the same id, and the
+  later one stood in place of the first. The first one's words stayed in
+  `.synapt/recall/knowledge.jsonl` only until the next tidy of that file, which removed them
+  for good and called them a "stale version". The file is tidied when a build indexes
+  something new (one you run with `synapt recall build`, one your agent's build tool starts, or
+  the one the hook runs as your agent compacts its context), when you import an archive with
+  `--merge`, and when facts that say the same words are merged (in a build, or after
+  `synapt recall consolidate`). An import with `--merge` could also bring a fact with the id of
+  one of yours, and yours was gone. From this release on, each of those first copies the earlier
+  fact, cleaned of anything that looks like a secret, to
+  `.synapt/recall/knowledge-set-aside.jsonl`, and the build names it by id, never by its
+  words. `synapt recall hidden` lists them by id only; `--show <id>` prints the words, dates and
+  status of one and changes nothing, `--restore <id>` brings one back as a fact of its own,
+  with the confidence, tags, sessions, turns and dates it was saved with, and
+  `--drop <id>` removes the last saved copy of one. The session transcript it came from may
+  still be in the store and hold its words; `--drop` does not look there. A fact that was retracted, forgotten or
+  replaced is kept with that status and is not offered back. If that file cannot be written,
+  the tidy does not run, `knowledge.jsonl` stays as it was, and the build or the import says
+  so in one line; `synapt recall consolidate` keeps what it made and says so in its log.
+  `synapt recall redact` reaches the file too, in the words and the tags of a fact there, and
+  names the id a fact it rewrote comes back under now. It is never exported, and an import that
+  replaces the store keeps it. `synapt recall stats` and the closing lines of a build name a
+  line of it that recall cannot read, as they do for the other store files. On Linux and macOS
+  only you can read it; on Windows it has the rights of its folder, and since the store is
+  rewritten in place there, a stop in the middle of a tidy can cut `knowledge.jsonl` short, as
+  before, though the set-aside file is written first.
+  What stays as it is: a fact tidied away before this release is in no file of the store any
+  more, and nothing brings it back. Its words may still be in the session transcript it came
+  from, in a copy of the store kept by an earlier import, or in an archive you exported; recall
+  does not look there by itself. Two such facts still share an id; until that is fixed, each
+  new pair is set aside at its next tidy. When an archive brings a fact with the id of one of
+  yours and yours was changed last, yours stays and the archive's is not added; it is still in the
+  archive. An older version of a fact you changed can stand in
+  the list too, if the change was made by a release that kept no date for it; read it with
+  `--show`, then drop it, or leave it.
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is
   concerned; a store in one file has no `CURRENT` and was never affected. In a split store, recall keeps

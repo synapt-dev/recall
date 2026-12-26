@@ -41,6 +41,7 @@ from synapt.recall.journal import (
 )
 from synapt.recall.knowledge import (
     KnowledgeNode,
+    SetAsideFailed,
     _knowledge_path,
     _new_id,
     append_node,
@@ -4627,10 +4628,14 @@ def consolidate(
             # same batch). Look-alikes stay; content-type-aware thresholds
             # only decide which pairs are compared.
             _jt, _ct = _get_dedup_thresholds(content_profile)
-            merged = dedup_knowledge_nodes(
-                threshold=_jt, project_dir=project_dir,
-                embedding_threshold=_ct,
-            )
+            try:
+                merged = dedup_knowledge_nodes(
+                    threshold=_jt, project_dir=project_dir,
+                    embedding_threshold=_ct,
+                )
+            except SetAsideFailed as exc:
+                logger.warning("Post-consolidation dedup NOT DONE, the store is as it was: %s", exc)
+                merged = 0
             if merged:
                 logger.info(
                     "Post-consolidation dedup merged %d duplicate(s)", merged,

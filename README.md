@@ -594,6 +594,11 @@ synapt recall hidden
 ```
 
 `synapt recall hidden` lists the saved facts that an earlier build hid although their words differ.
+It then lists, by id only, the facts a build set aside because a later fact took their id;
+`--show <id>` prints the words and tags of one and changes nothing, `--restore <id>` brings one back
+with its confidence, tags, sessions, turns and dates, and
+`--drop <id>` removes the last saved copy of one (the session transcript it came from may still hold its words). They are kept in
+`.synapt/recall/knowledge-set-aside.jsonl`, which is never exported and which `synapt recall redact` reaches too.
 
 File history and timelines are MCP tools your agent calls:
 
