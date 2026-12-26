@@ -5,6 +5,17 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **A proxy password no longer reaches recall's log when the embedding model cannot load.**
+  With HTTPS_PROXY set to an address such as `http://user:pass#word@proxy.example:8080` (a
+  '#', '/' or '?' in the password, a bad port, or a ':' where the '@' belongs), the model
+  load fails with an error that holds part or all of the address, and recall wrote that text
+  into its log at every search, including the server's log through the embed child. Now the
+  log and the error a search meets name the kind of error only (such as `InvalidURL`), with
+  one sentence on what to check, and still say that semantic search is off for how long while
+  keyword search goes on. The line on a reranker that did not load (only with
+  SYNAPT_RERANKER set) names the kind as well. A search that fails as a whole ("Search failed: ...") shows the
+  text only of store faults and recall's own lines; any other error shows its kind. On the
+  command line, sentence-transformers itself still logs a line holding the address.
 - **Recall run in a git worktree beside its main folder uses the main folder's store, not one
   it happens to find above.** A worktree made beside its main folder (`projects/repo-feat`
   next to `projects/repo`) never passes the main folder on the way up, so recall looked on
