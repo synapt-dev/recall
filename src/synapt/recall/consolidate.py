@@ -42,6 +42,7 @@ from synapt.recall.journal import (
 from synapt.recall.knowledge import (
     KnowledgeNode,
     _knowledge_path,
+    _new_id,
     append_node,
     batch_update_nodes,
     dedup_knowledge_nodes,
@@ -1408,74 +1409,6 @@ def _get_dedup_thresholds(content_profile=None) -> tuple[float, float]:
     return _DEDUP_THRESHOLDS.get(ct, _DEDUP_THRESHOLDS["mixed"])
 
 
-# A7 fix (internal design spec; Opus's 2026-07-17 ruling on the PR #892 1c
-# finding): containment for the create-branch dedup
-# decision is a contiguous TOKEN-subsequence match, not a raw character substring match.
-# Punctuation is stripped ONLY at token boundaries (leading/trailing); punctuation INSIDE a
-# token is preserved, so "v1.3" and "v1.35" stay distinct atomic tokens (never collapse into
-# each other via a shared numeric prefix) while "hold;" and "hold," reduce to the same token
-# "hold" (a clause-boundary separator carries no content of its own). "?" is deliberately
-# EXCLUDED from the strip set: a trailing question mark changes the speech act (an assertion
-# and a question about the same words are not the same claim), so "?" is preserved as part of
-# its token rather than stripped -- see test_a7_question_form_never_merges_with_assertion.
-#
-# "!" IS included (Opus's ruling on Sentinel's reviewer-2 record/code mismatch, 2026-07-17):
-# unlike "?", an exclamation mark does not change what KIND of utterance a sentence is (still
-# an assertion, not a question) -- it marks emphasis/register on an otherwise identical claim,
-# boundary noise the same way ";" is. "the deploy failed" and "the deploy failed!" are the
-# same claim at different volume -- see test_a7_exclamation_is_boundary_noise_not_a_new_claim.
-_TOKEN_BOUNDARY_STRIP = ".,;:!"
-
-
-def _tokenize_for_containment(text: str) -> list[str]:
-    """Lowercase + whitespace-split, then strip only `_TOKEN_BOUNDARY_STRIP` characters from
-    each token's own leading/trailing edge. Intra-token characters (decimals, hyphens,
-    underscores, slashes, question marks) are never touched, so a real prefix like "--verbose"
-    or "-x" is preserved whole -- `_TOKEN_BOUNDARY_STRIP` deliberately excludes "-" for exactly
-    this reason (Sentinel's reviewer-2 caution, 2026-07-17: never strip a meaningful CLI-flag
-    prefix while fixing standalone separators).
-    A punctuation-only "word" strips to an empty string via the normal boundary strip (a spaced
-    ellipsis: "landed . . . eventually" -> the isolated "." tokens vanish) and is dropped rather
-    than kept as a positional placeholder that would pollute a contiguous-subsequence match with
-    a stray gap the other text has no counterpart for. A STANDALONE dash/em-dash token ("a - b")
-    is caught separately: it never touches `_TOKEN_BOUNDARY_STRIP` (would strip "--verbose"),
-    so a token that strips to something made ENTIRELY of "-" characters is treated as empty too
-    -- see test_a7_standalone_dash_separator_is_not_content."""
-    tokens: list[str] = []
-    for raw in text.lower().split():
-        tok = raw.strip(_TOKEN_BOUNDARY_STRIP)
-        if not tok or set(tok) <= {"-"}:
-            continue
-        tokens.append(tok)
-    return tokens
-
-
-def _token_sequence_contains(shorter: list[str], longer: list[str]) -> bool:
-    """True if `shorter` appears as a CONTIGUOUS run inside `longer`, token-for-token (not a
-    character substring). An empty `shorter` is trivially contained, mirroring `"" in s`."""
-    if not shorter:
-        return True
-    n = len(shorter)
-    return any(longer[i:i + n] == shorter for i in range(len(longer) - n + 1))
-
-
-def _b3_containment_decision(candidate_content: str, existing_content: str) -> str:
-    """The create-branch auto-corroborate decision rule, replacing the old unconditional
-    threshold-crossing convert-to-corroborate. Returns "keep_existing" (candidate's claim is
-    already fully covered by existing -- corroborate, never touching content), "supersede"
-    (existing's claim is fully covered by candidate, which says strictly more -- mark existing
-    superseded, persist the fuller content as a new node), or "keep_both" (neither contains the
-    other -- skip the auto-corroborate branch entirely, fall through to the ordinary create
-    path unchanged)."""
-    cand_tokens = _tokenize_for_containment(candidate_content)
-    exist_tokens = _tokenize_for_containment(existing_content)
-    if _token_sequence_contains(cand_tokens, exist_tokens):
-        return "keep_existing"
-    if _token_sequence_contains(exist_tokens, cand_tokens):
-        return "supersede"
-    return "keep_both"
-
-
 def _representative_source_unit_id(raw_node: dict) -> "str | None":
     """Fix B (internal design spec, section 3): reads a B4 action-item dict's chronology
     signal. A singleton pass-through carries
@@ -1514,8 +1447,8 @@ def _b3_temporal_conflict_escalation(
 ) -> str:
     """Fix B (internal design spec,
     section 10 -- Layne-ratified contested-memory-lifecycle reframe, 2026-07-21): only called
-    when ``_b3_containment_decision`` already returned ``"keep_both"`` — neither text contains
-    the other. Escalates to ``"contest"`` ONLY when the judge reports a genuine conflict; any
+    when the create branch already chose ``"keep_both"`` — a close match that does not say
+    the same words (``_same_fact``). Escalates to ``"contest"`` ONLY when the judge reports a genuine conflict; any
     missing signal or judge uncertainty falls through to ``"keep_both"`` unchanged.
     Asymmetric-conservative by construction: every early-return here is ``"keep_both"``, never
     a guessed winner.
@@ -1552,7 +1485,7 @@ def _local_conflict_judge(infer):
     parameter. Wraps the extract path's own already-injected ``infer`` seam
     (``_make_recall_infer``) — local-first by construction, since ``infer`` IS the local
     MLX/enrichment model this whole pipeline already runs on, never a new cloud dependency.
-    Only ever invoked from inside the caller's already-narrow high-similarity-non-containment
+    Only ever invoked from inside the caller's already-narrow high-similarity, not-the-same-words
     trigger band (constraint 1) — not on every ``keep_both``.
 
     KNOWN, DOCUMENTED, LOW-STAKES GAP (internal design spec, section 9.4, reframed
@@ -1739,8 +1672,8 @@ def _log_dedup_decision(
     Pure logging — never disrupts consolidation.
 
     *reason* (Fix B, internal design spec):
-    for ``auto-corroborate``/``auto-supersede``/``contest`` entries, distinguishes WHICH
-    mechanism produced the decision — ``"containment"`` (A7's token-subsequence rule) vs
+    for ``auto-corroborate``/``contest`` entries, distinguishes WHICH
+    mechanism produced the decision — ``"same_fact"`` (both say the same words) vs
     ``"chronology_contest"`` (section 10's contested-memory-lifecycle escalation: judge
     flags CONFLICT, no direction is auto-applied) — matching guard 6's own precedent of
     logging *why*, not just *what*.
@@ -2148,6 +2081,27 @@ def _merge_filter_counts(total: "ConsolidationResult", part: "ConsolidationResul
         total.rejected_preview.extend(part.rejected_preview[:room])
 
 
+def _create_beside(knowledge_path: "Path", content: str, **fields) -> KnowledgeNode:
+    """``KnowledgeNode.create``, under an id that no saved fact with other words holds.
+
+    The usual id is a hash of the text's first 300 characters, and a fact edited in place
+    keeps the id of its first words. So the id a new fact gets can belong to a fact that says
+    something else, and ``append_node`` would then write over it. Facts of every status
+    count, not only the active ones in the caller's list. The other id comes from the whole
+    text and a number, so the same words find the same id again. Read from the file on each
+    call: another process may have saved since. The look and the append are two steps, as
+    everywhere in this pass, so a save landing between them is not seen.
+    """
+    node = KnowledgeNode.create(content=content, **fields)
+    held = {n.id: n.content for n in read_nodes(knowledge_path)}
+    same = {content, scrub_text(content)}  # the file holds the cleaned text
+    number = 0
+    while held.get(node.id, content) not in same:
+        number += 1
+        node.id = _new_id(f"{content}\n{number}")
+    return node
+
+
 def _apply_consolidation_result(
     parsed: dict,
     existing_nodes: list[KnowledgeNode],
@@ -2308,7 +2262,8 @@ def _apply_consolidation_result(
                 result.nodes_contradicted += 1
                 cluster_valid_from = _cluster_valid_from(cluster)
                 now = datetime.now(timezone.utc).isoformat()
-                new_node = KnowledgeNode.create(
+                new_node = _create_beside(
+                    knowledge_path,
                     content=content,
                     category=category,
                     source_sessions=cluster_sessions,
@@ -2356,9 +2311,17 @@ def _apply_consolidation_result(
             # thresholds (aggressively merge generic tool output).
             jaccard_thresh, cosine_thresh = _get_dedup_thresholds(content_profile)
             new_kw = _extract_keywords(content)
-            best_match = None
-            best_sim = 0.0
-            best_method = "jaccard"
+            # A saved fact with the same words is the match, whatever else scores as high:
+            # keywords leave out "not" and "only", so its opposite can tie with it. Only an
+            # active one; the list also holds facts held for review earlier in this batch.
+            # Found first, it scores 1.0, so nothing below can beat it and no embedding runs.
+            best_match = next(
+                (n for n in existing_nodes
+                 if n.status == "active" and _same_fact(content, n.content)),
+                None,
+            )
+            best_sim = 1.0 if best_match else 0.0
+            best_method = "same-words" if best_match else "jaccard"
             all_sims: list[tuple[float, KnowledgeNode]] = []
             for existing in existing_nodes:
                 sim = _jaccard(new_kw, _extract_keywords(existing.content))
@@ -2380,19 +2343,23 @@ def _apply_consolidation_result(
                     best_method = "cosine"
 
             if best_match and best_sim >= jaccard_thresh:
-                # A7 fix (internal design spec; Opus's 2026-07-17 ruling): a similarity
-                # match no longer unconditionally
-                # converts to corroborate. Content containment decides the outcome — the old
-                # unconditional path silently discarded any candidate content that wasn't an
-                # exact restatement of `best_match`, a live production bug (17/31
-                # auto-corroborates in one A6 dogfood run).
-                b3_decision = _b3_containment_decision(content, best_match.content)
-                decision_reason = "containment"
+                # A similarity match no longer unconditionally converts to corroborate: that
+                # silently discarded any candidate content that wasn't an exact restatement of
+                # `best_match` (17/31 auto-corroborates in one A6 dogfood run). Nor does one
+                # text standing inside the other decide it: "do not deploy X" holds every word
+                # of "deploy X". The candidate is dropped, and best_match credited, only when
+                # both say the same words (_same_fact, the same test dedup_knowledge_nodes
+                # uses); every other match keeps both, best_match untouched.
+                if _same_fact(content, best_match.content):
+                    b3_decision = "keep_existing"
+                else:
+                    b3_decision = "keep_both"
+                decision_reason = "same_fact"
 
                 if b3_decision == "keep_both":
                     # Fix B (internal design spec, section 10 -- contested-memory-lifecycle
                     # reframe):
-                    # containment found neither side contains the other, but that alone
+                    # the two do not say the same words, but that alone
                     # doesn't mean the two are compatible -- escalate to CONTEST (never an
                     # auto-applied winner) when a genuine conflict is detected. No-op (stays
                     # keep_both) whenever conflict_judge is None or either side lacks a
@@ -2441,64 +2408,6 @@ def _apply_consolidation_result(
                         )
                     continue
 
-                if b3_decision == "supersede":
-                    logger.info(
-                        "Auto-supersede (%s=%.2f): %s",
-                        best_method, best_sim, content[:80],
-                    )
-                    # Candidate strictly extends existing's claim (non-lossy gain) — persist the
-                    # fuller content as a NEW node and mark existing superseded. Never a bare
-                    # in-place overwrite: same persistence shape guard 6 already uses for
-                    # same-batch supersession, so the existing node's own history stays
-                    # inspectable rather than silently replaced.
-                    new_sources = list(set(best_match.source_sessions + cluster_sessions))
-                    new_tags = sorted(set(list(best_match.tags) + tags))
-                    superseding_node = KnowledgeNode.create(
-                        content=content,
-                        category=category,
-                        source_sessions=new_sources,
-                        confidence=compute_confidence(len(new_sources)),
-                        tags=new_tags,
-                        source_turns=source_turns,
-                        source_unit_id=candidate_source_unit_id,
-                    )
-                    if _env_flag("SYNAPT_DISABLE_TEMPORAL_EXTRACTION"):
-                        llm_valid_from = None
-                        llm_valid_until = None
-                    else:
-                        llm_valid_from = _validate_iso_date(raw_node.get("valid_from"))
-                        llm_valid_until = _validate_iso_date(raw_node.get("valid_until"))
-                    cluster_valid_from = _cluster_valid_from(cluster)
-                    superseding_node.valid_from = (
-                        llm_valid_from
-                        or cluster_valid_from
-                        or datetime.now(timezone.utc).isoformat()
-                    )
-                    if llm_valid_until:
-                        superseding_node.valid_until = llm_valid_until
-                    update_node(
-                        best_match.id,
-                        {"status": "superseded", "superseded_by": superseding_node.id},
-                        knowledge_path,
-                    )
-                    append_node(superseding_node, knowledge_path)
-                    existing_nodes.append(superseding_node)  # track for intra-batch dedup
-                    result.nodes_created += 1
-                    if decision_log_path:
-                        _log_dedup_decision(
-                            decision_log_path,
-                            action="auto-supersede",
-                            candidate_content=content,
-                            candidate_category=category,
-                            existing_id=best_match.id,
-                            existing_content=best_match.content,
-                            similarity_score=best_sim,
-                            source=f"auto-{best_method}",
-                            session_ids=cluster_sessions,
-                            reason=decision_reason,
-                        )
-                    continue
-
                 if b3_decision == "contest" and db is not None:
                     # Contested-memory-lifecycle reframe (internal design spec, section
                     # 10.5, Layne-ratified
@@ -2515,7 +2424,8 @@ def _apply_consolidation_result(
                         "Contest (%s=%.2f): %s",
                         best_method, best_sim, content[:80],
                     )
-                    contested_node = KnowledgeNode.create(
+                    contested_node = _create_beside(
+                        knowledge_path,
                         content=content,
                         category=category,
                         source_sessions=cluster_sessions,
@@ -2599,11 +2509,12 @@ def _apply_consolidation_result(
                     continue
 
                 # b3_decision == "keep_both" (or "contest" with no db to queue against):
-                # neither contains the other and nothing was auto-resolved. Deliberately no
+                # not the same words and nothing was auto-resolved. Deliberately no
                 # `continue` here — falls through to the ordinary create path below, exactly as
                 # if no similarity match had been found at all. Zero new node-creation logic.
 
-            new_node = KnowledgeNode.create(
+            new_node = _create_beside(
+                knowledge_path,
                 content=content,
                 category=category,
                 source_sessions=cluster_sessions,

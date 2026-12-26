@@ -886,6 +886,23 @@ class TestGenericFilterInApply(unittest.TestCase):
             _make_entry(session_id="s2", focus="Session two"),
         ]
 
+    def assert_kept_whole_beside(self, existing, fresh_content):
+        """The new fact is kept word for word, and *existing* stays active and as it was:
+        no sources, no confidence, no superseded_by from a fact that says other words.
+        Compared with the values *existing* was made with (["s0"], 0.5): a credit can change
+        the passed-in node in place, so its attributes are no witness."""
+        all_nodes = {n.id: n for n in read_nodes(self.kn_path)}  # all statuses
+        kept = all_nodes.pop(existing.id)
+        self.assertEqual(kept.status, "active")
+        self.assertFalse(kept.superseded_by)
+        self.assertEqual(kept.content, existing.content)
+        self.assertEqual(kept.source_sessions, ["s0"])
+        self.assertEqual(kept.confidence, 0.5)
+        self.assertEqual(
+            [(n.content, n.status) for n in all_nodes.values()],
+            [(fresh_content, "active")],
+        )
+
     def test_generic_create_rejected(self):
         parsed = {
             "nodes": [{
@@ -1050,12 +1067,10 @@ class TestGenericFilterInApply(unittest.TestCase):
 
     def test_auto_corroborate_at_exact_boundary(self):
         """Jaccard of exactly 0.5 should still trigger the auto-corroborate BRANCH (>= threshold
-        finds best_match) -- UPDATED by A7: the branch no longer unconditionally corroborates.
-        This fixture's existing ("alpha bravo") is a genuine, contiguous token-prefix of
-        candidate ("alpha bravo --charlie delta"), so A7's containment rule correctly resolves
-        it as SUPERSEDE (existing's claim is fully covered by candidate, which says strictly
-        more) rather than a plain corroborate that would have discarded "--charlie delta"
-        forever. Originally asserted plain corroborate under the pre-A7 unconditional merge."""
+        finds best_match). The branch no longer unconditionally corroborates: existing
+        ("alpha bravo") and candidate ("alpha bravo --charlie delta") do not say the same
+        words, so both stay -- candidate whole, never losing "--charlie delta", and existing
+        active and uncredited. Originally plain corroborate (pre-A7), then SUPERSEDE (A7)."""
         # keywords("alpha bravo") = {"alpha","bravo"}, |inter|=2
         # keywords("alpha bravo --charlie delta") = {"alpha","bravo","charlie","delta"}, |union|=4
         # jaccard = 2/4 = 0.5 ✓ -- still finds best_match at the exact threshold boundary.
@@ -1079,11 +1094,7 @@ class TestGenericFilterInApply(unittest.TestCase):
         )
         self.assertEqual(result.nodes_corroborated, 0)
         self.assertEqual(result.nodes_created, 1)
-        all_nodes = read_nodes(self.kn_path)  # all statuses
-        superseded = [n for n in all_nodes if n.id == existing.id]
-        self.assertEqual(superseded[0].status, "superseded")
-        active = [n for n in all_nodes if n.status == "active"]
-        self.assertEqual(active[0].content, "alpha bravo --charlie delta")
+        self.assert_kept_whole_beside(existing, "alpha bravo --charlie delta")
 
     def test_intra_batch_dedup(self):
         """UPDATED by A7: two creates in the same LLM response, similar by keyword-overlap but
@@ -1283,32 +1294,13 @@ class TestGenericFilterInApply(unittest.TestCase):
     # the 5 individually pinned here (design doc estimated ~13 byte-identical rows; the precise
     # recount this session is 14 of 31).
     #
-    # The fix replaces the unconditional best_sim>=threshold->corroborate branch with a
-    # containment check (`_b3_containment_decision`, using `_tokenize_for_containment` +
-    # `_token_sequence_contains`): containment is a CONTIGUOUS TOKEN-SUBSEQUENCE match, not a
-    # raw character substring match, after lowercase + whitespace-split + punctuation stripped
-    # ONLY at each token's own boundary (intra-token punctuation preserved -- Opus's
-    # 2026-07-17 ruling on the mechanism, resolving the 1c finding below). Candidate contained
-    # in existing -> KEEP EXISTING; existing contained in candidate -> SUPERSEDE (mark existing
-    # superseded, persist fresh content as a new node -- same shape guard 6 already uses, never
-    # a bare overwrite); neither contains the other -> KEEP_BOTH (skip the auto-corroborate
-    # branch, fall through to the untouched create path).
-    #
-    # RESOLVED (was flagged as an open gap; see test_a7_1c_... below): the original literal
-    # substring check on `_normalize_for_dedup`'s unstripped output missed 1c's real containment
-    # relationship (a mid-string punctuation-class mismatch, "hold;" vs "hold,") and a naive
-    # implementation would have regressed 1c from correct-by-accident to duplicate-creating.
-    # Opus's token-contiguous primitive resolves this by construction: boundary punctuation
-    # ("hold;"/"hold,") reduces to the same token, while intra-token punctuation ("v1.3"/"v1.35")
-    # never does -- closing the gap without reopening the false-positive risk the numeric-prefix
-    # guard exists to catch. Verified against all 31 real A6 rows: exactly 1 flip (1c, as
-    # predicted), zero other rows change class -- reported in the impl PR body.
-    #
-    # Sentinel's reviewer-2 mutation audit (2026-07-17) found the 9 base tests, while pinning
-    # every correct OUTCOME, do not distinguish the ruled primitive from at least two
-    # structurally different WRONG ones (token-prefix-only; unordered bag/subset) plus a
-    # punctuation-deleting variant the numeric-prefix guard alone doesn't catch. The 4 tests
-    # after test_a7_question_form_... isolate exactly those gaps.
+    # A7 replaced the unconditional best_sim>=threshold->corroborate branch with a token
+    # containment check (candidate inside existing -> keep existing; existing inside candidate
+    # -> supersede). Containment does not mean the same fact: "deploy X" stands inside "do not
+    # deploy X", and "use tabs" inside "use tabs only in Makefiles". Now a match corroborates
+    # only when both say the same words (_same_fact, the test dedup_knowledge_nodes uses);
+    # every other match keeps both, the fresh text whole and the existing node untouched.
+    # The rows below keep their real A6 fixtures and pin the outcome under that rule.
 
     def test_a7_1a_cosine_near_opposite_facts_keep_both(self):
         """Fixture 1a -- Opus's original A6 dogfood trigger. Real pair, cosine=0.8298 crosses
@@ -1508,23 +1500,13 @@ class TestGenericFilterInApply(unittest.TestCase):
         self.assertIn("opened PR #866", contents)
         self.assertIn("opened PR #867", contents)
 
-    def test_a7_1c_richer_existing_keeps_existing_via_token_boundary_containment(self):
-        """Fixture 1c -- pins the DESIGN INTENT (config main @ ea7b52f section 4: candidate's
-        claim is a strict subset of existing's; keeping existing loses nothing; "today's code
-        does this correctly, but for the wrong reason -- the new rule must keep this outcome
-        for the right reason"). Real jaccard=0.75 crosses threshold on its own, no mock needed.
-
-        Resolved via Opus's token-contiguous ruling (2026-07-17): candidate says "...hold;
-        11/11 CI passed." (semicolon before the shared clause, period at candidate's own end);
-        existing continues the SAME clause with a comma instead ("...hold, 11/11 CI passed, and
-        186/186 tests passed."). Under `_tokenize_for_containment`, the boundary punctuation on
-        both sides of "hold" strips away (both reduce to the plain token "hold"), so candidate's
-        full token sequence IS a genuine contiguous prefix of existing's -- KEEP_EXISTING, for
-        the mechanism's own construction, not by accident. This differs from a raw-substring
-        approach only in WHERE punctuation gets stripped (token edges, not deleted everywhere),
-        which is exactly what keeps the numeric-prefix guard (test_a7_false_containment_...)
-        and the intra-token-punctuation guard (test_a7_intra_token_punctuation_deletion_...)
-        holding at the same time as this one resolves."""
+    def test_a7_1c_shorter_fresh_inside_richer_existing_keeps_both(self):
+        """Fixture 1c -- real jaccard=0.75 crosses threshold on its own, no mock needed.
+        Candidate's words ("...hold; 11/11 CI passed.") stand at the start of existing's
+        ("...hold, 11/11 CI passed, and 186/186 tests passed."). A7 dropped candidate and
+        credited existing by containment; a shorter text inside a longer one is not the same
+        fact ("deploy X" inside "do not deploy X"), so both stay and existing gets no credit.
+        The cost is a near-double in search, which dedup lists and a person can merge."""
         existing = KnowledgeNode.create(
             content=(
                 "Sentinel independently verified all Opus-fixes hold, 11/11 CI passed, "
@@ -1541,29 +1523,20 @@ class TestGenericFilterInApply(unittest.TestCase):
         }]}
         result = _apply_consolidation_result(parsed, [existing], self.cluster, self.kn_path)
 
-        self.assertEqual(result.nodes_created, 0)
-        self.assertEqual(result.nodes_corroborated, 1)
-        nodes = read_nodes(self.kn_path)
-        self.assertEqual(len(nodes), 1)
-        self.assertEqual(
-            nodes[0].content,
-            "Sentinel independently verified all Opus-fixes hold, 11/11 CI passed, "
-            "and 186/186 tests passed.",
+        self.assertEqual(result.nodes_created, 1)
+        self.assertEqual(result.nodes_corroborated, 0)
+        self.assert_kept_whole_beside(
+            existing, parsed["nodes"][0]["content"],
         )
 
-    def test_a7_1d_richer_fresh_supersedes_with_fuller_content(self):
+    def test_a7_1d_richer_fresh_is_kept_whole_beside_existing(self):
         """Fixture 1d -- real jaccard=0.7143 crosses threshold on its own, no mock needed.
-        `existing`'s normalized text IS contained in `candidate`'s (existing contained in
-        candidate) once trailing punctuation is stripped from both sides before the containment
-        check -- candidate continues past existing's own terminal period ("...three lines of
-        python." vs "...three lines of python; Set up..."). Verified this session:
-        rstrip(" .,;:") on both normalized strings resolves this real pair cleanly and, checked
-        against all 31 real A6 rows, changes the classification of exactly this one row and no
-        other -- a narrowly targeted, zero-side-effect refinement, distinct from 1c's deeper
-        mid-string gap above. SUPERSEDE reuses guard 6's exact persistence shape (mark existing
-        status="superseded"/superseded_by=<new_id>, create a new node with the fresh content)
-        -- never a bare in-place overwrite, so the existing node's own history stays
-        inspectable."""
+        Candidate says everything existing says and more ("...three lines of python; Set up
+        fully isolated proof."). The pre-A7 merge threw those extra words away (17 of 31 real
+        auto-corroborates); A7 kept them by superseding existing. Under the same-words rule
+        candidate is still kept whole, word for word, and existing stays active beside it
+        with its own sources and confidence: a longer text does not prove the shorter one
+        wrong ("use tabs" / "use tabs only in Makefiles")."""
         existing = KnowledgeNode.create(
             content=(
                 "Verify a reviewer's exact repro claims against the real dependency before "
@@ -1589,21 +1562,12 @@ class TestGenericFilterInApply(unittest.TestCase):
 
         self.assertEqual(result.nodes_created, 1)
         self.assertEqual(result.nodes_corroborated, 0)
-        all_nodes = read_nodes(self.kn_path)  # all statuses, matches test_contradict_action
-        superseded = [n for n in all_nodes if n.id == existing.id]
-        self.assertEqual(len(superseded), 1)
-        self.assertEqual(superseded[0].status, "superseded")
-        active = [n for n in all_nodes if n.status == "active"]
-        self.assertEqual(len(active), 1)
-        self.assertEqual(active[0].content, fresh_content)
-        self.assertEqual(superseded[0].superseded_by, active[0].id)
+        self.assert_kept_whole_beside(existing, fresh_content)
 
         import json
         entries = [json.loads(line) for line in decision_path.read_text().splitlines() if line]
-        supersede_entries = [e for e in entries if e["action"] == "auto-supersede"]
-        self.assertEqual(len(supersede_entries), 1)
-        self.assertEqual(supersede_entries[0]["existing_id"], existing.id)
-        self.assertEqual(supersede_entries[0]["candidate_content"], fresh_content)
+        self.assertEqual([e["action"] for e in entries], ["create"])
+        self.assertEqual(entries[0]["candidate_content"], fresh_content)
 
     def test_a7_1e_related_but_noncontaining_facts_keep_both(self):
         """Fixture 1e -- real jaccard=0.0 (zero keyword overlap), real production cosine=0.8422
@@ -1812,16 +1776,16 @@ class TestGenericFilterInApply(unittest.TestCase):
         self.assertEqual(len(contents), 3)
         self.assertIn("the retry_handler backs off exponentially starting at 200ms", contents)
 
-    def test_a7_question_form_never_merges_with_assertion(self):
-        """Opus's Requirement 3 (approval bubble, config main @ ea7b52f): "?" is deliberately
-        excluded from `_TOKEN_BOUNDARY_STRIP` -- a trailing question mark changes the speech act.
-        "Did the migration succeed?" and "The migration succeeded." share every word but assert
-        opposite epistemic states (uncertainty vs. confirmed fact); collapsing them would
-        recreate exactly the class of bug A7 exists to close, just via a different punctuation
-        mark than 1b's PR-number collision. Real jaccard=0.6667 crosses threshold on its own
-        (no mock needed). Proven load-bearing, not decorative: if "?" were included in the
-        strip set (verified directly against the tokenizer, not asserted from reasoning), these
-        two token sequences would become byte-for-byte equal and wrongly merge."""
+    def test_a7_question_form_is_the_same_words_as_the_assertion(self):
+        """A trailing "?" is an end mark to _same_fact, as "." and "!" are, so the same
+        sentence ending in "?" and in "." is one fact here: candidate is dropped and existing
+        credited. This turns round an earlier decision (#892), which kept the two apart in
+        this step because a question is another kind of saying than a statement. Dev already
+        ends a run with the two merged: the clean-up at the end of the same consolidate run
+        (dedup_knowledge_nodes) uses the same test, so this step makes nothing worse there.
+        Whether the two should stay apart, in both places, is an open question for a later
+        change; this row pins what the code does now, not a settled rule. Real jaccard=0.6667
+        crosses threshold on its own (no mock needed)."""
         existing = KnowledgeNode.create(
             content="PR #91 confirms the migration to Postgres completed successfully.",
             category="fact",
@@ -1835,32 +1799,22 @@ class TestGenericFilterInApply(unittest.TestCase):
         }]}
         result = _apply_consolidation_result(parsed, [existing], self.cluster, self.kn_path)
 
-        self.assertEqual(result.nodes_created, 1)
-        self.assertEqual(result.nodes_corroborated, 0)
-        contents = {n.content for n in read_nodes(self.kn_path)}
-        self.assertIn("PR #91 confirms the migration to Postgres completed successfully.", contents)
-        self.assertIn("PR #91 confirms the migration to Postgres completed successfully?", contents)
+        self.assertEqual(result.nodes_created, 0)
+        self.assertEqual(result.nodes_corroborated, 1)
+        self.assertEqual(
+            [n.content for n in read_nodes(self.kn_path)],
+            ["PR #91 confirms the migration to Postgres completed successfully."],
+        )
 
-    # --- Sentinel's mutation audit on PR #892 (reviewer-2, 2026-07-17), approved by Opus as the
-    # mutation-lock for his token-contiguous ruling: the 9 tests above pin the CORRECT OUTCOME
-    # for every fixture, but two deliberately-wrong comparators -- token-PREFIX-only (ignores
-    # mid-string containment) and unordered BAG/SUBSET (ignores token order/position) -- pass
-    # all 9 without implementing the ruled primitive. A punctuation-DELETING comparator also
-    # survives the existing numeric-prefix guard, since "v1.3" vs "v1.35" still tokenize
-    # differently either way. The 4 tests below each isolate exactly one of these and would fail
-    # under the corresponding wrong comparator, verified directly against hand-built comparator
-    # functions before writing these assertions (not asserted from reasoning alone).
+    # --- The mutation audit on PR #892 (2026-07-17): fixtures that tell a
+    # right comparator from token-PREFIX-only, unordered BAG/SUBSET and punctuation-DELETING
+    # ones. Under the same-words rule each still pins that a near pair keeps both.
 
-    def test_a7_mid_string_containment_keeps_existing(self):
-        """Sentinel guard 1: candidate's tokens appear as a contiguous run INSIDE existing, but
-        NOT starting at position 0 (existing has real content both before and after candidate's
-        span) -- proves the containment check scans for containment anywhere, not just a
-        leading prefix. Every fixture in this test file up to now happened to place the shorter
-        text at existing's own start; a token-PREFIX-only comparator (checking only
-        `longer[:n] == shorter`) passes all of them while missing this case entirely. Verified
-        directly: a hand-built prefix-only comparator returns False here where the real
-        implementation correctly returns True. Real jaccard=0.4 stays below the mixed threshold
-        on its own, so the cosine fallback is mocked to reach the decision at all."""
+    def test_a7_mid_string_fresh_inside_existing_keeps_both(self):
+        """Candidate's words stand as a run INSIDE existing, not at its start. Once a
+        KEEP_EXISTING that dropped candidate and credited existing; now both stay, since they
+        do not say the same words. Real jaccard=0.4 stays below the mixed threshold on its own,
+        so the cosine fallback is mocked to reach the decision at all."""
         import synapt.recall.consolidate as mod
 
         existing = KnowledgeNode.create(
@@ -1891,22 +1845,14 @@ class TestGenericFilterInApply(unittest.TestCase):
         finally:
             mod._inline_embedding_dedup = original_fn
 
-        self.assertEqual(result.nodes_created, 0)
-        self.assertEqual(result.nodes_corroborated, 1)
-        nodes = read_nodes(self.kn_path)
-        self.assertEqual(len(nodes), 1)
-        self.assertEqual(
-            nodes[0].content,
-            "per the incident review, the retry_handler backs off exponentially, "
-            "confirmed by two engineers",
-        )
+        self.assertEqual(result.nodes_created, 1)
+        self.assertEqual(result.nodes_corroborated, 0)
+        self.assert_kept_whole_beside(existing, "the retry_handler backs off exponentially")
 
-    def test_a7_reverse_mid_string_containment_supersedes(self):
-        """Sentinel guard 2: the mirror of guard 1 -- existing's tokens are a contiguous run
-        INSIDE candidate, at a non-prefix position (candidate has real content both before and
-        after existing's span), so this must SUPERSEDE (not merely keep_existing) and exercise
-        the SUPERSEDE persistence shape at a non-prefix match position, not only the leading-edge
-        position every earlier SUPERSEDE fixture (1d) happened to use."""
+    def test_a7_reverse_mid_string_fresh_with_more_words_keeps_both(self):
+        """The mirror of the row above -- existing's words stand INSIDE candidate, at a
+        non-prefix position. Once a SUPERSEDE that hid existing; now both stay, candidate kept
+        whole, existing active and uncredited."""
         import synapt.recall.consolidate as mod
 
         existing = KnowledgeNode.create(
@@ -1938,11 +1884,7 @@ class TestGenericFilterInApply(unittest.TestCase):
 
         self.assertEqual(result.nodes_created, 1)
         self.assertEqual(result.nodes_corroborated, 0)
-        all_nodes = read_nodes(self.kn_path)  # all statuses
-        superseded = [n for n in all_nodes if n.id == existing.id]
-        self.assertEqual(superseded[0].status, "superseded")
-        active = [n for n in all_nodes if n.status == "active"]
-        self.assertEqual(active[0].content, fresh_content)
+        self.assert_kept_whole_beside(existing, fresh_content)
 
     def test_a7_negation_insertion_defeats_bag_subset_merge(self):
         """Sentinel guard 3: candidate inserts "not" between two of existing's own tokens
@@ -2049,10 +1991,8 @@ class TestGenericFilterInApply(unittest.TestCase):
         self.assertIn("Pinned croniter to v1.3", contents)
 
     def test_a7_exclamation_is_boundary_noise_not_a_new_claim(self):
-        """Opus's ruling on Sentinel's reviewer-2 record/code mismatch (2026-07-17): "!" joins
-        `_TOKEN_BOUNDARY_STRIP` so the constant matches the documented rationale -- unlike "?",
-        an exclamation mark does not change what KIND of utterance a sentence is (still an
-        assertion), only its register. "PR #93's rollback finished" and "PR #93's rollback
+        """A trailing "!" is an end mark to _same_fact, as "." is: it marks the register of a
+        claim, not a new one. "PR #93's rollback finished" and "PR #93's rollback
         finished!" are the same claim at different volume, and must merge exactly like a
         trailing-period/no-period pair would. Real jaccard=1.0, no mock needed."""
         existing = KnowledgeNode.create(
@@ -2071,16 +2011,12 @@ class TestGenericFilterInApply(unittest.TestCase):
         nodes = read_nodes(self.kn_path)
         self.assertEqual(len(nodes), 1)
 
-    def test_a7_standalone_dash_separator_is_not_content(self):
-        """Sentinel's reviewer-2 record/code mismatch (2026-07-17): the tokenizer's own
-        docstring claimed a lone dash strips to empty and is dropped, but `_TOKEN_BOUNDARY_STRIP`
-        never included "-" (adding it there would also strip a real CLI-flag prefix like
-        "--verbose" or "-x" -- Sentinel's explicit caution: never broadly strip meaningful
-        punctuation while fixing a standalone separator). Fixed by catching ONLY tokens that
-        reduce to nothing but dash characters, a narrower rule than the boundary-strip set.
+    def test_a7_standalone_dash_separator_keeps_both(self):
+        """A lone "-" is a word to _same_fact (a separator stays as written), so
         "PR #94's retry logic - after the incident review - now backs off exponentially" and
-        the same sentence with no dash separators must tokenize identically. Real jaccard=1.0
-        crosses threshold on its own -- no mock needed."""
+        the same sentence with no dashes are not the same words: both stay, and the saved one
+        gets no credit. Once merged by a containment rule that dropped dash-only tokens; that
+        rule is gone. Real jaccard=1.0 crosses threshold on its own -- no mock needed."""
         existing = KnowledgeNode.create(
             content=(
                 "PR #94's retry logic after the incident review now backs off exponentially"
@@ -2099,10 +2035,12 @@ class TestGenericFilterInApply(unittest.TestCase):
         }]}
         result = _apply_consolidation_result(parsed, [existing], self.cluster, self.kn_path)
 
-        self.assertEqual(result.nodes_created, 0)
-        self.assertEqual(result.nodes_corroborated, 1)
-        nodes = read_nodes(self.kn_path)
-        self.assertEqual(len(nodes), 1)
+        self.assertEqual(result.nodes_created, 1)
+        self.assertEqual(result.nodes_corroborated, 0)
+        self.assert_kept_whole_beside(
+            existing,
+            "PR #94's retry logic - after the incident review - now backs off exponentially",
+        )
 
 
 class TestRepresentativeSourceUnitId(unittest.TestCase):
@@ -2159,8 +2097,7 @@ class TestB3TemporalConflictEscalation(unittest.TestCase):
     FLAGGER, not a resolver -- "contest" is never an auto-applied winner; chronology direction
     is reviewer context built by the CALLER (TestGenericFilterInApply's integration tests),
     not a return value of this pure function. Direct unit tests of the pure escalation
-    function -- no pipeline, no model, matching _b3_containment_decision's own test style
-    (test_a7_* above, TestGenericFilterInApply). Real fixtures reused from A1's own pinned
+    function -- no pipeline, no model. Real fixtures reused from A1's own pinned
     dogfood-06/07 case, cluster 986d09c3e8bb2ae5."""
 
     STALE_CONTENT = "extract path does not share the legacy response_cache"
