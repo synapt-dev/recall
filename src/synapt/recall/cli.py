@@ -5042,6 +5042,7 @@ def _catchup_archive_and_journal(
 def _journal_unjournaled(project: Path, transcripts: list[Path]) -> None:
     """Write a journal entry for each of *transcripts* whose session has none, in the order given."""
     from synapt.recall.journal import (
+        FolderFacts,
         _journal_path,
         _read_all_session_ids,
         append_entry,
@@ -5055,6 +5056,9 @@ def _journal_unjournaled(project: Path, transcripts: list[Path]) -> None:
     journal_path = _journal_path()
     existing_ids = _read_all_session_ids(journal_path)
     journaled = 0
+    # Branch, log, griptree and agent id may each start git, and are the same for every file: asked once a run,
+    # and only for an entry that will be written.
+    folder = FolderFacts(str(project))
 
     for src_file in transcripts:
         # Extract session_id from this transcript
@@ -5063,7 +5067,7 @@ def _journal_unjournaled(project: Path, transcripts: list[Path]) -> None:
             continue
 
         # Write a journal entry for this un-journaled session
-        entry = auto_extract_entry(transcript_path=str(src_file), cwd=str(project))
+        entry = auto_extract_entry(transcript_path=str(src_file), cwd=str(project), folder=folder)
         if entry.has_content():
             append_entry(entry, journal_path)
             existing_ids.add(session_id)  # Prevent duplicates within this loop

@@ -418,6 +418,17 @@ All notable changes to synapt are documented here.
   To see that the index is there, run `recall_stats` or search for something from that session. Running
   `recall_build` again is safe. An older recall reading a new
   receipt ignores the two new fields.
+- **A session start no longer runs git twice for every past session that changed no file.** At each
+  start recall writes a journal entry for every past session that has none, and an entry is written
+  only when the session changed a file in the project. It used to ask git for the branch and the
+  recent commits for every such session first, and throw both answers away when nothing had changed,
+  so on a project with many past sessions a start could take a very long time. In a linked checkout,
+  finding the workspace's name started git for every session as well. Now git is asked only when an
+  entry will be written, and once for the whole start, since the answers are the same for every
+  entry. The entries, their order and what a start prints are as before, and a git that fails or
+  hangs still leaves an entry with an empty branch and log. What stays: each past session with no
+  entry is still opened and read at every start. `synapt recall journal --write`, the entry written
+  before a compact and the journal tool of the MCP server write the same entries as before.
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is
   concerned; a store in one file has no `CURRENT` and was never affected. In a split store, recall keeps

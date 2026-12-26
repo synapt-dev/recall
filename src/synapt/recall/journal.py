@@ -1485,15 +1485,69 @@ def _get_recent_commits(cwd: str, n: int = 5) -> list[str]:
         return []
 
 
+class FolderFacts:
+    """The branch, recent commits, griptree and agent id of one folder, each asked once, when first wanted.
+
+    Each may start git, so a run that writes many entries hands one of these to every entry: the folder is the
+    same for all of them. An answer that failed (git missing, failing or past its timeout) is kept as the empty
+    answer it gave, not asked again.
+    """
+
+    def __init__(self, cwd: str):
+        self.cwd = cwd
+        self._answers: dict[str, object] = {}
+
+    def _once(self, name: str, ask):
+        if name not in self._answers:
+            self._answers[name] = ask()
+        return self._answers[name]
+
+    def identity(self) -> tuple[str, str]:
+        """(griptree, agent id); the agent id is empty unless it names a real agent."""
+        return self._once("identity", _agent_identity)
+
+    def branch(self) -> str:
+        return self._once("branch", lambda: _get_branch(self.cwd))
+
+    def recent_commits(self) -> list[str]:
+        return list(self._once("log", lambda: _get_recent_commits(self.cwd)))
+
+
+def _agent_identity() -> tuple[str, str]:
+    """(griptree, agent id) from the channel system; what was found before an error is kept."""
+    griptree = ""
+    try:
+        from synapt.recall.channel import _resolve_griptree, _agent_id
+        griptree = _resolve_griptree()
+        resolved = _agent_id()
+        # A session-scoped fallback (s_xxxxxxxx) is what _agent_id() returns for
+        # an unregistered session; it is NOT an agent identity. Storing it in
+        # agent_id makes the row unattributable-by-agent while looking attributed.
+        # The session is already captured in session_id, so record a real agent
+        # identity or nothing. Same s_-is-session-shaped convention
+        # the channel path uses for from_display (channel.py). _agent_id() itself
+        # is untouched — channel presence legitimately uses the s_ ephemeral form.
+        return griptree, "" if resolved.startswith("s_") else resolved
+    except Exception:
+        return griptree, ""  # Channel module may not be available
+
+
 def auto_extract_entry(
     transcript_path: str | Path | None = None,
     cwd: str | None = None,
+    *,
+    folder: FolderFacts | None = None,
 ) -> JournalEntry:
     """Build a journal entry by extracting context from the environment.
 
     Populates branch, files_modified, and git_log automatically.
     The focus/done/decisions/next fields are left empty for the model
     (or user) to fill via CLI flags or MCP tool.
+
+    *folder*: the facts of *cwd*, handed in by a caller that writes only an
+    entry with content, such as the session-start catch-up. They are then
+    asked only for an entry with content, so a session that changed no
+    project file starts no git. Without it they are asked every time.
     """
     cwd = cwd or str(Path.cwd())
     now = datetime.now(timezone.utc)
@@ -1533,34 +1587,20 @@ def auto_extract_entry(
             files_set = set()
         files_modified = _filter_project_files(files_set, project_root=cwd)
 
-    # Capture agent identity if channel system is available
-    griptree = ""
-    agent_id = ""
-    try:
-        from synapt.recall.channel import _resolve_griptree, _agent_id
-        griptree = _resolve_griptree()
-        resolved = _agent_id()
-        # A session-scoped fallback (s_xxxxxxxx) is what _agent_id() returns for
-        # an unregistered session; it is NOT an agent identity. Storing it in
-        # agent_id makes the row unattributable-by-agent while looking attributed.
-        # The session is already captured in session_id, so record a real agent
-        # identity or nothing. Same s_-is-session-shaped convention
-        # the channel path uses for from_display (channel.py). _agent_id() itself
-        # is untouched — channel presence legitimately uses the s_ ephemeral form.
-        agent_id = "" if resolved.startswith("s_") else resolved
-    except Exception:
-        pass  # Channel module may not be available
-
-    return JournalEntry(
+    entry = JournalEntry(
         timestamp=now.isoformat(),
         session_id=session_id,
-        branch=_get_branch(cwd),
         files_modified=files_modified,
-        git_log=_get_recent_commits(cwd),
         auto=True,  # Auto-extracted; cleared if user adds rich content
-        griptree=griptree,
-        agent_id=agent_id,
     )
+    if folder is None:
+        folder = FolderFacts(cwd)
+    elif not entry.has_content():
+        return entry
+    entry.griptree, entry.agent_id = folder.identity()
+    entry.branch = folder.branch()
+    entry.git_log = folder.recent_commits()
+    return entry
 
 
 def _read_all_session_ids(journal_path: Path) -> set[str]:
