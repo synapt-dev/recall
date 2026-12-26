@@ -40,6 +40,7 @@ from synapt.recall.consolidate import (
     _normalize_for_dedup,
     _run_coro_blocking,
     _run_extract_path,
+    _same_fact,
 )
 
 _EXTRACTED_AT = "2026-07-13T10:00:00Z"
@@ -765,18 +766,24 @@ def test_run_extract_path_mixed_auto_then_explicit_corroborate_same_node_first_b
     clause) so it still (a) is not byte-identical, (b) does not trip _decide_actions's exact-
     match guard, (c) still crosses the create branch's Jaccard threshold on its own, and NOW
     ALSO (d) genuinely satisfies A7's containment check -- restoring the auto-corroborate route
-    this test needs to exercise its real subject: the same-batch bound-fill sync ordering."""
+    this test needs to exercise its real subject: the same-batch bound-fill sync ordering.
+
+    UPDATED again when the create branch began to corroborate only facts that say the same words
+    (_same_fact): a prefix is no longer the same fact, so fact_auto is now existing_content
+    without its leading small-letter "the" -- the same words to _same_fact, yet not an exact
+    match to _normalize_for_dedup, keeping (a) to (c) and the auto-corroborate route."""
     kn_path = tmp_path / "knowledge.jsonl"
     existing_content = "the api_key_rotation_policy governs when API keys expire in production_env"
     existing = KnowledgeNode.create(content=existing_content, category="fact", node_id="kn-policy")
     from synapt.recall.knowledge import append_node
     append_node(existing, kn_path)
 
-    # A genuine token-prefix of existing_content (drops the trailing "in production_env" clause):
-    # not exact-match (guard won't fire in _decide_actions), still crosses the create branch's
-    # own Jaccard threshold, and satisfies A7's containment check so it genuinely routes through
+    # The same words as existing_content without its leading small-letter "the": not exact-match
+    # (guard won't fire in _decide_actions), still crosses the create branch's own Jaccard
+    # threshold, and is _same_fact with existing_content, so it genuinely routes through
     # auto-corroborate rather than falling through to create.
-    fact_auto = "the api_key_rotation_policy governs when API keys expire"
+    fact_auto = "api_key_rotation_policy governs when API keys expire in production_env"
+    assert _same_fact(fact_auto, existing_content)
     fact_explicit = "reminder to review the api_key_rotation_policy before the next audit"
     assert fact_auto != existing_content  # sanity: genuinely non-exact
     assert _normalize_for_dedup(fact_auto) != _normalize_for_dedup(existing_content)  # exact-match won't fire

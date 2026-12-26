@@ -50,6 +50,29 @@ All notable changes to synapt are documented here.
   transcript's catch-up meets a rewrite but finds the lock held, its freshness line now
   says that none of the new text is indexed yet and that search still answers from the
   earlier text.
+- **Consolidate no longer drops a new fact, or hides a saved one, because the words of one
+  stand inside the other.** "Deploy to staging in web-api v2.1" was dropped beside a saved
+  "do not deploy to staging in web-api v2.1", and the saved fact gained sources and
+  confidence from its own opposite; "use tabs only in Makefiles" hid "use tabs". Now a new
+  fact is dropped, and the saved one credited, only when the two say the same words in the
+  same order; capitals, spaces and the end mark do not count. If two saved facts come close,
+  the one with the same words is the match. Every other close pair stays, both in search. So
+  a newer "never deploy ..." no longer takes the place of an older "deploy ...": both stay
+  until you retract one. A question and a statement in the same words are now one fact here,
+  as they already were in the clean-up at the end of the same run. With
+  `SYNAPT_USE_EXTRACT` on (it is off unless you set it), such a kept pair goes to the
+  conflict check, one model call each; if the check finds a conflict, both leave search and
+  wait for your review. Your store is not gone back over: a fact dropped before this was
+  never written, one that was hidden stays hidden until consolidate meets its words again,
+  and credit given wrongly stays.
+- **Consolidate no longer writes a new fact over a saved one that has other words.** A fact's
+  id comes from its first 300 characters, so a new fact that began like a long saved one took
+  its id and replaced it, words and sources. A short fact you had corrected in place was
+  written over too, when old notes said its first wording again. Now the new fact gets an id
+  of its own, and the saved one stays as it was. Ids already in your store do not change. A
+  fact already written over is not brought back: its old words are still a line in
+  `knowledge.jsonl`, but only until the next `synapt recall build`. `recall_save` and
+  `recall_correct` still make ids the old way.
 - **A search keeps its answer when the source results cannot be counted.** When a search
   matched a memory file (such as a Claude Code `memory/` folder), it needed tiktoken and its
   o200k file to cut that part to size. Without tiktoken (a plain `pip install synapt`), or
@@ -118,8 +141,8 @@ All notable changes to synapt are documented here.
   merges them. To find facts an earlier build hid this way, run
   `synapt recall hidden`; `synapt recall hidden --restore <id>` brings one back. The build
   says in one line when there are any. The clean-up at the end of `synapt recall
-  consolidate` follows the same rule; the check consolidate makes on each new fact is
-  unchanged.
+  consolidate` follows the same rule; so does the check it makes on each new fact, which
+  has an entry of its own above.
 - **Turn numbers stay right while a long session is indexed live.** A long reply is
   stored in several parts, each with a turn number of its own. When the live refresh
   read such a turn again, it counted from its last part, so every turn after it got a
