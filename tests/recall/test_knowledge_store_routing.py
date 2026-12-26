@@ -187,8 +187,15 @@ class TestServerCallSiteRouting(unittest.TestCase):
         from unittest.mock import patch
         import os
 
-        index_dir = _sharded_dir()
-        project_dir = index_dir.parent
+        import shutil
+
+        # The project is a folder of its own: run in the temp folder itself, the save left a store at its
+        # root, which every later recall run under that temp folder could reach.
+        temp_root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp_root, True)
+        with patch.object(tempfile, "tempdir", str(temp_root)):
+            index_dir = _sharded_dir()
+            project_dir = Path(tempfile.mkdtemp())
         cwd_before = os.getcwd()
         os.chdir(project_dir)
         try:
@@ -204,6 +211,7 @@ class TestServerCallSiteRouting(unittest.TestCase):
         self.assertEqual(len(nodes), 1)
         self.assertEqual(nodes[0]["content"], "a durable fact")
         self.assertFalse((index_dir / "recall.db").exists())
+        self.assertFalse((temp_root / ".synapt").exists())
 
 
 if __name__ == "__main__":

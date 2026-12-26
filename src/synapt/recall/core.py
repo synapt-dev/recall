@@ -6672,14 +6672,84 @@ def _root_around(root: Path, *, nearest_store: bool) -> Path | None:
     # incident that made this bound load-bearing rather than cosmetic.
     # Skipped when project_data_dir was passed a project_dir: a deliberate
     # root is the caller's own choice, same as its env-override suppression.
+    stop_at = boundary if boundary is not None else root
+    # A linked worktree BESIDE its main folder never passes the boundary going
+    # up, so a walk bounded there ran on to $HOME or / and took any store it
+    # met on the way: a shared projects folder, or debris at the temp folder's
+    # root. A store is used because the worktree belongs to it, not because a
+    # path upward reaches it; so stop at the workspace the worktree itself lies
+    # in, else at the worktree. With nothing found, the boundary wins as before.
+    # Only when the main folder is a real checkout: a submodule, or a repository
+    # made with --separate-git-dir, has a .git FILE too, and its "main folder" is
+    # then <project>/.git/modules or the git folder's parent, which it never lies
+    # under. Those, and a worktree of a bare repository, walk as before.
+    main_is_a_checkout = main_root is None or (main_root / ".git").is_dir()
+    if main_is_a_checkout and not root.is_relative_to(stop_at.resolve()):
+        stop_at = _workspace_holding(root) or root
+        if nearest_store and main_root is not None and not root.is_relative_to(main_root.resolve()):
+            _note_entries_left_above(root, stop_at)
     nearest_store_root = (
-        _nearest_existing_store_root(
-            root, stop_at=boundary if boundary is not None else root
-        )
+        _nearest_existing_store_root(root, stop_at=stop_at)
         if nearest_store
         else None
     )
     return nearest_store_root if nearest_store_root is not None else boundary
+
+
+def _workspace_holding(folder: Path) -> Path | None:
+    """The nearest folder at or above *folder*, short of ``$HOME``, that is a workspace where it stands.
+
+    LOCALITY, not membership: a gr1 linked griptree counts as its own folder here, where
+    ``_find_gripspace_root`` would name its parent gripspace, which is not above it and so
+    could not end a walk upward from it.
+    """
+    home = Path.home().resolve()
+    for candidate in (folder, *folder.parents):
+        if candidate == home:
+            return None
+        if _has_workspace_grip(candidate) or (candidate / ".gitgrip").is_dir():
+            return candidate
+    return None
+
+
+_ENTRIES_LEFT_ABOVE_LOOKED: set[str] = set()
+_ENTRIES_LEFT_ABOVE_NOTED: set[str] = set()
+
+
+def _note_entries_left_above(worktree: Path, stop_at: Path) -> None:
+    """Say once on stderr when a store above a beside worktree holds a folder filed under its name.
+
+    Recall once used such a store from the worktree, and what it wrote there stays. The folder is found by
+    name only, so in a shared folder it can as well hold another project's worktree of the same name; the
+    line says so. Only looks for the folder: reads nothing in that store and moves nothing. Looks once per
+    worktree per process, found or not, and says it once per folder, so a long-running MCP server that
+    resolves on every call neither walks again nor repeats it. A folder made above after the first look is
+    not seen until the next process: recall no longer writes there from here.
+    """
+    if str(worktree) in _ENTRIES_LEFT_ABOVE_LOOKED:
+        return
+    _ENTRIES_LEFT_ABOVE_LOOKED.add(str(worktree))
+    name = _worktree_name(worktree)
+    left = _folder_filed_above(stop_at, name)
+    if left is not None and str(left) not in _ENTRIES_LEFT_ABOVE_NOTED:
+        _ENTRIES_LEFT_ABOVE_NOTED.add(str(left))
+        import sys
+
+        print(f"[recall] a store above this worktree, {left}, holds entries filed under this worktree's name "
+              f"({name}). If recall was run here before, they are its earlier entries; recall no longer uses "
+              f"that store from here. Nothing there was read or moved.", file=sys.stderr)
+
+
+def _folder_filed_above(stop_at: Path, name: str) -> Path | None:
+    """The nearest ``.synapt/recall/worktrees/<name>`` above *stop_at*, up to the home folder; only looks."""
+    home = Path.home().resolve()
+    for candidate in stop_at.parents:
+        left = candidate / ".synapt" / "recall" / "worktrees" / name
+        if left.is_dir():
+            return left
+        if candidate == home:
+            return None
+    return None
 
 
 def store_used_from(folder: Path) -> Path:
