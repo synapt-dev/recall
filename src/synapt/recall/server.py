@@ -2879,6 +2879,9 @@ def recall_stats() -> str:
         total_size = sum(fp.stat().st_size for fp in index_dir.iterdir() if fp.is_file())
         lines.append(f"Index size: {format_size(total_size)}")
 
+        from synapt.recall.store_damage import said_for_index
+
+        lines += said_for_index(index_dir)
         return "\n".join(lines)
     except Exception as exc:
         return f"Stats failed: {exc}"

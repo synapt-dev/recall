@@ -611,15 +611,9 @@ def _read_cross_org_candidates(
     candidates: list[DirectMessage] = []
     seen: set[str] = set(local_ids)
     with open(cross_inbox, encoding="utf-8", errors="replace") as f:  # a line cut inside a letter fails as JSON below
-        for raw in f:
-            raw = raw.strip()
-            if not raw:
+        for _number, msg in _inbox_lines(f):
+            if msg is None:
                 continue
-            try:
-                data = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            msg = DirectMessage.from_dict(data)
             if msg.to_agent != agent_id or msg.message_id in seen:
                 continue
             seen.add(msg.message_id)
@@ -630,6 +624,26 @@ def _read_cross_org_candidates(
                 continue
             candidates.append(msg)
     return candidates
+
+
+def _inbox_lines(f):
+    """Each line of the open cross-org inbox *f* that is not blank, as its number and its message, None when unread."""
+    for number, raw in enumerate(f, 1):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            yield number, None
+            continue
+        yield number, DirectMessage.from_dict(data)
+
+
+def damaged_line_numbers(path: Path) -> list[int]:
+    """The numbers of the lines of the cross-org inbox at *path* that the read of it passes over."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return [number for number, msg in _inbox_lines(f) if msg is None]
 
 
 def _track_cross_org_read(

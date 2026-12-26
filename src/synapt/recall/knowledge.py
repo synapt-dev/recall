@@ -485,6 +485,14 @@ def _lines(path: Path, hidden: dict[str, float]):
             yield number, line, node
 
 
+def damaged_line_numbers(path: Path) -> list[int]:
+    """The numbers of the lines of the knowledge file at *path* that hold no fact (see :func:`_lines`).
+
+    Says nothing: the count names the lines in its own words, and the reader that comes later still warns.
+    """
+    return [number for number, _, node in _lines(path, {}) if node is None]
+
+
 def unreadable_lines(path: Path) -> list[bytes]:
     """The lines of the knowledge file at *path* that hold no fact, as their bytes; a rewrite of the file keeps them."""
     return _scan(path)[1] if path.exists() else []

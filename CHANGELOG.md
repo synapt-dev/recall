@@ -5,6 +5,16 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **`synapt recall stats` names each store file with lines recall cannot read.** A line
+  the reader of its file passes over was skipped without a word. Stats now says, per
+  file, how many lines and which: `journal.jsonl: 1 line can't be read (line 2); it is
+  skipped, not deleted`, the first three numbers and how many more past three, or
+  `store files: all lines read` when there are none. The journal, the saved facts, the
+  corrections, each room log and each cross-org inbox are counted, each by its own
+  reader; two files of one name are named by their paths. The closing lines of
+  `synapt recall build` say the same when there is damage, and nothing new when there is
+  none; the `recall_stats` tool says it too. A line's content is never printed. The
+  session start says nothing of it yet.
 - **Correcting a fact that was already replaced, retracted or contested is refused, and the
   reply says what to do.** `recall_contradict(action="correct")` with new words ran on any
   fact: correcting the old fact of a line a second time pointed it at the newest fact and
