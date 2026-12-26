@@ -286,8 +286,8 @@ def _local_channels_dir(project_dir: Path | None = None) -> Path:
     return project_data_dir(project_dir) / "channels"
 
 
-def _channels_dir(project_dir: Path | None = None) -> Path:
-    """Return the channels directory for JSONL logs and attachments.
+def _named_channels_dir(project_dir: Path | None = None) -> tuple[Path, bool]:
+    """Name the channels directory without creating it, and say whether it is the global store.
 
     Three-tier resolution:
     1. SYNAPT_SHARED_CHANNELS_DIR env var (explicit override, backward compat)
@@ -297,18 +297,29 @@ def _channels_dir(project_dir: Path | None = None) -> Path:
     # Tier 1: explicit env var override
     shared = _shared_channels_dir()
     if shared:
-        return _guard_store_path("resolve_channels_dir", shared)
+        return shared, False
     # Tier 2: global store from manifest URL
     global_dir = _global_channels_dir(project_dir)
     if global_dir:
+        return global_dir, True
+    # Tier 3: local fallback
+    return _local_channels_dir(project_dir), False
+
+
+def _channels_dir(project_dir: Path | None = None) -> Path:
+    """Return the channels directory for JSONL logs and attachments, creating the global store.
+
+    The directory is the one :func:`_named_channels_dir` names; a reader that
+    must not create it asks that function instead.
+    """
+    ch_dir, is_global = _named_channels_dir(project_dir)
+    _guard_store_path("resolve_channels_dir", ch_dir)
+    if is_global:
         # Guarded before the mkdir: resolving this tier creates the directory,
         # so a check placed after it would be reporting a write, not preventing
         # one.
-        _guard_store_path("resolve_channels_dir", global_dir)
-        global_dir.mkdir(parents=True, exist_ok=True)
-        return global_dir
-    # Tier 3: local fallback
-    return _guard_store_path("resolve_channels_dir", _local_channels_dir(project_dir))
+        ch_dir.mkdir(parents=True, exist_ok=True)
+    return ch_dir
 
 
 def _orphaned_local_channel_store(project_dir: Path | None = None) -> Path | None:
@@ -2203,20 +2214,37 @@ def _read_messages(
     since_dt = _since_or_epoch(since) if since else None
     try:
         with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
+            for _number, msg in _channel_lines(f):
+                if msg is None:
                     continue
                 try:
-                    msg = ChannelMessage.from_dict(json.loads(line))
                     if since_dt and not _posted_after(msg.timestamp, since_dt):
                         continue
-                    messages.append(msg)
-                except (json.JSONDecodeError, TypeError):
+                except TypeError:
                     continue
+                messages.append(msg)
     except OSError:
         pass
     return messages
+
+
+def _channel_lines(f):
+    """Each line of the open channel log *f* that is not blank, as its number and its message, None when unread."""
+    for number, line in enumerate(f, 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = ChannelMessage.from_dict(json.loads(line))
+        except (json.JSONDecodeError, TypeError):
+            msg = None
+        yield number, msg
+
+
+def damaged_line_numbers(path: Path) -> list[int]:
+    """The numbers of the lines of the channel log at *path* that :func:`_read_messages` passes over."""
+    with open(path, encoding="utf-8") as f:
+        return [number for number, msg in _channel_lines(f) if msg is None]
 
 
 def _estimate_token_count(text: str) -> int:

@@ -696,7 +696,9 @@ CREATE TABLE IF NOT EXISTS shard_overview_cache (
 # Bump whenever session_overview()'s returned per-session dict gains, drops,
 # or renames a field -- an old cached blob under a stale version is never
 # read as current (the schema_version column is part of the cache key).
-SHARD_OVERVIEW_CACHE_SCHEMA_VERSION = 1
+# 2: entries written before the generation's name was taken with the shards it names may stand under the wrong
+# generation's name (a build that published between the open and the overview); none of them is read again.
+SHARD_OVERVIEW_CACHE_SCHEMA_VERSION = 2
 
 
 def prune_cached_shard_overviews(index_db_path: Path, generation_names: list[str]) -> int:

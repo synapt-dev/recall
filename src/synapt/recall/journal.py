@@ -753,32 +753,47 @@ def _parse_journal_bytes(
     for line in raw.split(b"\n"):
         if not line.strip():
             continue
-        d = _journal_line_object(line)
-        try:
-            if d is None:
-                raise TypeError("not an object")
-            entry = JournalEntry.from_dict(d)
-            if not isinstance(entry.timestamp, str):
-                raise TypeError("timestamp is not text")
-            if isinstance(entry.session_id, (list, dict)):
-                raise TypeError("session_id cannot be one")
-            for name, kind in _JOURNAL_FIELD_TYPES.items():
-                value = getattr(entry, name)
-                if kind is list and isinstance(value, str):
-                    setattr(entry, name, [value])
-                elif not isinstance(value, kind):
-                    setattr(entry, name, kind())
-                elif kind is list and not all(isinstance(v, str) for v in value):
-                    # Recall writes text here and the readers join, strip and
-                    # split the items, so an item that is not text is dropped.
-                    setattr(entry, name, [v for v in value if isinstance(v, str)])
-            for name in ("auto", "enriched", "repair"):
-                setattr(entry, name, _journal_flag(getattr(entry, name)))
+        entry = _journal_line_entry(line)
+        if entry is None:
+            damaged.append(line)
+        else:
             entries.append(entry)
             own.append(line)
-        except TypeError:
-            damaged.append(line)
     return entries, damaged, own
+
+
+def damaged_line_numbers(path: Path) -> list[int]:
+    """The numbers of the lines of the journal at *path* that it cannot read (see :func:`_parse_journal_bytes`)."""
+    return [number for number, line in enumerate(path.read_bytes().split(b"\n"), 1)
+            if line.strip() and _journal_line_entry(line) is None]
+
+
+def _journal_line_entry(line: bytes) -> JournalEntry | None:
+    """The entry on one journal line that is not blank, or None when it is damaged (see :func:`_parse_journal_bytes`)."""
+    d = _journal_line_object(line)
+    try:
+        if d is None:
+            raise TypeError("not an object")
+        entry = JournalEntry.from_dict(d)
+        if not isinstance(entry.timestamp, str):
+            raise TypeError("timestamp is not text")
+        if isinstance(entry.session_id, (list, dict)):
+            raise TypeError("session_id cannot be one")
+        for name, kind in _JOURNAL_FIELD_TYPES.items():
+            value = getattr(entry, name)
+            if kind is list and isinstance(value, str):
+                setattr(entry, name, [value])
+            elif not isinstance(value, kind):
+                setattr(entry, name, kind())
+            elif kind is list and not all(isinstance(v, str) for v in value):
+                # Recall writes text here and the readers join, strip and
+                # split the items, so an item that is not text is dropped.
+                setattr(entry, name, [v for v in value if isinstance(v, str)])
+        for name in ("auto", "enriched", "repair"):
+            setattr(entry, name, _journal_flag(getattr(entry, name)))
+    except TypeError:
+        return None
+    return entry
 
 
 def _journal_flag(value: object) -> bool:

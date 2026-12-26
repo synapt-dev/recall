@@ -127,25 +127,29 @@ def test_r12_non_active_old_node_refused(env):
     env.db.upsert_knowledge_node({**node, "status": "contradicted", "superseded_by": "first0succ00"})
     before = _db_ids(env.db)
     out = _correct(env)
-    assert out == f"old node {env.old} is contradicted; correct an active node"
+    assert out == (
+        f"old node {env.old} is contradicted; correct an active node. It was replaced by "
+        "first0succ00, which no store holds, so no fact stands in its place. To bring this "
+        f"one back, call recall_save(node_id='{env.old}', content=<the fact>, "
+        "restore=True)"
+    )
     after = env.db.get_knowledge_node(env.old)
     assert after["status"] == "contradicted"
     assert after["superseded_by"] == "first0succ00"
     assert _db_ids(env.db) == before
 
 
-def test_r13_text_path_on_non_active_old_node_as_dev(env):
+def test_r13_text_path_on_non_active_old_node_refused(env):
     node = env.db.get_knowledge_node(env.old)
     env.db.upsert_knowledge_node({**node, "status": "contradicted", "superseded_by": "first0succ00"})
     before = _db_ids(env.db)
     out = env.call(action="correct", old_node_id=env.old, new_content="successor probe: text on contradicted")
-    minted = _db_ids(env.db) - before
     after = env.db.get_knowledge_node(env.old)
-    # As at dev: the text path still mints one node and repoints superseded_by.
-    assert out.startswith(f"Corrected: '{env.old}' superseded with:")
-    assert len(minted) == 1
+    # Refused as the successor path is: no node minted, nothing repointed.
+    assert out.startswith(f"old node {env.old} is contradicted; correct an active node.")
+    assert _db_ids(env.db) == before
     assert after["status"] == "contradicted"
-    assert after["superseded_by"] == minted.pop()
+    assert after["superseded_by"] == "first0succ00"
 
 
 def test_r4_survives_a_sync(env):

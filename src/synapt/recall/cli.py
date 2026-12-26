@@ -2237,6 +2237,7 @@ def cmd_build(args: argparse.Namespace) -> None:
 
     if not final_index and phases and phases[-1] == ONLY_FACTS:
         print("[build] Done! No transcripts to read; the saved facts were compared with the index.")
+        _print_store_damage(project)
         return
     if not final_index:
         # A build that was stopped, or never got the lock, has already said so.
@@ -2254,7 +2255,16 @@ def cmd_build(args: argparse.Namespace) -> None:
     # index_dir is the store this build wrote: derived from the working directory with an explicit project, which
     # suppresses the environment's store roots. The zero-argument resolver reads those roots and names another store.
     print(f"  Saved to: {index_dir}")
+    _print_store_damage(project)
     _catch_up_id_index()
+
+
+def _print_store_damage(project: Path) -> None:
+    """Name each store file with lines its reader cannot read; a clean store prints nothing."""
+    from synapt.recall.store_damage import said_after_build
+
+    for line in said_after_build(project):
+        print(f"  {line}")
 
 
 def _catch_up_id_index() -> None:
@@ -3096,6 +3106,12 @@ def cmd_stats(args: argparse.Namespace) -> None:
         if n_clusters > 0:
             print(f"  Clusters:         {n_clusters}")
         db.close()
+
+    # The store files are those beside the index read: an index of another shape names no store, so nothing is said.
+    from synapt.recall.store_damage import said_for_index
+
+    for line in said_for_index(index_dir):
+        print(f"  {line}")
 
     # Model configuration — resolved, not wished-for: a model is
     # listed active only when its provider resolves in this process; the

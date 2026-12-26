@@ -78,15 +78,23 @@ def read_corrections(project: Path | None = None) -> list[dict]:
     path = _corrections_path(project)
     if not path.exists():
         return []
+    return _read_corrections_file(path)[0]
 
-    entries = []
+
+def damaged_line_numbers(path: Path) -> list[int]:
+    """The numbers of the lines of the corrections file at *path* that :func:`read_corrections` passes over."""
+    return _read_corrections_file(path)[1]
+
+
+def _read_corrections_file(path: Path) -> tuple[list[dict], list[int]]:
+    entries, damaged = [], []
     with open(path, encoding="utf-8", errors="replace") as f:  # a line cut inside a letter fails as JSON below
-        for line in f:
+        for number, line in enumerate(f, 1):
             line = line.strip()
             if not line:
                 continue
             try:
                 entries.append(json.loads(line))
             except json.JSONDecodeError:
-                continue
-    return entries
+                damaged.append(number)
+    return entries, damaged
