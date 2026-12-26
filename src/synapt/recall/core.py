@@ -1440,6 +1440,8 @@ EMBED_BATCH = 64
 # text rather than the whole store (a 353,165-chunk store grew the owner process from 825 M to 1.6 G
 # when every text was read up front).
 EMBED_SLICE = 4096
+# Guards an index's build note, which the build thread writes and a search takes.
+_BUILD_NOTE_LOCK = threading.Lock()
 # The claim thread stops refreshing once no slice read or batch has finished for this many times the
 # stale limit, so a build that is hung for good (a provider call that never returns) goes stale and the
 # takeover path still works. A GUESS, like the stale limit itself.
@@ -1801,10 +1803,13 @@ class TranscriptIndex:
             if db is None:
                 return
             if provider is None:
-                from synapt.recall.embeddings import get_build_embedding_provider
+                from synapt.recall.embeddings import get_build_embedding_provider, take_build_note
                 provider = get_build_embedding_provider()
+                self._set_embedding_build_note(take_build_note())
             if provider is None:
                 return
+            from synapt.recall.embeddings import OwnChildWatch, get_embedding_provider, is_own_build_child
+            watch = OwnChildWatch() if is_own_build_child(provider) else None
 
             # A side-table row has a negative rowid and nowhere to keep a vector; it is embedded once a build has
             # moved it into the base.
@@ -1872,6 +1877,20 @@ class TranscriptIndex:
                         if owner is not None and not db.heartbeat_embedding_build(owner, EMBED_CLAIM_STALE_S):
                             logger.warning("Chunk-embedding build lost its claim; another process has the store.")
                             return
+                        # Memory ran short while the build holds its own child: close it (the child exits and
+                        # its memory is back at once) and go on in the search's. Once per build, never back, so
+                        # it cannot flap; the chunks still pending are the only ones left, so nothing is redone.
+                        short = watch.short() if watch is not None else None
+                        if short is not None:
+                            provider.close()
+                            provider = get_embedding_provider()
+                            watch = None
+                            self._set_embedding_build_note(
+                                f"the vector build gave back its own embedding helper at {done} of {total} chunks "
+                                f"and goes on with the search's: {short}. A search may wait a moment while the "
+                                f"build runs.")
+                            if provider is None:
+                                return
             finally:
                 if sync_mirror is not None:
                     sync_mirror(dirty)
@@ -2430,8 +2449,9 @@ class TranscriptIndex:
         if self._db is not None and not self._db.claim_embedding_build(owner, EMBED_CLAIM_STALE_S):
             logger.info("Chunk-embedding build already running on this store; not starting another.")
             return False
-        from synapt.recall.embeddings import get_build_embedding_provider
+        from synapt.recall.embeddings import get_build_embedding_provider, take_build_note
         provider = get_build_embedding_provider()
+        self._set_embedding_build_note(take_build_note())
         self._embedding_build_owner = owner
         self._embedding_build_thread = threading.Thread(
             target=self._build_embeddings_background,
@@ -2441,6 +2461,22 @@ class TranscriptIndex:
         )
         self._embedding_build_thread.start()
         return True
+
+    def _set_embedding_build_note(self, note: str | None) -> None:
+        with _BUILD_NOTE_LOCK:
+            self._embedding_build_note = note
+
+    def take_embedding_build_note(self) -> str | None:
+        """Why the running build shares the search's embedding helper, said ONCE per build.
+
+        A model reads every reply, and the same line on each search during a build is noise to it. None when
+        there is nothing to say, it was said already, or the build has ended.
+        """
+        with _BUILD_NOTE_LOCK:
+            note = getattr(self, "_embedding_build_note", None)
+            self._embedding_build_note = None
+        thread = getattr(self, "_embedding_build_thread", None)
+        return note if thread is not None and thread.is_alive() else None
 
     def _content_hash(self) -> str:
         """Hash of chunk IDs + text content for embedding cache invalidation.

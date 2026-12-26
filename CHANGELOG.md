@@ -46,6 +46,23 @@ All notable changes to synapt are documented here.
   worktree of the same name. When a store above holds a folder of this worktree's name,
   recall says so once on stderr, and says that the entries there are this worktree's only
   if recall was run here before.
+- **A server building vectors starts a second embedding helper only when free memory reads
+  enough for it.** When a store needed vectors, the server started a helper of the build's
+  own, at a lower priority, beside the one searches use, whatever the memory: on a laptop,
+  a second model's worth of memory right after one search. Now the build takes its own
+  helper only when at least 2 GB read as free (4 GB when the search's helper is not loaded
+  yet, as when the build starts with the store opening); else, or when the memory cannot be
+  read, it builds with the search's helper, and a search may wait for the batch in flight.
+  While it holds its own, it reads again every 15 seconds and gives it back, once, if memory
+  runs short, losing nothing it has built. The first search reply during such a build says
+  so in one line, with the memory figure. 2 GB is a chosen number, not a measured one;
+  `RECALL_EMBED_SECOND_HELPER_MIN_MB` changes it, and `RECALL_EMBED_BUILD_NICE=0` still
+  means always share. Memory is read from `/proc/meminfo` and the container's memory
+  limit on Linux, `vm_stat` and the kernel's pressure level on a Mac, and
+  `GlobalMemoryStatusEx` on Windows. A running server keeps the helpers it has until it is
+  started again. Several servers still keep a search helper each, the first search still
+  loads one whatever the memory, and a resting helper still holds its memory for 600
+  seconds.
 - **A split store answers its first search after a rest much sooner; a store that was never
   split sees no change.** Before the first search answers, the load reads the text of every
   chunk to decide whether vectors need building. A store split into shards with

@@ -1449,6 +1449,9 @@ def recall_search(
                 f"\n[Note: Search is using keyword matching only (BM25). "
                 f"{index._embedding_reason}]"
             )
+        build_note = getattr(index, "take_embedding_build_note", lambda: None)()
+        if build_note and parts:
+            parts.append(f"\n[Note: {build_note}]")
 
         if parts:
             return _with_query_freshness(_with_source_note("\n\n".join(parts), source_note), freshness_line)
@@ -1461,12 +1464,15 @@ def recall_search(
                     f"\n[Note: Embeddings unavailable — semantic search disabled. "
                     f"{index._embedding_reason}]"
                 )
+            if build_note:
+                msg += f"\n[Note: {build_note}]"
             return _with_query_freshness(
                 _with_source_note(_label_empty_result(msg, _resolved_index_dir()), source_note),
                 freshness_line,
             )
+        empty = "No results found." + (f"\n[Note: {build_note}]" if build_note else "")
         return _with_query_freshness(
-            _with_source_note(_label_empty_result("No results found.", _resolved_index_dir()), source_note),
+            _with_source_note(_label_empty_result(empty, _resolved_index_dir()), source_note),
             freshness_line,
         )
     except Exception as exc:
