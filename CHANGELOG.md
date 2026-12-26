@@ -153,6 +153,19 @@ All notable changes to synapt are documented here.
   that only grew still waits as before, and so does one whose file is only gone for a
   moment while an import puts the new one in place. Restarting your agent after an import is still the
   surest way, and an assistant from before this update still needs it.
+- **A damaged pack index line beside a session cut short now has a way on.** When the
+  transcript pack index had a damaged line and the pack held a session that was cut short,
+  `synapt recall pack`, `--verify`, `push` and `fetch` sent you to `synapt recall pack repair`,
+  and the repair stopped too, since the line may be that session's row; nothing could be
+  done. The stop is still the default, and its message now names the step that goes on, as
+  a line to copy: `synapt recall pack repair --drop-damaged --write`, with the remote and
+  `--index` you gave. Without `--write`, `--drop-damaged` changes nothing and says how many
+  lines it would drop and which bytes of the pack they may be the rows of. With `--write`
+  it sets the old index aside under a new name it prints, never deleted, drops the lines
+  and says the same again with where the old index lies. A packed session with no name
+  still stops the run, and the message says that is what is left. Afterwards a seal packs
+  again, once, a session whose loose transcript is still there and whose row was dropped.
+  On Windows, where `--write` is refused, the stop names no step.
 - **`synapt recall pack repair` mends a damaged transcript pack index.** Without `--write` it
   only reads and reports. With `--write` it holds the index lock for the whole run, sets
   the old index aside under a new name it prints, and renames a new index over it. A lost
