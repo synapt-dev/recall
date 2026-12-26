@@ -5838,6 +5838,11 @@ def cmd_hook(args: argparse.Namespace) -> None:
                     banners.append(f"INFO: this store is empty. An earlier one is at {', '.join(map(str, earlier.values()))}")
             except Exception:
                 pass
+            try:
+                from synapt.recall.core import other_store_notices
+                banners.extend(other_store_notices(project_data_dir(project)))
+            except Exception:
+                pass
 
         # 2. Compact journal (dedup + sort) before surfacing context. Cheap
         #    (tens of ms on a 5 MB journal) and it keeps the read consistent.

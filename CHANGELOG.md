@@ -108,12 +108,15 @@ All notable changes to synapt are documented here.
   to add search by meaning: install `"synapt[all]"` (several GB) the way you installed synapt (uv
   tool, pipx or pip). It says nothing about it when an embedding provider is at work. The line takes the place of
   the setup lines about the same; `synapt recall stats` still reports it when asked.
-- **Recall started in a subfolder of a git checkout now uses the checkout's store.** It takes the
+- **Recall started in a subfolder of a git checkout now uses the checkout's store.** If you already
+  use recall from a subfolder of a git checkout, it keeps using the memory saved there; a subfolder
+  you have not used before now shares the checkout's memory instead of starting empty. It takes the
   nearest store on the way up to the checkout's top, or makes one at the top, and no longer makes a
-  store of its own in the subfolder. A store you already have in a subfolder stays where it is and
+  store of its own in the subfolder. A folder whose `.synapt/recall` holds only your own recall
+  files (the `no-auto-capture` file, reminders, settings or copied transcripts) counts as a store too. A store you already have in a subfolder stays where it is and
   is still used from there and from the folders below it, for as long as it is there; nothing is
   moved or merged, so history already split over two stores stays split, and when another store is
-  near the one in use recall names both in one line. A submodule, or a repository made with
+  near the one in use recall names both, at session start and in one line on stderr. A submodule, or a repository made with
   `--separate-git-dir`, goes on using a store that already lies above it, one in the home folder
   included; with none above, its store now goes at its own top, no longer inside the outer
   project's `.git` or beside the separate git folder, and a store recall made there before is
