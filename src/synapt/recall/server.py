@@ -3051,7 +3051,10 @@ def recall_contradict(
                      If omitted, *claim* is used as both the description and the new content.
         old_node_id: Knowledge node ID: required for "forget" and "correct"; optional
                      for "flag", where the claim contradicts it and, if omitted, the
-                     system searches for matching nodes.
+                     system searches for matching nodes. For "resolve" with
+                     "confirmed", the fact that stands now in place of an old fact
+                     replaced since the entry was queued: it is taken only when it is
+                     that line's active end, and the confirm then supersedes it.
         reason: Why this is a contradiction (for "flag"), or why the node is
                 corrected (for "correct"; default "Manual correction").
         limit: Rows to show for "list" (default 5); 0 shows all. A footer names
@@ -3104,6 +3107,7 @@ def recall_contradict(
                 return " ".join(str(text).split())
             # Build lookup dict once (not per-iteration)
             old_ids = {c["old_node_id"] for c in pending if c["old_node_id"]}
+            in_file = _facts_in_file() if any(_has_old_fact(c) for c in pending) else {}
             node_lookup = {
                 nid: index._db.get_knowledge_node(nid)
                 for nid in old_ids
@@ -3112,6 +3116,9 @@ def recall_contradict(
             for c in pending:
                 old_node = node_lookup.get(c["old_node_id"]) if c["old_node_id"] else None
                 old_content = old_node["content"] if old_node else ""
+                gone = _queued_old_gone(index._db, c, in_file)
+                if gone:
+                    old_content = gone
                 lines.append(
                     f"\n  #{c['id']} ({c['detected_by']}, {c['detected_at'][:10]})"
                 )
@@ -3148,9 +3155,19 @@ def recall_contradict(
             ).fetchone()
             if pending_row is None:
                 return f"Contradiction #{contradiction_id} not found or already resolved."
+            # A client may fill a left-out field with "": that is no id, as in a
+            # dismiss. Only the empty text; any other spelling is a wrong id.
+            if old_node_id == "":
+                old_node_id = None
             is_contest = (
                 "new_node_id" in pending_row.keys() and bool(pending_row["new_node_id"])
             )
+            if old_node_id and (is_contest or resolution != "confirmed" or not pending_row["old_node_id"]):
+                return (
+                    f"Error: old_node_id is taken by resolve only to confirm an entry whose old "
+                    f"fact was replaced meanwhile. Contradiction #{contradiction_id} stays pending; "
+                    "nothing changed."
+                )
 
             if is_contest:
                 if resolution not in ("candidate_wins", "existing_wins", "false_positive"):
@@ -3226,18 +3243,18 @@ def recall_contradict(
                     return f"Error: {exc} Contradiction #{contradiction_id} stays pending."
 
             written = _written_fact(index._db, pending_row)
-            if resolution == "confirmed" and written == "retracted":
+            if resolution == "confirmed" and written in ("retracted", "archived"):
                 keep = "to keep the old fact" if pending_row["old_node_id"] else "to close it"
                 return (
                     f"Contradiction #{contradiction_id} was not confirmed: its new fact was "
-                    f"retracted after a confirm stopped. Dismiss it {keep}. Nothing changed."
+                    f"{written} after a confirm stopped. Dismiss it {keep}. Nothing changed."
                 )
 
             if resolution != "confirmed":
                 # A confirm that stopped after its write leaves the entry pending
                 # with the new fact already standing; "dismissed, old node
                 # retained" would then be false, so look for the fact first.
-                # A fact retracted since is gone again, so the dismiss goes through.
+                # A fact taken back since is gone again, so the dismiss goes through.
                 if written == "written":
                     return (
                         f"Contradiction #{contradiction_id} was not dismissed: its change is "
@@ -3249,18 +3266,40 @@ def recall_contradict(
                     return f"Contradiction #{contradiction_id} not found or already resolved."
                 if not pending_row["old_node_id"]:
                     return f"Contradiction #{contradiction_id} dismissed — no fact changed."
-                return f"Contradiction #{contradiction_id} dismissed — old node retained."
+                state, end, _, _ = _queued_old_fact(index._db, pending_row)
+                if state == "active":
+                    return f"Contradiction #{contradiction_id} dismissed — old node retained."
+                return (
+                    f"Contradiction #{contradiction_id} dismissed — no fact changed; its old fact "
+                    f"'{pending_row['old_node_id']}' {_queued_state_words(state, end)}."
+                )
 
             # The new fact is written BEFORE the entry is marked confirmed, so a
             # stop between them leaves the entry pending and the person can
             # confirm again. Its id comes from the entry, so confirming again (or
             # two calls at once) finds the fact already there and writes no second one.
             new_id = _contradiction_node_id(pending_row)
+            target = pending_row["old_node_id"]
+            if target:
+                # The old fact may have been corrected, taken back or contested
+                # since the entry was queued; superseding it then would leave a
+                # second current fact or bring a taken-back one back.
+                refusal, target = _confirm_refusal(index._db, pending_row, old_node_id)
+                if refusal == "stands":
+                    ok = index._db.resolve_contradiction(contradiction_id, resolution)
+                    if not ok:
+                        return f"Contradiction #{contradiction_id} not found or already resolved."
+                    return (
+                        f"Contradiction #{contradiction_id} confirmed — nothing written: the fact "
+                        f"that stands now, {target}, already says it."
+                    )
+                if refusal:
+                    return refusal
             try:
-                if pending_row["old_node_id"]:
+                if target:
                     applied = _apply_supersession(
                         index._db,
-                        old_node_id=pending_row["old_node_id"],
+                        old_node_id=target,
                         new_content=pending_row["new_content"],
                         category=pending_row["category"],
                         reason=pending_row["reason"],
@@ -3299,8 +3338,22 @@ def recall_contradict(
             ok = index._db.resolve_contradiction(contradiction_id, resolution)
             if not ok:
                 return f"Contradiction #{contradiction_id} not found or already resolved."
-            if pending_row["old_node_id"]:
+            if target and target != pending_row["old_node_id"]:
+                return (
+                    f"Contradiction #{contradiction_id} confirmed — {target}, the fact that stood "
+                    "in its old fact's place, superseded."
+                )
+            if target:
                 return f"Contradiction #{contradiction_id} confirmed — old node superseded."
+            if pending_row["old_node_id"]:
+                # Only a confirm that stopped after it wrote comes here with an old fact.
+                state, end, _, _ = _queued_old_fact(index._db, pending_row)
+                return (
+                    f"Contradiction #{contradiction_id} confirmed — its fact {new_id} was already "
+                    f"written by a confirm that stopped, and nothing stood for it to replace: its "
+                    f"old fact '{pending_row['old_node_id']}' {_queued_state_words(state, end)}. "
+                    "The entry is settled."
+                )
             return f"Contradiction #{contradiction_id} confirmed — new knowledge node created from claim."
 
         if action == "forget":
@@ -3516,10 +3569,11 @@ def _contradiction_node_id(pending_row) -> str:
 
 
 def _written_fact(db, pending_row) -> str | None:
-    """What a stopped confirm left of this entry's fact: None, "written", or "retracted".
+    """What a stopped confirm left of this entry's fact: None, "written", "retracted" or "archived".
 
-    "retracted" is a fact taken back since, while the old fact is not yet marked
-    superseded by it in either store; the entry can then still keep the old fact.
+    "retracted" and "archived" are a fact taken back since, while the old fact is
+    not yet marked superseded by it in either store; the entry can then still keep
+    the old fact.
     """
     from synapt.recall.knowledge import _knowledge_path, read_nodes
 
@@ -3528,7 +3582,8 @@ def _written_fact(db, pending_row) -> str | None:
     held = [r for r in (db.get_knowledge_node(written_id), in_file.get(written_id)) if r]
     if not held:
         return None
-    if not any(r.get("status") == "retracted" for r in held):
+    status = _least_standing(held).get("status", "active")
+    if status not in ("retracted", "archived"):
         return "written"
     old_id = pending_row["old_node_id"]
     if old_id and any(
@@ -3536,7 +3591,7 @@ def _written_fact(db, pending_row) -> str | None:
         for r in (db.get_knowledge_node(old_id), in_file.get(old_id))
     ):
         return "written"
-    return "retracted"
+    return status
 
 
 def _create_knowledge_from_claim(db, pending_row, node_id: str | None = None) -> None:
@@ -3843,15 +3898,7 @@ def _correct_refusal(
     if not first:
         return head, None
 
-    # Walk the line to the fact that stands now; a line that runs in a circle ends.
-    end, node, seen, circle = first, fact(first), {old_id, first}, first == old_id
-    while not circle and node and node.get("status", "active") in ("contradicted", "superseded"):
-        after = node.get("superseded_by") or ""
-        circle = after in seen
-        if not after or circle:
-            break
-        seen.add(after)
-        end, node = after, fact(after)
+    end, node, circle, _ = _line_end(fact, old_id, first)
     end_status = node.get("status", "active") if node else None
 
     # A retracted fact has no correction to finish: that would make it a replaced one again.
@@ -3919,6 +3966,198 @@ def _correct_refusal(
     return (
         f"{head} It was replaced {where}, {gone}, so no fact stands in its place. "
         f"To bring this one back, call {bring_back}"
+    ), None
+
+
+def _line_end(fact, old_id: str, first: str) -> tuple[str, dict | None, bool, list[str]]:
+    """Walk a replaced fact's line from *first* to the fact that stands now: (end, its record, circle, path).
+
+    *path* is the line in order, *old_id* first. A line that runs in a circle ends.
+    """
+    end, node, path, circle = first, fact(first), [old_id, first], first == old_id
+    while not circle and node and node.get("status", "active") in ("contradicted", "superseded"):
+        after = node.get("superseded_by") or ""
+        circle = after in path
+        if not after or circle:
+            break
+        path.append(after)
+        end, node = after, fact(after)
+    return end, node, circle, path
+
+
+def _facts_in_file(data_dir: Path | None = None) -> dict:
+    """Each fact's newest record in knowledge.jsonl (of *data_dir*, else the project's), by id."""
+    from synapt.recall.knowledge import _knowledge_path, read_nodes
+
+    path = data_dir / "knowledge.jsonl" if data_dir is not None else _knowledge_path()
+    return {n.id: n.to_dict() for n in read_nodes(path)}
+
+
+def _queued_old_fact(db, pending_row, in_file: dict | None = None) -> tuple[str, str, dict | None, object]:
+    """Where a queue entry's old fact is now, by the reading the correct refusal uses: (state, id, record, fact).
+
+    state is "active"; "written" (this entry's own fact is on the old fact's
+    line: a confirm stopped after it wrote, and *id* is the fact it replaced);
+    "retracted" or "archived" (taken back); "contested"; "replaced" (*id* is the
+    active fact at the end of the line); "end contested"; "no fact" (the line
+    ends in no active fact); "missing" (no store holds it). *fact* reads one
+    fact from both stores, as `_correct_refusal` does.
+    """
+    if in_file is None:
+        in_file = _facts_in_file()
+
+    def fact(node_id):
+        return _least_standing([in_file.get(node_id), db.get_knowledge_node(node_id)])
+
+    old_id = pending_row["old_node_id"]
+    held = [r for r in (in_file.get(old_id), db.get_knowledge_node(old_id)) if r]
+    record = _least_standing(held)
+    if record is None:
+        return "missing", old_id, None, fact
+    status = record.get("status", "active")
+    if status == "active":
+        return "active", old_id, record, fact
+    if status in ("archived", "contested"):
+        return status, old_id, record, fact
+    first = next((r["superseded_by"] for r in (record, *held) if r.get("superseded_by")), "")
+    # A fact retracted after it was replaced still has a line, as for a correction.
+    if status == "retracted" and not first:
+        return status, old_id, record, fact
+    if not first:
+        return "no fact", old_id, None, fact
+    end, node, _, path = _line_end(fact, old_id, first)
+    own = _contradiction_node_id(pending_row)
+    if own in path[1:]:
+        return "written", path[path.index(own) - 1], fact(own), fact
+    end_status = node.get("status", "active") if node else None
+    if end_status == "active":
+        return "replaced", end, node, fact
+    if end_status == "contested":
+        return "end contested", end, node, fact
+    return "no fact", end, node, fact
+
+
+def _queued_state_words(state: str, end: str) -> str:
+    """What became of a queue entry's old fact, in ids and states only."""
+    return {
+        "written": f"is replaced by this entry's own fact, by a confirm that stopped (after {end})",
+        "retracted": "was taken back (retracted)",
+        "archived": "was taken back (archived)",
+        "contested": "is contested",
+        "replaced": f"was replaced meanwhile, and the fact that stands now is {end}",
+        "end contested": f"was replaced, and the fact at the end of its line, {end}, is contested",
+        "no fact": "was replaced, and no fact stands in its place",
+        "missing": "is in neither knowledge.jsonl nor the index",
+    }[state]
+
+
+def _has_old_fact(pending_row) -> bool:
+    """An ordinary entry against a saved fact: not a free-text claim, not a contested pair."""
+    return bool(pending_row["old_node_id"]) and not (
+        "new_node_id" in pending_row.keys() and pending_row["new_node_id"]
+    )
+
+
+def _queued_old_gone(db, pending_row, in_file: dict | None = None) -> str:
+    """For a listed entry whose old fact no longer stands, what to print in place of its words; else ""."""
+    if not _has_old_fact(pending_row):
+        return ""
+    state, end, _, _ = _queued_old_fact(db, pending_row, in_file)
+    if state in ("active", "missing"):
+        return ""
+    return f"({pending_row['old_node_id']} {_queued_state_words(state, end)}; not shown)"
+
+
+def _confirm_refusal(db, pending_row, old_node_id: str | None) -> tuple[str | None, str | None]:
+    """Why a confirm of a queue entry may not write, and the fact it supersedes: (refusal, target).
+
+    refusal is None to go on and supersede *target*, "stands" when the fact
+    that stands already says the queued words and *old_node_id* is None or
+    names it (the entry settles, nothing is written), or the reply. *old_node_id* is the fact a person names to replace
+    when the old fact was replaced meanwhile: taken only when it is the active
+    end of the line. A confirm that stopped after it marked the old fact's line
+    finishes with or without it; one that stopped after it wrote the queued words
+    but before it marked the fact they replace finishes only with it, and the
+    reply without it prints that call. When the queued words are written and no
+    fact stands in the old fact's place (taken back, a line ending in no fact, or
+    in no store), refusal and target are both None: the entry settles without
+    old_node_id, and a reply to any other id names that confirm. No reply says
+    the queued words or those of a fact taken back.
+    """
+    cid = pending_row["id"]
+    old_id = pending_row["old_node_id"]
+    state, end, node, fact = _queued_old_fact(db, pending_row)
+    # A confirm stopped after it wrote the queued words, and since then the old
+    # fact was taken back, or its line ends in no fact, or no store holds it: no
+    # fact stands that a person would have to name, so nothing unnamed is
+    # replaced. The entry settles with no target. A fact of its own taken back
+    # since never reaches here: the confirm refuses that first.
+    own_written = fact(_contradiction_node_id(pending_row)) is not None
+    if state in ("retracted", "archived", "no fact", "missing") and old_node_id is None and own_written:
+        return None, None
+    if state in ("missing", "active", "written") and old_node_id in (None, end):
+        return None, end
+    from synapt.recall.consolidate import _same_fact
+
+    said_already = state == "replaced" and _same_fact(node.get("content", ""), pending_row["new_content"])
+    # The id is checked first: a wrong one settles nothing, even where the
+    # fact that stands already says the queued words.
+    if said_already and old_node_id in (None, end):
+        return "stands", end
+    head = f"Nothing was changed. Contradiction #{cid} is NOT confirmed and stays pending: "
+    if old_node_id:
+        stands = {"active": f"'{old_id}' itself", "replaced": f"'{end}'"}.get(state, "not one")
+        head += f"old_node_id '{old_node_id}' is not the fact that stands in the line of '{old_id}' ({stands}). "
+    if state == "active":
+        return f"{head}its old fact '{old_id}' still stands; confirm without old_node_id.", None
+    if state == "written":
+        return f"{head}its old fact '{old_id}' {_queued_state_words(state, end)}; confirm without old_node_id to finish.", None
+    if state in ("retracted", "archived", "no fact", "missing") and own_written:
+        # A dismiss is refused once the queued words are written.
+        return (
+            f"{head}its old fact '{old_id}' {_queued_state_words(state, end)}, and a confirm that "
+            "stopped already wrote the queued words; confirm without old_node_id to finish."
+        ), None
+    if state == "missing":
+        return f"{head}its old fact '{old_id}' {_queued_state_words(state, end)}. Dismiss it to close it.", None
+    if said_already:
+        call = f"recall_contradict(action='resolve', contradiction_id={cid}, resolution='confirmed')"
+        return (
+            f"{head}the fact that stands now, {end}, already says the queued words. "
+            f"A confirm without old_node_id settles the entry: {call}."
+        ), None
+    if state == "replaced" and old_node_id == end:
+        return None, end
+    if state == "replaced":
+        said = " ".join(str(node.get("content", "")).split())[:100]
+        call = (
+            f"recall_contradict(action='resolve', contradiction_id={cid}, resolution='confirmed', "
+            f"old_node_id={end!r})"
+        )
+        if fact(_contradiction_node_id(pending_row)) is not None:
+            # A confirm with old_node_id stopped after it wrote the queued words,
+            # before it marked the fact they replace; a dismiss is refused then.
+            # It is not finished without the id: the fact that stands may have
+            # been corrected since the stop, and nobody named that one.
+            return (
+                f"{head}its old fact '{old_id}' {_queued_state_words(state, end)}: \"{said}\". "
+                f"A confirm stopped after it wrote the queued words, before it marked the fact "
+                f"they replace. To finish it, putting the queued words in place of {end}: {call}."
+            ), None
+        return (
+            f"{head}its old fact '{old_id}' {_queued_state_words(state, end)}: \"{said}\". "
+            f"To put the queued words in its place: {call}. To keep {end}, dismiss #{cid}."
+        ), None
+    if state == "contested":
+        return f"{head}its old fact '{old_id}' is {_contest_text(db, old_id, fact)}", None
+    if state == "end contested":
+        return (
+            f"{head}its old fact '{old_id}' was replaced, and the fact at the end of its line, "
+            f"{end}, is {_contest_text(db, end, fact)}"
+        ), None
+    return (
+        f"{head}its old fact '{old_id}' {_queued_state_words(state, end)}. Dismiss #{cid} to close it; "
+        "to keep the queued words as a fact of their own: recall_save(content=<queued words>)"
     ), None
 
 
@@ -4105,29 +4344,36 @@ def format_contradictions_for_session_start(limit: int = 5) -> str:
     from synapt.recall.sharding import live_store_path
     from synapt.recall.storage import RecallDB
 
-    db_path = live_store_path(project_index_dir())
+    index_dir = project_index_dir()
+    db_path = live_store_path(index_dir)
     if not db_path.exists():
         return ""
 
     try:
         db = RecallDB.open_readonly(db_path)
-        total = db.pending_contradiction_count()
-        if not total:
+        # Closed even when a read raises: Windows cannot remove an open database.
+        try:
+            total = db.pending_contradiction_count()
+            if not total:
+                return ""
+            pending = db.list_pending_contradictions()[:max(0, limit)]
+            # Build node lookup for old content
+            old_ids = {c["old_node_id"] for c in pending}
+            node_lookup = {
+                nid: db.get_knowledge_node(nid)
+                for nid in old_ids
+            }
+            # The file of the store whose index this read: project_index_dir is its data dir's "index".
+            in_file = _facts_in_file(index_dir.parent) if any(_has_old_fact(c) for c in pending) else {}
+            gone = {c["id"]: _queued_old_gone(db, c, in_file) for c in pending}
+        finally:
             db.close()
-            return ""
-        pending = db.list_pending_contradictions()[:max(0, limit)]
-        # Build node lookup for old content
-        old_ids = {c["old_node_id"] for c in pending}
-        node_lookup = {
-            nid: db.get_knowledge_node(nid)
-            for nid in old_ids
-        }
-        db.close()
         shown = f"; showing {len(pending)}" if total > len(pending) else ""
         lines = [f"Pending contradictions ({total}{shown}) — ask the user to resolve:"]
         for c in pending:
             old_node = node_lookup.get(c["old_node_id"])
             old_content = old_node["content"][:120] if old_node else "(deleted node)"
+            old_content = gone[c["id"]] or old_content
             new_content = c["new_content"][:120]
             lines.append(f"  #{c['id']}: \"{old_content}\"")
             lines.append(f"    -> \"{new_content}\"")
