@@ -123,11 +123,15 @@ class ShardedRecallDB:
         index_db: RecallDB,
         data_dbs: list[RecallDB] | None = None,
         read_only_shards: frozenset[int] | None = None,
+        generation_name: str | None = None,
     ):
         self._index = index_db
         self._data_dbs = data_dbs or []
         # Shard indexes (1-based) that are attached to be read and never written: a stranded recall.db base.
         self._read_only_shards = frozenset(read_only_shards or ())
+        # The CURRENT generation the shards were opened from, read once with them. Never read CURRENT again for
+        # them: a build that switches it after the open would file these shards' overviews under its name.
+        self._generation_name = generation_name
 
     @staticmethod
     def _encode_chunk_rowid(shard_idx: int, rowid: int) -> int:
@@ -216,7 +220,8 @@ class ShardedRecallDB:
             index_db = RecallDB(index_dir / "index.db", deadline=deadline)
             data_dbs: list[RecallDB] = []
             try:
-                shard_paths = list_shards(cls._data_shard_dir(index_dir))
+                generation_name, shard_dir = cls._generation_and_dir(index_dir)
+                shard_paths = list_shards(shard_dir)
                 for p in shard_paths:
                     data_dbs.append(RecallDB(p, deadline=deadline))
                 if not shard_paths:
@@ -226,7 +231,7 @@ class ShardedRecallDB:
                 cls._close_all([index_db, *data_dbs])
                 raise
             read_only = frozenset(range(1, len(data_dbs) + 1)) if not shard_paths else frozenset()
-            return cls(index_db, data_dbs, read_only)
+            return cls(index_db, data_dbs, read_only, generation_name)
 
         # Monolithic: single recall.db serves as both index and data
         db = RecallDB(index_dir / "recall.db", deadline=deadline)
@@ -244,7 +249,8 @@ class ShardedRecallDB:
             index_db = RecallDB.open_readonly(index_dir / "index.db", immutable=immutable)
             data_dbs: list[RecallDB] = []
             try:
-                shard_paths = list_shards(cls._data_shard_dir(index_dir))
+                generation_name, shard_dir = cls._generation_and_dir(index_dir)
+                shard_paths = list_shards(shard_dir)
                 for p in shard_paths:
                     data_dbs.append(RecallDB.open_readonly(p, immutable=immutable))
                 if not shard_paths:
@@ -253,7 +259,7 @@ class ShardedRecallDB:
                 cls._close_all([index_db, *data_dbs])
                 raise
             read_only = frozenset(range(1, len(data_dbs) + 1)) if not shard_paths else frozenset()
-            return cls(index_db, data_dbs, read_only)
+            return cls(index_db, data_dbs, read_only, generation_name)
 
         return cls(RecallDB.open_readonly(index_dir / "recall.db", immutable=immutable), [])
 
@@ -298,10 +304,16 @@ class ShardedRecallDB:
         """Where to glob for data_*.db: the CURRENT generation if one has
         been published, else index_dir itself (the pre-generation flat
         layout, unaffected until the first rebuild through save_chunks)."""
-        from synapt.recall.generations import current_generation_dir
+        return ShardedRecallDB._generation_and_dir(index_dir)[1]
 
-        gen_dir = current_generation_dir(index_dir)
-        return gen_dir if gen_dir is not None else index_dir
+    @staticmethod
+    def _generation_and_dir(index_dir: Path) -> tuple[str | None, Path]:
+        """The CURRENT generation's name and the directory ``_data_shard_dir`` names, from one read of the
+        pointer; the name is None in the flat layout."""
+        from synapt.recall.generations import generation_dir, read_current_generation
+
+        name = read_current_generation(index_dir)
+        return name, generation_dir(index_dir, name) if name is not None else index_dir
 
     # -- Delegated methods (index DB) --------------------------------------
 
@@ -591,19 +603,18 @@ class ShardedRecallDB:
         """Return merged session metadata across all chunk shards.
 
         R3.1: each shard's own ``session_overview()`` is cached, keyed on
-        the CURRENT generation's name (shards are immutable once a
+        the name of the generation the shards were opened from (shards are immutable once a
         generation is published — see ``generations.py``) plus a schema
         version, so a shape change to the cached dict can never be read as
         current. No fallback for a store with no generation identity yet
         (the legacy flat layout): it pays the uncached cost every call,
         same as it always has, per the 2026-09-09 ruling.
         """
-        from synapt.recall.generations import read_current_generation
         from synapt.recall.storage import SHARD_OVERVIEW_CACHE_SCHEMA_VERSION
 
         result: dict[str, dict] = {}
         suppressed = self._suppressed_base_sessions()
-        generation_name = read_current_generation(self._index.path.parent)
+        generation_name = self._generation_name
         for _, db in self._iter_data_shards():
             shard_overview = self._shard_overview(
                 db, generation_name, SHARD_OVERVIEW_CACHE_SCHEMA_VERSION
@@ -991,9 +1002,8 @@ class ShardedRecallDB:
 
         rebuild_and_publish(index_dir, chunks)
 
-        self._data_dbs = [
-            RecallDB(p) for p in list_shards(self._data_shard_dir(index_dir))
-        ]
+        self._generation_name, shard_dir = self._generation_and_dir(index_dir)
+        self._data_dbs = [RecallDB(p) for p in list_shards(shard_dir)]
         self._read_only_shards = frozenset()   # real shards now; a stranded base is no longer attached
 
         logger.info("save_chunks: published a new generation with %d chunks across %d shard(s)",

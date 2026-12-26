@@ -5,6 +5,18 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
+  leaves the session list of the store before it.** Only a store split with the split command is
+  concerned; a store in one file has no `CURRENT` and was never affected. In a split store, recall keeps
+  each shard's session overview in index.db under the name of the build it came from. It took that name
+  from the `CURRENT` pointer after it had opened the shards, so a build that published in between had the
+  older shards' overview filed under the new build's name. `recall_sessions` and `synapt recall sessions`
+  then left out the sessions that build had added, in every process and after a restart, until the next
+  build that published; resume chose its session from the same list, though a session it had just read
+  from its transcript still showed. The name is now taken once, with the shards it opens. A store that
+  already has this fault now heals at the first question, with no build: the cached overviews are kept
+  under a new version number, and an entry written before this change is not read again. What stays is
+  an unused row in index.db until its generation is collected.
 - **`synapt recall stats` names each store file with lines recall cannot read.** A line
   the reader of its file passes over was skipped without a word. Stats now says, per
   file, how many lines and which: `journal.jsonl: 1 line can't be read (line 2); it is
