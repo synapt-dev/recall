@@ -214,10 +214,17 @@ class ShardedRecallDB:
         """
         if is_sharded(index_dir):
             index_db = RecallDB(index_dir / "index.db", deadline=deadline)
-            shard_paths = list_shards(cls._data_shard_dir(index_dir))
-            data_dbs = [RecallDB(p, deadline=deadline) for p in shard_paths]
-            if not shard_paths:
-                data_dbs = cls._stranded_base(index_dir, immutable=False)
+            data_dbs: list[RecallDB] = []
+            try:
+                shard_paths = list_shards(cls._data_shard_dir(index_dir))
+                for p in shard_paths:
+                    data_dbs.append(RecallDB(p, deadline=deadline))
+                if not shard_paths:
+                    data_dbs = cls._stranded_base(index_dir, immutable=False)
+            except Exception:
+                # Nothing owns these yet, and on Windows an open one is the next reader's refusal.
+                cls._close_all([index_db, *data_dbs])
+                raise
             read_only = frozenset(range(1, len(data_dbs) + 1)) if not shard_paths else frozenset()
             return cls(index_db, data_dbs, read_only)
 
@@ -235,18 +242,29 @@ class ShardedRecallDB:
         """
         if is_sharded(index_dir):
             index_db = RecallDB.open_readonly(index_dir / "index.db", immutable=immutable)
+            data_dbs: list[RecallDB] = []
             try:
                 shard_paths = list_shards(cls._data_shard_dir(index_dir))
-                data_dbs = [RecallDB.open_readonly(p, immutable=immutable) for p in shard_paths]
+                for p in shard_paths:
+                    data_dbs.append(RecallDB.open_readonly(p, immutable=immutable))
                 if not shard_paths:
                     data_dbs = cls._stranded_base(index_dir, immutable=immutable)
             except Exception:
-                index_db.close()
+                cls._close_all([index_db, *data_dbs])
                 raise
             read_only = frozenset(range(1, len(data_dbs) + 1)) if not shard_paths else frozenset()
             return cls(index_db, data_dbs, read_only)
 
         return cls(RecallDB.open_readonly(index_dir / "recall.db", immutable=immutable), [])
+
+    @staticmethod
+    def _close_all(dbs: list[RecallDB]) -> None:
+        """Close each of *dbs* for an open that failed; a close that fails does not hide the open's error."""
+        for db in dbs:
+            try:
+                db.close()
+            except Exception:
+                logger.debug("close after a failed open: %s", db.path, exc_info=True)
 
     @staticmethod
     def _stranded_base(index_dir: Path, immutable: bool = False) -> list[RecallDB]:

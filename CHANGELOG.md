@@ -5,6 +5,18 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **On Windows, a search that runs while a build makes its new index live no longer fails.**
+  A sharded store names its live index in a small pointer file, and the build swaps that file
+  in one step. On Windows the swap holds the file for a moment, and a search that read it in
+  that moment failed with "Permission denied". A search now tries again for up to 1.11
+  seconds over 10 tries, as the build already did on its side, and goes on with what it
+  reads. A pointer that still cannot be read is said in one sentence that names the file and
+  what to do, at the prompt with exit code 1 and no traceback, and in the reply of the MCP
+  server; it is never taken for an empty store. Linux and macOS do not wait: a refused read
+  there is a real permission problem and is said at once. A build stopped for memory while
+  the pointer cannot be read now says it cannot tell whether the new index went live, instead
+  of ending in a traceback, and keeps its new copy, which the next build removes if it was
+  not made live.
 - **A proxy password no longer reaches recall's log when the embedding model cannot load.**
   With HTTPS_PROXY set to an address such as `http://user:pass#word@proxy.example:8080` (a
   '#', '/' or '?' in the password, a bad port, or a ':' where the '@' belongs), the model
