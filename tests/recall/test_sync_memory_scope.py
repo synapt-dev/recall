@@ -163,3 +163,35 @@ def test_a_save_that_refuses_is_named_with_the_refusal(seats):
     message = str(err.value)
     assert str(a_dir / "refused.md") in message, message
     assert "Refused: store is read-only" in message, message
+
+
+def test_a_refusal_that_says_nothing_was_saved_is_not_counted_as_synced(seats):
+    """The real save refuses a text over its limit in words that hold "saved"; the file is named, the rest sync."""
+    from synapt.recall.knowledge import KNOWLEDGE_CONTENT_MAX_CHARS
+
+    home, _config, seat_a, _seat_b, a_dir, _b_dir = seats
+    _memory_file(a_dir, "fits")
+    _memory_file(a_dir, "too-long", description="x" * (KNOWLEDGE_CONTENT_MAX_CHARS + 1))
+
+    with pytest.raises(RuntimeError) as err:
+        _sync(home, seat_a)
+
+    message = str(err.value)
+    assert "1 synced" in message and "1 error" in message, message
+    assert str(a_dir / "too-long.md") in message and "Nothing was saved" in message, message
+    assert _stored_names(seat_a) == ["fits"]
+
+
+@pytest.mark.parametrize("refusal", [
+    "Error: tags holds the wrong kind of value ([3]). Nothing was saved.",
+    "Error: confidence 'nan' is not a number from 0.0 to 1.0. Nothing was saved.",
+])
+def test_each_refusal_of_a_wrong_kind_is_an_error_of_the_sync(seats, refusal):
+    home, _config, seat_a, _seat_b, a_dir, _b_dir = seats
+    _memory_file(a_dir, "refused")
+
+    with patch("synapt.recall.server.recall_save", return_value=refusal):
+        with pytest.raises(RuntimeError) as err:
+            _sync(home, seat_a)
+
+    assert "0 synced" in str(err.value) and refusal in str(err.value), str(err.value)

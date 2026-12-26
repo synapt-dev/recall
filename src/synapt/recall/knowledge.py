@@ -319,23 +319,39 @@ def _is_later(a: str | None, b: str | None) -> bool:
 
 
 def _right_kinds(node: KnowledgeNode) -> bool:
-    """True when every field of *node* holds the kind of value the readers take. A line written by hand may not.
+    """True when every field of *node* holds the kind of value the readers take. A line written by hand may not."""
+    return not _wrong_kind(node)
+
+
+def _wrong_kind(node: KnowledgeNode) -> str:
+    """The name of the first field of *node* that holds a kind of value the readers do not take, or "".
 
     The items of the lists are looked at too, and true and false are not numbers. A field the line does not have reads
     as its default, which fits. A whole number too big for the index is no confidence.
     """
-    words = (node.id, node.content, node.category, node.created_at, node.updated_at, node.status, node.superseded_by,
-             node.contradiction_note, node.lineage_id)
-    word_lists = (node.source_sessions, node.source_turns, node.tags)
-    return (
-        all(isinstance(w, str) for w in words)
-        and all(isinstance(x, list) and all(isinstance(i, str) for i in x) for x in word_lists)
-        and isinstance(node.source_offsets, list) and all(isinstance(o, dict) for o in node.source_offsets)
-        and all(t is None or isinstance(t, str) for t in (node.valid_from, node.valid_until, node.source_unit_id))
-        and (type(node.confidence) is float and math.isfinite(node.confidence)
-             or type(node.confidence) is int and abs(node.confidence) < 2**63)
-        and type(node.version) is int and type(node.revision) is int
-    )
+    def words(value) -> bool:
+        return isinstance(value, list) and all(isinstance(i, str) for i in value)
+
+    fits = {name: isinstance(getattr(node, name), str) for name in (
+        "id", "content", "category", "created_at", "updated_at", "status", "superseded_by", "contradiction_note",
+        "lineage_id")}
+    fits.update({name: words(getattr(node, name)) for name in ("source_sessions", "source_turns", "tags")})
+    fits["source_offsets"] = (
+        isinstance(node.source_offsets, list) and all(isinstance(o, dict) for o in node.source_offsets))
+    fits.update({name: getattr(node, name) is None or isinstance(getattr(node, name), str)
+                 for name in ("valid_from", "valid_until", "source_unit_id")})
+    fits["confidence"] = (type(node.confidence) is float and math.isfinite(node.confidence)
+                          or type(node.confidence) is int and abs(node.confidence) < 2**63)
+    fits.update({name: type(getattr(node, name)) is int for name in ("version", "revision")})
+    return next((name for name, fit in fits.items() if not fit), "")
+
+
+def field_the_reader_refuses(node: KnowledgeNode) -> str:
+    """The name of the first field for which a reader would leave *node* out once it is written, or "".
+
+    Asked of the fact as it reads back from its line, so that a save and every reader hold one rule.
+    """
+    return _wrong_kind(KnowledgeNode.from_dict(json.loads(json.dumps(node.to_dict()))))
 
 
 def _can_be_indexed(node: KnowledgeNode) -> bool:

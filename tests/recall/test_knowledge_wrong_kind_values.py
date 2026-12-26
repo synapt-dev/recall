@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import logging
+import math
 import sys
 
 import pytest
@@ -608,3 +609,92 @@ def test_control_a_file_of_good_lines_reads_and_compacts_as_before(root):
     expected = sorted(nodes[:2] + nodes[3:], key=lambda d: d["created_at"])
     assert kn.read_bytes() == b"".join(line(K.KnowledgeNode.from_dict(d).to_dict()) + b"\n" for d in expected)
     assert line(good(5, tags=[])) in lines_of(kn)
+
+
+# --- the save's own door --------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("given", [math.nan, math.inf, -math.inf], ids=["nan", "inf", "minus-inf"])
+def test_save_refuses_a_confidence_that_is_no_number(root, given):
+    from synapt.recall import server
+
+    said = server.recall_save(content="a fact holds nanword", confidence=given)
+    assert said.startswith("Error") and "confidence" in said, said
+    assert not K._knowledge_path().exists()
+
+
+@pytest.mark.parametrize("name", ["tags", "source_sessions", "source_turns"])
+def test_save_refuses_one_word_where_a_list_is_asked(root, name):
+    from synapt.recall import server
+
+    said = server.recall_save(content="a fact holds listword", **{name: "ab"})
+    assert said.startswith("Error") and name in said, said
+    assert not K._knowledge_path().exists()
+
+
+@pytest.mark.parametrize("name", ["tags", "source_sessions", "source_turns"])
+def test_save_refuses_a_list_holding_an_item_that_is_no_word(root, name):
+    """The reader leaves such a fact out, so a save that took it said "saved" of a fact no listing shows."""
+    from synapt.recall import server
+
+    said = server.recall_save(content="a fact holds listword", **{name: ["ab", 7]})
+    assert said.startswith("Error") and name in said and "7" in said, said
+    assert not K._knowledge_path().exists()
+
+
+@pytest.mark.parametrize("name", ["tags", "source_sessions", "source_turns"])
+def test_a_refused_update_leaves_the_earlier_fact_listed(root, monkeypatch, name):
+    from synapt.recall import server
+
+    monkeypatch.setenv("SYNAPT_NO_EMBED", "1")
+    assert not server.recall_save(content="the target fact holds oldwords", node_id=TID).startswith("Error")
+    was = K._knowledge_path().read_bytes()
+    said = server.recall_save(content="the target fact holds newwords", node_id=TID, **{name: [7]})
+    assert said.startswith("Error") and name in said, said
+    assert K._knowledge_path().read_bytes() == was
+    assert [n.content for n in K.read_nodes(K._knowledge_path())] == ["the target fact holds oldwords"]
+
+
+def test_save_refuses_whatever_the_reader_would_leave_out(root):
+    """An id that is no word passes every check of the arguments; the reader's own rule, asked last, refuses it."""
+    from synapt.recall import server
+
+    said = server.recall_save(content="a fact holds idword", node_id=7)
+    assert said.startswith("Error: id "), said
+    assert not K._knowledge_path().exists()
+
+
+@pytest.mark.parametrize("stored, kept", [(["kept", 7], ["kept"]), (7, []), ("word", [])],
+                         ids=["an-item-no-word", "a-number", "one-word"])
+@pytest.mark.parametrize("name", ["tags", "source_sessions", "source_turns"])
+def test_a_save_that_leaves_the_list_out_mends_a_stored_value_of_the_wrong_kind(root, monkeypatch, name, stored, kept):
+    """A store that already holds such a value, in the file and in the index: the first is what earlier releases wrote."""
+    from synapt.recall import server
+    from synapt.recall.sharding import live_store_path
+    from synapt.recall.storage import RecallDB
+
+    monkeypatch.setenv("SYNAPT_NO_EMBED", "1")
+    held = target(**{name: stored})
+    kn = write(K._knowledge_path(), [line(held)])
+    project_index_dir().mkdir(parents=True, exist_ok=True)
+    db = RecallDB(live_store_path(project_index_dir()))
+    try:
+        db.upsert_knowledge_node(held)
+        assert db.get_knowledge_node(TID)[name] == stored
+    finally:
+        db.close()
+    assert K.read_nodes(kn) == []
+
+    said = server.recall_save(content="the target fact holds newwords", node_id=TID)
+    assert not said.startswith("Error"), said
+    [shown] = K.read_nodes(kn)
+    assert (shown.id, shown.content, getattr(shown, name)) == (TID, "the target fact holds newwords", kept)
+
+
+def test_control_the_words_of_a_list_are_saved_as_given_and_empty_items_dropped(root):
+    from synapt.recall import server
+
+    said = server.recall_save(content="a fact holds listword", tags=["ab", "", None], source_sessions=("s1",),
+                              source_turns=["s1:2"])
+    assert not said.startswith("Error"), said
+    [shown] = K.read_nodes(K._knowledge_path())
+    assert (shown.tags, shown.source_sessions, shown.source_turns) == (["ab"], ["s1"], ["s1:2"])

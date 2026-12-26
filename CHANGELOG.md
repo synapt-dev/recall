@@ -241,6 +241,19 @@ All notable changes to synapt are documented here.
   revision is of the wrong kind, recall cannot tell what is newer, and the fact stays out
   until the line is mended by hand. A field that is missing, as in lines from older
   releases, still reads as its default, and so does one that is null.
+- **`recall_save` refuses a confidence of "nan" or "inf", and one word given as tags.** A
+  confidence of "nan" or "inf" was saved as 1.00, fully sure, and "-inf" as 0.00; now the
+  save is refused with a plain message and nothing is written. Called from Python with one
+  word where a list belongs (`tags`, `source_sessions` or `source_turns`), the save split
+  the word into its letters; now it is refused and the message shows the list to give.
+  The tool's own door already refused one word there. A list holding an item that is no
+  word, such as a number, is refused too: from Python, earlier releases saved it as a
+  source, and such a fact is now left out of the listing until it is saved again. Saving it
+  again without naming the list keeps the words of the stored list and drops the rest.
+  `recall_sync_memory` now counts a file whose fact is refused as an error and names it.
+  Before, a refusal that ends "Nothing was saved" was counted as synced: a memory file over
+  the length limit was reported as synced and was not in the store. The next sync names
+  such a file; it is stored once it is short enough.
 - **One damaged line in the saved facts no longer stops saving.** A line of
   `knowledge.jsonl` that was not UTF-8 made every save, list, update, compact and merge
   import fail; a line that was not a fact was deleted the next time the file was
