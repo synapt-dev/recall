@@ -438,6 +438,11 @@ class ChildEmbeddings(EmbeddingProvider):
         except Exception:  # noqa: BLE001
             pass
 
+    def running(self) -> bool:
+        """Whether the child is up now (a search or a save started it, and it has not exited)."""
+        proc = self._proc
+        return proc is not None and proc.poll() is None
+
     def _exchange(self, line: str) -> str:
         """Send one line and read one reply; '' when the child exited without answering."""
         import queue
@@ -557,20 +562,204 @@ def build_nice() -> int:
         return DEFAULT_BUILD_NICE
 
 
+# Free memory a build must read, per helper it would add, before it starts a child of its own. A POLICY
+# DEFAULT, not a measurement: room for one more model plus margin; the real helper's size was not measured.
+# Override with RECALL_EMBED_SECOND_HELPER_MIN_MB.
+DEFAULT_SECOND_HELPER_MIN_MB = 2048
+# How often a build that holds its own child reads the memory again: the interval of the CLI build's
+# pressure watchdog.
+MEMORY_RECHECK_S = 15.0
+_MEMORY_COMMAND_TIMEOUT_S = 5.0
+_VM_STAT = "/usr/bin/vm_stat"
+_SYSCTL = "/usr/sbin/sysctl"
+
+
+def second_helper_min_bytes() -> int:
+    raw = os.environ.get("RECALL_EMBED_SECOND_HELPER_MIN_MB", "").strip()
+    try:
+        mb = int(raw) if raw else DEFAULT_SECOND_HELPER_MIN_MB
+    except ValueError:
+        mb = DEFAULT_SECOND_HELPER_MIN_MB
+    return max(0, mb) * 1024 * 1024
+
+
+def available_memory_bytes() -> int | None:
+    """Memory this process could still take, in bytes; None when it cannot be read.
+
+    Read only by a server whose build would start, or holds, a child of its own. Never raises: an
+    unreadable instrument is None, and None means the build shares the search's child. Not cli.py's
+    gate: that one passes without reading on every platform but the Mac, and its floor is for a whole
+    build, not for one more child.
+    """
+    try:
+        if sys.platform == "win32":
+            return _windows_available()
+        if sys.platform == "darwin":
+            return _darwin_available()
+        if sys.platform.startswith("linux"):
+            return _linux_available()
+    except Exception:  # noqa: BLE001 - cannot tell, so share
+        return None
+    return None
+
+
+def _linux_available(meminfo: str = "/proc/meminfo", cgroup: str = "/sys/fs/cgroup") -> int | None:
+    """MemAvailable, and in a container no more than its memory limit leaves."""
+    fields = {}
+    with open(meminfo, encoding="ascii") as f:
+        for line in f:
+            name, _, rest = line.partition(":")
+            if rest.strip().endswith("kB"):
+                fields[name] = int(rest.split()[0]) * 1024
+    if "MemAvailable" not in fields:
+        return None
+    room = _cgroup_room(cgroup)
+    return fields["MemAvailable"] if room is None else min(fields["MemAvailable"], room)
+
+
+def _cgroup_room(cgroup: str) -> int | None:
+    """What the memory limit of this cgroup leaves; None when there is no limit. v1 writes "no limit" as a
+    huge number, which the min() with MemAvailable then passes over."""
+    v2 = os.path.join(cgroup, "memory.max")
+    if os.path.exists(v2):
+        with open(v2, encoding="ascii") as f:
+            limit = f.read().strip()
+        if limit == "max":
+            return None
+        with open(os.path.join(cgroup, "memory.current"), encoding="ascii") as f:
+            return max(0, int(limit) - int(f.read()))
+    v1 = os.path.join(cgroup, "memory", "memory.limit_in_bytes")
+    if os.path.exists(v1):
+        with open(v1, encoding="ascii") as f:
+            limit = int(f.read())
+        with open(os.path.join(cgroup, "memory", "memory.usage_in_bytes"), encoding="ascii") as f:
+            return max(0, limit - int(f.read()))
+    return None
+
+
+def _command_output(cmd: list[str], timeout: float) -> str | None:
+    """The command's stdout, or None when it fails or outlasts *timeout* (it is killed and waited for)."""
+    import subprocess
+
+    try:
+        done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def _darwin_available(vm_stat: str = _VM_STAT, sysctl: str = _SYSCTL,
+                      timeout: float = _MEMORY_COMMAND_TIMEOUT_S) -> int | None:
+    """Free + inactive + speculative pages; 0 when the kernel's pressure level is above NORMAL (1),
+    the level cli.py's gate refuses at."""
+    import re
+
+    level = _command_output([sysctl, "-n", "kern.memorystatus_vm_pressure_level"], timeout)
+    if level is not None and level.strip().isdigit() and int(level) > 1:
+        return 0
+    out = _command_output([vm_stat], timeout)
+    if out is None:
+        return None
+    page = re.search(r"page size of (\d+)", out)
+    free = re.search(r"Pages free:\s+(\d+)", out)
+    inactive = re.search(r"Pages inactive:\s+(\d+)", out)
+    if not (page and free and inactive):
+        return None
+    speculative = re.search(r"Pages speculative:\s+(\d+)", out)
+    pages = int(free.group(1)) + int(inactive.group(1)) + (int(speculative.group(1)) if speculative else 0)
+    return pages * int(page.group(1))
+
+
+def _windows_available(kernel32=None) -> int | None:
+    import ctypes
+
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32)] + [
+            (name, ctypes.c_ulonglong) for name in (
+                "ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile",
+                "ullTotalVirtual", "ullAvailVirtual", "ullAvailExtendedVirtual")]
+
+    status = MEMORYSTATUSEX()
+    status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    if kernel32 is None:
+        kernel32 = ctypes.windll.kernel32
+    if not kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return None
+    return int(status.ullAvailPhys)
+
+
+def _gb(n: int) -> str:
+    return f"{n / 1024 ** 3:.1f} GB"
+
+
+def _short_of_room(helpers: int) -> str | None:
+    """None when free memory reads enough for *helpers* more children; else what was read, for the note."""
+    need = helpers * second_helper_min_bytes()
+    try:
+        free = available_memory_bytes()
+    except Exception:  # noqa: BLE001 - a reader that raises cannot tell
+        free = None
+    if free is None:
+        return "free memory could not be read"
+    if free >= need:
+        return None
+    room = "two helpers need, as the search's is not loaded yet" if helpers == 2 else "a second helper needs"
+    return f"free memory read {_gb(free)}, below the {_gb(need)} {room}"
+
+
+_build_note = threading.local()
+
+
+def take_build_note() -> str | None:
+    """Why the last `get_build_embedding_provider()` call in this thread shared the search's child, once."""
+    note = getattr(_build_note, "text", None)
+    _build_note.text = None
+    return note
+
+
+def is_own_build_child(provider) -> bool:
+    """Whether *provider* is a child a build started for itself (the shared one runs at nice 0)."""
+    return isinstance(provider, ChildEmbeddings) and provider._nice > 0
+
+
+class OwnChildWatch:
+    """Reads the memory every `MEMORY_RECHECK_S` while a build holds its own child, by `_clock`."""
+
+    def __init__(self):
+        self._next = _clock() + MEMORY_RECHECK_S
+
+    def short(self) -> str | None:
+        """None while memory reads enough for one more child, or before the interval is up; else why."""
+        now = _clock()
+        if now < self._next:
+            return None
+        self._next = now + MEMORY_RECHECK_S
+        return _short_of_room(1)
+
+
 def get_build_embedding_provider() -> Optional[EmbeddingProvider]:
     """The provider a BACKGROUND chunk-embedding build should use.
 
     When the model lives in the embed child, the build gets its OWN child at a lower
     priority, so interactive query embedding (the shared child, serialized by one lock)
     is not queued behind a whole-store build. The caller closes it when the build ends.
+    Only when free memory reads enough for it: else, or when the memory cannot be read,
+    the build shares the search's child, and `take_build_note()` says why. A build that
+    starts as a store opens comes before any search, so the search's child is not running
+    yet and will be: then the reading must hold room for two.
     In-process providers (the CLI, tests) are returned as they are: a thread's priority
     cannot be lowered portably, so there the build runs at normal priority.
     """
+    _build_note.text = None
     provider = get_embedding_provider()
     if isinstance(provider, ChildEmbeddings):
         nice = build_nice()
         if nice:
-            return ChildEmbeddings(cmd=provider._cmd, timeout=provider._timeout, nice=nice)
+            short = _short_of_room(1 if provider.running() else 2)
+            if short is None:
+                return ChildEmbeddings(cmd=provider._cmd, timeout=provider._timeout, nice=nice)
+            _build_note.text = (f"vectors are being built with the search's embedding helper, not a second one: "
+                                f"{short}. A search may wait a moment while the build runs.")
     return provider
 
 
