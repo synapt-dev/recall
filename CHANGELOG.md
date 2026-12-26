@@ -5,6 +5,36 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Fixed
+- **A reminders file that cannot be read is no longer taken as empty and saved over.** When
+  `reminders.json` was not JSON (an editor dropped a bracket), was JSON but not a list, or
+  held a byte that is not UTF-8, `remind --list` said "No reminders." and the next
+  `remind <text>` wrote a list of one over it, with no word. Now a read (`--list`,
+  `--pending`, the session start, `recall_remind`) says the file cannot be read and changes
+  nothing; the session start says it in one line and still starts. An add first copies the
+  file beside itself as `reminders.json.damaged-<time>`, with its mode and never over an
+  earlier copy, then saves the new reminder and says where the copy is; if no copy can be
+  made, the reminder is not saved. An entry that is not a reminder, or has a wrong kind of
+  value in one of its fields, and a key this version does not know, now go back into the file
+  as they were (they used to be dropped by the next save; an entry that was no object at all
+  stopped every reminder command, and one with a count written as text stopped `--list` and
+  `--pending` and hid every reminder from the session start); `--list` says how many there
+  are. `import --merge` keeps an unreadable reminders file the same way,
+  and names an archive's reminders file it cannot read instead of passing over it (one that
+  was not UTF-8 failed the import). `--clear <id>` with an id nobody has says so and how many
+  stand, and writes nothing. `recall redact` names the kept copies. A file that was already
+  written over before this change cannot be brought back.
+- **On Windows, a search that runs while a build makes its new index live no longer fails.**
+  A sharded store names its live index in a small pointer file, and the build swaps that file
+  in one step. On Windows the swap holds the file for a moment, and a search that read it in
+  that moment failed with "Permission denied". A search now tries again for up to 1.11
+  seconds over 10 tries, as the build already did on its side, and goes on with what it
+  reads. A pointer that still cannot be read is said in one sentence that names the file and
+  what to do, at the prompt with exit code 1 and no traceback, and in the reply of the MCP
+  server; it is never taken for an empty store. Linux and macOS do not wait: a refused read
+  there is a real permission problem and is said at once. A build stopped for memory while
+  the pointer cannot be read now says it cannot tell whether the new index went live, instead
+  of ending in a traceback, and keeps its new copy, which the next build removes if it was
+  not made live.
 - **Search no longer hides a saved fact because a fact already printed is worded much
   like it.** The step that skips near-duplicate results compared whole printed blocks,
   heading and date line included, so `recall_search` printed "feeds the cat two cups" and

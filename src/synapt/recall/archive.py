@@ -591,29 +591,45 @@ def _replace_text(path: Path, text: str | bytes) -> None:
     os.replace(half, path)
 
 
-def _merge_reminders(src_path: Path, dst_path: Path) -> None:
-    """Merge reminder JSON arrays by reminder ID."""
-    try:
-        src_items = json.loads(src_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return
+def _merge_reminders(src_path: Path, dst_path: Path) -> dict:
+    """Merge reminder JSON arrays by reminder ID; returns what the summary says.
 
-    dst_items = []
-    if dst_path.exists():
+    An imported file that cannot be read is passed over and named. This store's file that cannot be read is kept
+    beside itself before the imported list is written; when it cannot be kept, or cannot be read at all, it is left
+    as it is. An entry of this store's file that has no ID goes back as it was.
+    """
+    from synapt.recall.reminders import RemindersUnreadable, keep_unreadable, read_entries, said_for_failure
+
+    try:
+        src_items = read_entries(src_path)
+    except (RemindersUnreadable, OSError):
+        return {"reminders_unread": True}
+    said = {}
+    try:
+        dst_items = read_entries(dst_path)
+    except RemindersUnreadable as exc:
         try:
-            dst_items = json.loads(dst_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            dst_items = []
+            said["reminders_kept"] = str(keep_unreadable(exc))
+        except RemindersUnreadable as refused:
+            return {"reminders_not_merged": said_for_failure(refused)}
+        dst_items = []
+    except OSError as exc:
+        return {"reminders_not_merged": said_for_failure(exc)}
+
+    def has_id(item) -> bool:
+        return isinstance(item, dict) and isinstance(item.get("id"), str) and bool(item["id"])
 
     merged: dict[str, dict] = {}
     for item in dst_items:
-        if isinstance(item, dict) and item.get("id"):
+        if has_id(item):
             merged[item["id"]] = item
     for item in src_items:
-        if isinstance(item, dict) and item.get("id"):
+        if has_id(item):
             merged[item["id"]] = item
+    left = [item for item in dst_items if not has_id(item)]
 
-    _replace_text(dst_path, json.dumps(list(merged.values()), indent=2, sort_keys=True))
+    _replace_text(dst_path, json.dumps(list(merged.values()) + left, indent=2, sort_keys=True))
+    return said
 
 
 def _write_knowledge_jsonl(nodes: list[dict], path: Path, keep: list[bytes] = (), held=None) -> None:
@@ -1000,6 +1016,14 @@ def import_notes(summary: dict) -> list[str]:
                      "`synapt recall redact` does not change it. Delete it when you no longer need it.")
         notes.append("Restart your agent so it opens the new index. Do not work in recall while an import runs: "
                      "what is saved or searched then can be missing from the new index.")
+    if summary.get("reminders_kept"):
+        notes.append(f"Your reminders file could not be read, so the archive's reminders were written in its place. "
+                     f"It is kept as it was at {summary['reminders_kept']}, and it can be mended by hand.")
+    if summary.get("reminders_not_merged"):
+        notes.append(f"The archive's reminders were not merged in: {summary['reminders_not_merged']}.")
+    if summary.get("reminders_unread"):
+        notes.append("The reminders file in the archive could not be read, so no reminders were taken from it. "
+                     "Yours are unchanged.")
     if summary.get("history_unread"):
         notes.append("Your search history could not be read, so the new index starts without it. "
                      "The file is still in the earlier index.")
@@ -1135,8 +1159,9 @@ def import_recall_archive(
 
         # Merge small root-level state files.
         imported_reminders = extracted_dir / "reminders.json"
+        reminders_said = {}
         if imported_reminders.is_file():
-            _merge_reminders(imported_reminders, data_dir / "reminders.json")
+            reminders_said = _merge_reminders(imported_reminders, data_dir / "reminders.json")
 
         imported_dedup = extracted_dir / "dedup_decisions.jsonl"
         if imported_dedup.is_file():
@@ -1185,6 +1210,7 @@ def import_recall_archive(
         summary["data_dir"] = str(data_dir)
         summary["mode"] = "merge"
         summary["saved_lines_unreadable"] = unreadable
+        summary.update(reminders_said)
         summary["settings_skipped"] = settings_skipped
         summary["session_count"] = len({c.session_id for c in merged_chunks})
         return summary

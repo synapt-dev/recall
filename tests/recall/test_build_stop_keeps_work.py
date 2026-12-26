@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -422,6 +423,52 @@ def test_a_pointer_that_cannot_be_read_still_releases_the_build_lock(sharded, mo
     with pytest.raises(PermissionError):
         sharded.build()
     assert len(released) == 1
+
+
+def test_a_stop_whose_pointer_cannot_be_read_is_still_said_as_a_stop(sharded, stop_at, capsys, monkeypatch):
+    sharded.add("first")
+    assert sharded.build() is not None
+    sharded.add("second")
+    capsys.readouterr()
+    live, copies = generations.read_current_generation(sharded.index), sharded.copies()
+    real_read = generations.read_current_generation
+    stopped: list[bool] = []
+
+    def read(index_dir):
+        if stopped:
+            raise generations.PointerUnreadable(index_dir / generations.CURRENT_FILENAME, [])
+        return real_read(index_dir)
+
+    monkeypatch.setattr(generations, "read_current_generation", read)
+    landed: list[RecallDB] = []
+
+    def when(db, *a):
+        landed.append(db)
+        return not stopped.append(True)
+
+    undo = stop_at(RecallDB, "save_chunks", after=True, when=when)
+    phases: list[str] = []
+    assert sharded.build(progress=phases.append) is None
+
+    assert stopped, "the build never reached the stop, so this row shows nothing"
+    # Closed by the stop itself, on every system: an open copy cannot be removed on Windows.
+    assert len(landed) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        landed[0]._conn.execute("SELECT 1")
+    err = capsys.readouterr().err
+    assert "Build STOPPED mid-run" in err and cli.BUILD_NOT_FINISHED["stopped_unsure_save"] in err
+    assert NOT_CHANGED not in err and SAVED not in err and "Traceback" not in err
+    assert phases[-1] == "stopped_unsure_save"
+    assert [r["saved"] for r in sharded.stops()] == [False]
+
+    # Its copy may have been the live one, so it stayed; it was not, and the next build that ends removes it.
+    part = sharded.copies() - copies
+    assert len(part) == 1 and real_read(sharded.index) == live
+    monkeypatch.setattr(generations, "read_current_generation", real_read)
+    undo()
+    assert sharded.build(full=True) is not None
+    assert not part & sharded.copies()
+    assert "second owl" in sharded.text()
 
 
 def test_a_stop_in_a_step_that_catches_errors_is_not_followed_by_up_to_date(sharded, stop_at, capsys):

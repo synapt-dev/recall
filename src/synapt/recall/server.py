@@ -2130,6 +2130,7 @@ _BUILD_RUNNING_PHASES = {
     "stopped_before_save",
     "stopped_first_build",
     "stopped_after_save",
+    "stopped_unsure_save",
     "archiving",
     "parsing",
     "indexing",
@@ -4749,36 +4750,38 @@ def recall_remind(
     try:
         from synapt.recall.reminders import (
             add_reminder,
-            clear_reminder,
-            load_reminders,
+            clear_and_say,
+            read_reminders,
             pop_pending,
             format_for_session_start,
+            unread_sentence,
         )
 
         if action == "add":
             if not text:
                 return "Error: text is required for 'add' action."
-            reminder = add_reminder(text, sticky=sticky)
+            said: list[str] = []
+            reminder = add_reminder(text, sticky=sticky, said=said)
             sticky_label = " (sticky)" if sticky else ""
             from synapt.recall.scrub import TAKEN_OUT
 
             taken_out = f" {TAKEN_OUT}" if reminder.text != text else ""
-            return f"Added reminder{sticky_label}: {reminder.text} (id: {reminder.id}){taken_out}"
+            kept = "".join(f" {line}" for line in said)
+            return f"Added reminder{sticky_label}: {reminder.text} (id: {reminder.id}){taken_out}{kept}"
 
         if action == "list":
-            reminders = load_reminders()
-            if not reminders:
-                return "No reminders."
-            lines = []
-            for r in reminders:
+            got = read_reminders()  # a file that cannot be read raises, and is said below
+            lines = [] if got.reminders else ["No reminders."]
+            for r in got.reminders:
                 s = " [sticky]" if r.sticky else ""
                 shown = f" (shown {r.shown_count}x)" if r.shown_count > 0 else ""
                 lines.append(f"  {r.id}  {r.text}{s}{shown}")
+            if got.unread:
+                lines.append(unread_sentence(len(got.unread)))
             return "\n".join(lines)
 
         if action == "clear":
-            count = clear_reminder(reminder_id)
-            return f"Cleared {count} reminder(s)." if count else "No reminders to clear."
+            return clear_and_say(reminder_id)
 
         if action == "pending":
             pending = pop_pending()  # Single load-save cycle

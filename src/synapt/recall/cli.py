@@ -1033,6 +1033,10 @@ BUILD_NOT_FINISHED = {
         "The new index is saved and searchable. Topic groups and links may be incomplete until "
         "the next build; run it again when more memory is free."
     ),
+    "stopped_unsure_save": (
+        "Could not tell whether the new index went live, because its pointer could not be read: "
+        "searches use it or the one from before. Run the same command again when more memory is free."
+    ),
 }
 
 
@@ -1130,9 +1134,17 @@ def _archive_and_build(
         # exception rather than an os._exit -- a killed holder leaves a lock no one clears.
         why = watchdog.stop_reason() if watchdog is not None else "pressure"
         # The pointer is asked too: a stop can land after the new index went live and before
-        # the save returned.
-        kept = bool(saved) or read_current_generation(index_dir) != live_before
-        if kept:
+        # the save returned. One that cannot be read leaves that unknown, and the stop is still
+        # what is reported, not the read's error.
+        kept, unsure = bool(saved), False
+        if not kept:
+            try:
+                kept = read_current_generation(index_dir) != live_before
+            except OSError:
+                unsure = True
+        if unsure:
+            phase_name = "stopped_unsure_save"
+        elif kept:
             phase_name = "stopped_after_save"
         else:
             phase_name = "stopped_before_save" if _has_saved_chunks(index_dir) else "stopped_first_build"
@@ -2318,20 +2330,27 @@ def cmd_search(args: argparse.Namespace) -> None:
     if max_tokens is None:
         max_tokens = min(500, load_config().get_max_tokens())
 
-    t0 = time.perf_counter()
-    index = TranscriptIndex.load(index_dir, use_embeddings=True)
-    t_load = time.perf_counter()
+    from synapt.recall.generations import PointerUnreadable
 
-    result = index.lookup(
-        args.query,
-        max_chunks=args.max_chunks,
-        max_tokens=max_tokens,
-        max_sessions=args.max_sessions,
-        after=args.after,
-        before=args.before,
-        detect_contradictions=not getattr(args, "no_detect_contradictions", False),
-    )
-    t_search = time.perf_counter()
+    try:
+        t0 = time.perf_counter()
+        index = TranscriptIndex.load(index_dir, use_embeddings=True)
+        t_load = time.perf_counter()
+
+        result = index.lookup(
+            args.query,
+            max_chunks=args.max_chunks,
+            max_tokens=max_tokens,
+            max_sessions=args.max_sessions,
+            after=args.after,
+            before=args.before,
+            detect_contradictions=not getattr(args, "no_detect_contradictions", False),
+        )
+        t_search = time.perf_counter()
+    except PointerUnreadable as exc:
+        # Its own sentence says what to do; a traceback would add nothing but noise.
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     if result:
         print(result)
@@ -2976,6 +2995,9 @@ def cmd_redact(args: argparse.Namespace) -> None:
     for kept in sorted(p for p in index_dir.glob("*.corrupt-*") if p.is_file()):
         print(f"redact: also not touched: {kept}, set aside by an earlier load as damaged. It can still hold the value, "
               "and facts that are nowhere else. Delete it when you no longer need them.")
+    for kept in sorted(p for p in store.glob("reminders.json.damaged-*") if p.is_file()):
+        print(f"redact: also not touched: {kept}, a reminders file that could not be read, kept as it was. It can "
+              "still hold the value. Delete it when you no longer need it.")
     file_clean = True
     if db.exists() and not args.clean_file:
         print("redact: old bytes of the value can still be in the index file. To clear them, stop your agents and "
@@ -4117,39 +4139,51 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
 def cmd_remind(args: argparse.Namespace) -> None:
     """Manage session reminders."""
     from synapt.recall.reminders import (
+        RemindersUnreadable,
         add_reminder,
-        clear_reminder,
-        load_reminders,
+        clear_and_say,
+        read_reminders,
         pop_pending,
         format_for_session_start,
+        said_for_failure,
+        unread_sentence,
     )
 
     if args.pending:
-        pending = pop_pending()  # Single load-save cycle
+        try:
+            pending = pop_pending()  # Single load-save cycle
+        except (RemindersUnreadable, OSError) as exc:
+            print(f"Reminders: {said_for_failure(exc)}")  # one line, exit 0: a hook runs this
+            return
         if not pending:
             return  # Silent — no reminders (hook context)
         print(format_for_session_start(pending))
         return
 
     if args.list:
-        reminders = load_reminders()
-        if not reminders:
+        try:
+            got = read_reminders()
+        except (RemindersUnreadable, OSError) as exc:
+            print(f"Reminders: {said_for_failure(exc)}", file=sys.stderr)
+            sys.exit(1)
+        if not got.reminders:
             print("No reminders.")
-            return
-        for r in reminders:
+        for r in got.reminders:
             sticky = " [sticky]" if r.sticky else ""
             shown = f" (shown {r.shown_count}x)" if r.shown_count > 0 else ""
             print(f"  {r.id}  {r.text}{sticky}{shown}")
+        if got.unread:
+            print(unread_sentence(len(got.unread)))
         return
 
     if args.clear is not None:
         # --clear with optional ID (empty string means clear all)
         rid = args.clear if args.clear else None
-        count = clear_reminder(rid)
-        if count:
-            print(f"Cleared {count} reminder(s).")
-        else:
-            print("No reminders to clear.")
+        try:
+            print(clear_and_say(rid))
+        except (RemindersUnreadable, OSError) as exc:
+            print(f"Reminders: {said_for_failure(exc)}", file=sys.stderr)
+            sys.exit(1)
         return
 
     # Default: add a reminder
@@ -4157,9 +4191,16 @@ def cmd_remind(args: argparse.Namespace) -> None:
         print("Usage: synapt recall remind \"text to remember\"", file=sys.stderr)
         sys.exit(1)
 
-    reminder = add_reminder(args.text, sticky=args.sticky)
+    said: list[str] = []
+    try:
+        reminder = add_reminder(args.text, sticky=args.sticky, said=said)
+    except (RemindersUnreadable, OSError) as exc:
+        print(f"Reminder not added: {said_for_failure(exc)}", file=sys.stderr)
+        sys.exit(1)
     sticky_label = " (sticky)" if args.sticky else ""
     print(f"Added reminder{sticky_label}: {reminder.text} (id: {reminder.id})")
+    for line in said:
+        print(line)
     if reminder.text != args.text:
         from synapt.recall.scrub import TAKEN_OUT
 
@@ -4956,8 +4997,14 @@ def generate_startup_context(
 
     # 7. Pending reminders
     try:
-        from synapt.recall.reminders import pop_pending, format_for_session_start as fmt_reminders
-        pending = pop_pending()
+        from synapt.recall.reminders import (
+            RemindersUnreadable, pop_pending, said_for_failure, format_for_session_start as fmt_reminders,
+        )
+        try:
+            pending = pop_pending()
+        except (RemindersUnreadable, OSError) as exc:
+            pending = []
+            lines.append(f"Reminders: {said_for_failure(exc)}")
         if pending:
             lines.append(fmt_reminders(pending))
     except Exception:
