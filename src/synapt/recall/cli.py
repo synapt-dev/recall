@@ -780,11 +780,11 @@ def _build_journal_files(project_dir: Path) -> list[Path]:
 
     local_journal = _journal_path(project_dir)
     files = [local_journal]
-    for wt_archive in all_worktree_archive_dirs(project_dir):
-        # Archive dir is <main>/.synapt/recall/worktrees/<name>/transcripts/;
-        # the journal sits beside it at .../<name>/journal.jsonl
-        wt_journal = wt_archive.parent / "journal.jsonl"
-        if wt_journal.resolve() != local_journal.resolve() and wt_journal.exists():
+    # Every <main>/.synapt/recall/worktrees/<name>/journal.jsonl, whether or not
+    # that worktree has archived transcripts beside it: a journal written by
+    # hand in a worktree with no chats is still that worktree's journal.
+    for wt_journal in sorted((project_data_dir(project_dir) / "worktrees").glob("*/journal.jsonl")):
+        if wt_journal.resolve() != local_journal.resolve() and wt_journal.is_file():
             files.append(wt_journal)
     return files
 
@@ -2213,9 +2213,12 @@ def cmd_build(args: argparse.Namespace) -> None:
         elif (
             not all_worktree_archive_dirs(project) and not _has_buildable_transcripts(project)
             and not _knowledge_path(project).exists()
+            and not any(f.is_file() and f.stat().st_size for f in _build_journal_files(project))
         ):
-            # No live Claude transcripts, no archived transcripts, AND no
-            # discoverable Codex sessions for this project — nothing to build.
+            # No live Claude transcripts, no archived transcripts, no
+            # discoverable Codex sessions, no saved facts AND no journal entry
+            # for this project — nothing to build. A journal written by hand
+            # in a folder with no chats is read by the build like any other.
             #
             # The Codex arm is the one this guard was missing. `_archive_and_build`
             # runs `archive_codex_transcripts` unconditionally, so a codex-only

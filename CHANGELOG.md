@@ -51,6 +51,12 @@ All notable changes to synapt are documented here.
   out. Nothing in the store changes: a forgotten fact is still kept as forgotten, and a name it was
   listed under can be used for a new file.
 - **`synapt orient` prints the newest journal entry's decisions under DECIDED, not RULED OUT.** The JSON key `ruled_out` is unchanged.
+- **A journal entry you write by hand is found in a project with no chats.** `recall build` stopped with
+  "no transcripts found" when the project had no chat transcripts and no saved facts, so an entry written
+  with `recall journal --write` was never indexed and search said there was no index; the build now runs
+  when any worktree's journal has an entry. An entry written in another worktree of the same project is
+  also read by a build run from any of them, where before it was read only when that worktree had chats
+  archived. A journal line that cannot be read is skipped and named by its number, and the rest is built.
 - **After one section of a memory file is edited, recall keeps finding your memory files.** When Claude
   edited one section of a memory file with two headings, the next start of recall could no longer index
   the memory files, and nothing in any of them was found from then on; the one sign was a line on stderr,

@@ -17,7 +17,8 @@ import pytest
 from conftest import assistant_entry, user_text_entry, write_jsonl
 from synapt.recall import cli, knowledge
 from synapt.recall import redact as redact_module
-from synapt.recall.core import project_data_dir, project_index_dir
+from synapt.recall.core import TranscriptIndex, project_data_dir, project_index_dir
+from synapt.recall.journal import JournalEntry, _journal_path, append_entry
 from synapt.recall.knowledge import KnowledgeNode, append_node, save_knowledge_node, update_node
 from synapt.recall.redact import MARKER, redact_node_value
 from synapt.recall.sharding import live_store_path
@@ -64,6 +65,20 @@ class Store:
             return {n["id"]: n for n in db.load_knowledge_nodes(status=None)}
         finally:
             db.close()
+
+    def journal(self, worktree: str | None = None) -> Path:
+        """The journal of the project folder, or of the worktree named *worktree* in the same store."""
+        if worktree is None:
+            return _journal_path(self.project)
+        return project_data_dir(self.project) / "worktrees" / worktree / "journal.jsonl"
+
+    def said(self, words: str) -> str:
+        """What a search of the index for *words* shows."""
+        index = TranscriptIndex.load(self.index, use_embeddings=False)
+        try:
+            return index.lookup(words)
+        finally:
+            index._db.close()
 
     def found(self, words: str) -> set[str]:
         """The ids a search for *words* shows."""
@@ -329,9 +344,12 @@ def test_12_a_store_with_facts_and_nothing_else_gets_them_back(store, way, tmp_p
     assert way == "build" or "[build] Done! No transcripts to read" in out
 
 
-@pytest.mark.parametrize("case", ["no-facts", "index-locked"])
+@pytest.mark.parametrize("case", ["no-facts", "empty-journal", "index-locked"])
 def test_13_the_command_still_fails_when_it_did_nothing(store, case, tmp_path, capsys, monkeypatch):
     (store.source / "one.jsonl").unlink()
+    if case == "empty-journal":
+        store.journal().parent.mkdir(parents=True)
+        store.journal().write_bytes(b"")
     if case == "index-locked":
         append_node(fact("f1", "the harbour lamp is green"), store.file)
 
@@ -344,7 +362,44 @@ def test_13_the_command_still_fails_when_it_did_nothing(store, case, tmp_path, c
     assert stopped.value.code == 1
     said = capsys.readouterr()
     assert "Done!" not in said.out
-    assert ("no transcripts found" in said.err) is (case == "no-facts")
+    assert ("no transcripts found" in said.err) is (case != "index-locked")
+
+
+@pytest.mark.parametrize("worktree", [None, "side"], ids=["here", "other-worktree"])
+def test_18_a_journal_written_by_hand_with_no_chats_is_found(store, worktree, tmp_path, capsys, monkeypatch):
+    (store.source / "one.jsonl").unlink()
+    append_entry(JournalEntry(timestamp=OLD, focus="the zephyr quartz is in the drawer"), store.journal(worktree))
+
+    _command(monkeypatch, store, tmp_path / "home")
+
+    assert "Session focus: the zephyr quartz is in the drawer" in store.said("zephyr quartz")
+    assert f"Journal: 1 entries from {worktree or 'proj'}" in capsys.readouterr().out
+
+
+def test_19_an_entry_written_after_a_build_is_found_by_the_next(store, tmp_path, capsys, monkeypatch):
+    (store.source / "one.jsonl").unlink()
+    append_entry(JournalEntry(timestamp=OLD, focus="the zephyr quartz is in the drawer"), store.journal())
+    _command(monkeypatch, store, tmp_path / "home")
+    append_entry(JournalEntry(timestamp=NEW, focus="the obsidian wren sings at dusk"), store.journal())
+
+    _command(monkeypatch, store, tmp_path / "home-again")
+
+    assert "Session focus: the obsidian wren sings at dusk" in store.said("obsidian wren")
+    assert "Session focus: the zephyr quartz is in the drawer" in store.said("zephyr quartz")
+
+
+def test_20_a_journal_line_that_cannot_be_read_is_named_and_the_rest_is_built(store, tmp_path, capsys, monkeypatch):
+    (store.source / "one.jsonl").unlink()
+    append_entry(JournalEntry(timestamp=OLD, focus="the zephyr quartz is in the drawer"), store.journal())
+    with open(store.journal(), "ab") as f:
+        f.write(b'{"timestamp": "2026-03-02T10:00:00+00:00", "focus": "cut sho\n')
+
+    _command(monkeypatch, store, tmp_path / "home")
+
+    assert "Session focus: the zephyr quartz is in the drawer" in store.said("zephyr quartz")
+    out = capsys.readouterr().out
+    assert "[build] Done!" in out
+    assert "journal.jsonl: 1 line can't be read (line 2); it is skipped, not deleted" in out
 
 
 @pytest.mark.parametrize("held", ["index-older", "index-lacks-it"])
