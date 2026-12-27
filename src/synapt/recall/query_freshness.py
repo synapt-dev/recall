@@ -47,6 +47,8 @@ class QueryFreshnessPolicy:
     wall_seconds: float = 5.0
     # How long an indexed prefix is proven again while a caller waits; see _prove_prefix.
     prefix_wait_seconds: float = 0.25
+    # The wall the heal of turn numbers is started under; None is wall_seconds. See HEAL_WALL_SECONDS.
+    heal_wall_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if self.age_threshold_seconds < 0 or self.byte_trigger < 0:
@@ -172,12 +174,17 @@ def _prefix_mark(path: Path, end: int) -> bytes:
 
 
 class _PrefixProof:
-    def __init__(self, path: Path, end: int, claimed_hash: str) -> None:
+    def __init__(self, path: Path, end: int, claimed_hash: str, digest=None) -> None:  # noqa: ANN001
         import threading
 
         self.done = threading.Event()
         self.digest = None
         self.mark = b""
+        if digest is not None:
+            # A digest this process just wrote the cursor with: proven already.
+            self.digest, self.mark = digest.copy(), _prefix_mark(path, end)
+            self.done.set()
+            return
         threading.Thread(target=self._run, args=(path, end, claimed_hash), daemon=True).start()
 
     def _run(self, path: Path, end: int, claimed_hash: str) -> None:
@@ -212,6 +219,16 @@ def _prove_prefix(path: Path, stat, end: int, claimed_hash: str, wait: float):  
     if not proof.done.wait(wait):
         return None
     return proof.digest.copy() if proof.digest is not None else False
+
+
+def _keep_proof(path: Path, stat, end: int, digest) -> None:  # noqa: ANN001
+    """Keep the digest a refresh wrote its cursor with, so the next search goes on from it without hashing again."""
+    try:
+        proof = _PrefixProof(path, end, digest.hexdigest(), digest)
+    except OSError:
+        return
+    ident = (str(path), getattr(stat, "st_dev", 0), getattr(stat, "st_ino", 0), end, digest.hexdigest())
+    _PROOFS[ident[0]] = (ident, stat.st_size, proof)
 
 
 def _replace_with_nothing(
@@ -332,6 +349,9 @@ def _shown_ids_gone(db, ids) -> str:  # noqa: ANN001
 # bound goes on from its old cursor and keeps its numbers until a full build. Measured: about half a second
 # for 2 MiB, and 25 to 32 seconds for 32 MiB, against the live refresh's 5 second wall a search waits on.
 HEAL_BYTE_BOUND = 2 * 1024 * 1024
+# A search's refresh starts the heal under the refresh's old 5 second wall, not its own shorter one: the heal
+# writes nothing when it is not started, so under a wall the store's opening can spend, a chat would never heal.
+HEAL_WALL_SECONDS = 5.0
 
 
 def _heal_fits(size: int, policy: QueryFreshnessPolicy) -> bool:
@@ -367,7 +387,8 @@ def _heal_turn_numbers(
     """
     if not _heal_fits(size, policy):
         return None
-    if time.monotonic() - started >= policy.wall_seconds:
+    wall = policy.wall_seconds if policy.heal_wall_seconds is None else policy.heal_wall_seconds
+    if time.monotonic() - started >= wall:
         return None
     try:
         data = _read_head(source.path, size)
@@ -485,6 +506,7 @@ def refresh_current_session(
             step_bytes=int(configured["step_bytes"]),
             byte_cap=int(configured["byte_cap"]),
             wall_seconds=configured["wall_seconds"],
+            heal_wall_seconds=max(HEAL_WALL_SECONDS, configured["wall_seconds"]),
         )
     now = now or datetime.now(timezone.utc)
     started = time.monotonic()
@@ -657,7 +679,25 @@ def refresh_current_session(
             )
 
         if prefix_digest is None:
-            prefix_digest = _prefix_digest(source.path, observed)
+            # The cursor stands as the file did: a digest this process kept, or a proof made within the short wait.
+            proof = _prove_prefix(
+                source.path, source_stat, observed,
+                str(starting_extent.get("observed_prefix_sha256", "")), policy.prefix_wait_seconds,
+            )
+            if proof is None:
+                return QueryFreshnessResult(
+                    state=QueryFreshnessState.PARTIAL,
+                    session_id=source.session_id,
+                    source_path=source.path,
+                    source_key=key,
+                    observed_complete_offset=observed,
+                    live_bytes=live_size,
+                    remaining_bytes=live_size - observed,
+                    cut_short=True,
+                    wall_seconds=time.monotonic() - started,
+                    reason="prefix_proof_pending",
+                )
+            prefix_digest = proof or _prefix_digest(source.path, observed)
 
         indexed_bytes = 0
         indexed_chunks = 0
@@ -667,7 +707,9 @@ def refresh_current_session(
             if indexed_bytes >= policy.byte_cap:
                 reason = "byte_cap"
                 break
-            if time.monotonic() - started >= policy.wall_seconds:
+            # The clock is asked after the first step only: a wall spent on the prefix or the store's opening
+            # still lets one step through, or a large chat whose every search spends it would never move on.
+            if time.monotonic() - started >= policy.wall_seconds and indexed_bytes:
                 reason = "wall_cap"
                 break
             remaining_cap = min(
@@ -766,6 +808,8 @@ def refresh_current_session(
             suppresses_base = step_suppresses_base
             starting_extent = cursor or starting_extent
 
+        if indexed_bytes:
+            _keep_proof(source.path, source_stat, observed, prefix_digest)
         remaining = live_size - observed
         complete = remaining == 0
         return QueryFreshnessResult(

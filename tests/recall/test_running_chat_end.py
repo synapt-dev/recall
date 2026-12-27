@@ -309,22 +309,120 @@ def test_a_turn_longer_than_the_first_window_keeps_its_start(tmp_path, monkeypat
     assert "turnstart marker" in result and "quillfenwick at the end" in result
 
 
-def test_the_rest_of_a_turn_whose_start_is_indexed_is_left_to_the_index(tmp_path, monkeypatch):
+def _tool_cycle(n: int, text: str) -> str:
+    use = {"type": "assistant", "sessionId": SESSION, "uuid": f"t-{n}", "timestamp": f"2026-08-30T10:30:{n:02d}Z",
+           "message": {"role": "assistant", "content": [
+               {"type": "text", "text": text},
+               {"type": "tool_use", "id": f"tool-{n}", "name": "Bash", "input": {"command": "ls"}}]}}
+    result = {"type": "user", "sessionId": SESSION, "uuid": f"r-{n}", "timestamp": f"2026-08-30T10:30:{n:02d}Z",
+              "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"tool-{n}", "content": "out"}]}}
+    return json.dumps(use) + "\n" + json.dumps(result) + "\n"
+
+
+def test_a_split_turn_cut_at_the_window_edge_is_read_from_its_start(tmp_path, monkeypatch):
+    # A turn long enough to be split in parts: a window that begins inside it finds a later part first, whose
+    # context line is not the turn's start.
+    path, index_dir = _indexed(tmp_path, monkeypatch, OLD)
+    with path.open("ab") as out:
+        out.write((json.dumps(_line("user", "turnstart marker", "2026-08-30T10:30:00Z", "u-30")) + "\n").encode())
+        out.write(_tool_cycle(1, "step one " + "pad " * 150).encode())
+        second = out.tell()
+        out.write(_tool_cycle(2, "step two " + "pad " * 150).encode())
+        hit = out.tell()
+        out.write((json.dumps(_line("assistant", "quillfenwick at the end " + "pad " * 150, "2026-08-30T10:30:09Z", "s-9")) + "\n").encode())
+    monkeypatch.setattr(live, "_TURN_BACK", hit - second - 10)
+
+    result = _search(index_dir, "quillfenwick")
+
+    assert "quillfenwick at the end" in result
+    assert "previously asked: turnstart marker" in result
+
+
+def test_a_turn_longer_than_the_furthest_look_back_is_left_out_not_shown_cut(tmp_path, monkeypatch):
+    path, index_dir = _indexed(tmp_path, monkeypatch, OLD)
+    _turn(path, "turnstart marker", "first step", 30)
+    with path.open("ab") as out:
+        for n in range(6):
+            out.write((json.dumps(_line("assistant", f"step {n} " + "pad " * 40, f"2026-08-30T10:30:{40 + n}Z", f"s-{n}")) + "\n").encode())
+        out.write((json.dumps(_line("assistant", "quillfenwick at the end", "2026-08-30T10:30:50Z", "s-9")) + "\n").encode())
+    monkeypatch.setattr(live, "_TURN_BACK", 64)
+    monkeypatch.setattr(live, "_TURN_BACK_MAX", 128)
+
+    result = _search(index_dir, "quillfenwick")
+
+    assert "quillfenwick at the end" not in result
+
+
+ADDED = "--- [current session, not indexed yet, lines added to a turn the index holds] 2026-08-30 10:00 ---"
+
+
+def test_added_lines_split_in_parts_carry_no_context_line(tmp_path, monkeypatch):
+    # The request is the index's: a later part of the added lines does not stand under an empty context line.
+    path, index_dir = _one_long_turn(tmp_path, monkeypatch)
+    with path.open("ab") as out:
+        out.write(_tool_cycle(1, "step one " + "pad " * 150).encode())
+        out.write(_tool_cycle(2, "step two " + "pad " * 150).encode())
+        out.write((json.dumps(_line("assistant", "quillfenwick at the end " + "pad " * 150, "2026-08-30T10:30:09Z", "s-9")) + "\n").encode())
+
+    result = _search(index_dir, "quillfenwick")
+
+    assert ADDED in result and "quillfenwick at the end" in result
+    assert "previously asked" not in result
+
+
+def _one_long_turn(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:  # noqa: ANN001
+    """One request, worked on long: its start and first answer indexed, answers added after the byte."""
     path = tmp_path / f"{SESSION}.jsonl"
     with path.open("ab") as out:
-        out.write((json.dumps(_line("user", "lanternword question", "2026-08-30T10:00:00Z", "u-0")) + "\n").encode())
+        out.write((json.dumps(_line("user", "ravelstone question on lanternword", "2026-08-30T10:00:00Z", "u-0")) + "\n").encode())
+        out.write((json.dumps(_line("assistant", "indexed answer on ravelstone and lanternword", "2026-08-30T10:00:20Z", "a-0")) + "\n").encode())
     index_dir = tmp_path / "index"
     index_dir.mkdir()
     _bind(monkeypatch, path)
     assert refresh_current_session(index_dir, tmp_path, policy=_policy()).state is QueryFreshnessState.REFRESHED
     with path.open("ab") as out:
-        out.write((json.dumps(_line("assistant", "continued lanternword answer", "2026-08-30T10:00:30Z", "a-0")) + "\n").encode())
-    _turn(path, "lanternword new turn", "kept", 30)
+        out.write((json.dumps(_line("assistant", "added answer on quillfenwick and lanternword", "2026-08-30T10:29:00Z", "a-1")) + "\n").encode())
+    return path, index_dir
 
-    result = _search(index_dir, "lanternword")
 
-    assert "lanternword new turn" in result
-    assert "continued lanternword answer" not in result
+def test_a_word_only_in_the_lines_added_to_an_indexed_turn_is_found(tmp_path, monkeypatch):
+    path, index_dir = _one_long_turn(tmp_path, monkeypatch)
+    # The turn's start lies further back than the first look for its time.
+    monkeypatch.setattr(live, "_TURN_BACK", 16)
+
+    result = _search(index_dir, "quillfenwick")
+
+    assert ADDED in result
+    assert "added answer on quillfenwick" in result
+    # Only the lines after the byte: the request and the first answer are the index's to show.
+    assert "ravelstone" not in result and "indexed answer" not in result
+
+
+def test_a_word_only_in_the_indexed_part_of_a_turn_does_not_come_again(tmp_path, monkeypatch):
+    path, index_dir = _one_long_turn(tmp_path, monkeypatch)
+
+    result = _search(index_dir, "ravelstone")
+
+    assert "not indexed yet" not in result and "added answer" not in result
+
+
+def test_a_word_in_both_parts_of_a_turn_comes_once_from_each(tmp_path, monkeypatch):
+    from synapt.recall import server
+
+    path, index_dir = _one_long_turn(tmp_path, monkeypatch)
+    index = TranscriptIndex.load(index_dir, use_embeddings=False)
+    monkeypatch.setattr(server, "_get_index", lambda: index)
+    monkeypatch.setattr(server, "project_index_dir", lambda: index_dir)
+    monkeypatch.setattr(server, "_query_freshness_line", lambda d: "")
+    try:
+        result = server.recall_search("lanternword")
+    finally:
+        index._db.close()
+
+    assert result.count("indexed answer on ravelstone") == 1
+    assert result.count("added answer on quillfenwick") == 1
+    live_block = result[result.index(ADDED):]
+    assert "indexed answer" not in live_block.split("\n---", 1)[0] and "ravelstone" not in live_block.split("\n---", 1)[0]
 
 
 def _rewrite_to_end_at(path: Path, observed: int, text: str, session: str = SESSION, more: str = "",
@@ -470,6 +568,8 @@ def test_callers_real_settings(tmp_path, monkeypatch):
 def test_the_refresh_waits_only_briefly_for_the_prefix_proof(tmp_path, monkeypatch):
     path, index_dir = _indexed(tmp_path, monkeypatch, OLD)
     _turn(path, "a new turn", "kept", 30)
+    # A new process: no digest kept from the refresh that built the store.
+    qf._PROOFS.clear()
     real = qf._prefix_digest
     calls = []
 
@@ -496,6 +596,8 @@ def test_the_refresh_waits_only_briefly_for_the_prefix_proof(tmp_path, monkeypat
 def test_a_proof_does_not_outlive_a_change_before_the_byte(tmp_path, monkeypatch):
     path, index_dir = _indexed(tmp_path, monkeypatch, OLD)
     _turn(path, "a new turn", "kept", 30)
+    # A new process: no digest kept from the refresh that built the store.
+    qf._PROOFS.clear()
     real = qf._prefix_digest
     calls = []
 
@@ -518,3 +620,72 @@ def test_a_proof_does_not_outlive_a_change_before_the_byte(tmp_path, monkeypatch
         age_threshold_seconds=0, byte_trigger=1, wall_seconds=5, prefix_wait_seconds=2))
 
     assert len(calls) == 2
+
+
+class _SpentClock:
+    """time for query_freshness: its first look starts the refresh, every later look is past any wall."""
+
+    def __init__(self) -> None:
+        self.looks = 0
+
+    def monotonic(self) -> float:
+        self.looks += 1
+        return 0.0 if self.looks == 1 else 100.0
+
+    def __getattr__(self, name):  # noqa: ANN001, ANN204
+        return getattr(time, name)
+
+
+def test_a_refresh_whose_time_is_spent_before_it_steps_still_makes_one_step(tmp_path, monkeypatch):
+    path, index_dir = _indexed(tmp_path, monkeypatch, OLD)
+    for minute in range(30, 40):
+        _turn(path, f"turn {minute} " + "pad " * 50, "kept", minute)
+    policy = QueryFreshnessPolicy(age_threshold_seconds=0, byte_trigger=1, step_bytes=600,
+                                  byte_cap=32 * 1024 * 1024, wall_seconds=1)
+    marks = []
+    for _ in range(2):
+        monkeypatch.setattr(qf, "time", _SpentClock())
+        result = refresh_current_session(index_dir, tmp_path, policy=policy)
+        assert (result.state, result.reason) == (QueryFreshnessState.PARTIAL, "wall_cap")
+        assert result.indexed_now_bytes > 0
+        marks.append(result.observed_complete_offset)
+    # Each search moves the index on: it never stands still for good.
+    assert marks[0] < marks[1] < path.stat().st_size
+
+
+def test_the_next_search_goes_on_from_the_digest_the_last_one_wrote(tmp_path, monkeypatch):
+    path, index_dir = _indexed(tmp_path, monkeypatch, OLD)
+    real = qf._prefix_digest
+    calls = []
+    monkeypatch.setattr(qf, "_prefix_digest", lambda p, end: calls.append(end) or real(p, end))
+
+    # The chat grew since the last refresh.
+    _turn(path, "a new turn", "kept", 30)
+    grown = refresh_current_session(index_dir, tmp_path, policy=_policy())
+    # The last refresh was cut short, and the chat did not grow since.
+    for minute in range(31, 40):
+        _turn(path, f"turn {minute} " + "pad " * 50, "kept", minute)
+    capped = QueryFreshnessPolicy(age_threshold_seconds=0, byte_trigger=1, step_bytes=1000, byte_cap=1000, wall_seconds=5)
+    cut = refresh_current_session(index_dir, tmp_path, policy=capped)
+    rest = refresh_current_session(index_dir, tmp_path, policy=_policy())
+
+    assert grown.state is QueryFreshnessState.REFRESHED
+    assert cut.state is QueryFreshnessState.PARTIAL and cut.indexed_now_bytes > 0
+    assert rest.state is QueryFreshnessState.REFRESHED and rest.observed_complete_offset == path.stat().st_size
+    assert calls == [], "the indexed prefix was hashed again from byte 0"
+
+
+def test_a_search_refresh_has_one_second(tmp_path, monkeypatch):
+    from synapt.recall.config import load_config
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("SYNAPT_QUERY_FRESHNESS_WALL_SECONDS", raising=False)
+    path, index_dir = _indexed(tmp_path, monkeypatch, OLD)
+    seen = []
+    real = qf._heal_fits
+    monkeypatch.setattr(qf, "_heal_fits", lambda size, policy: seen.append(policy) or real(size, policy))
+
+    refresh_current_session(index_dir, tmp_path)
+
+    assert load_config().get_query_freshness()["wall_seconds"] == 1.0
+    assert (seen[0].wall_seconds, seen[0].heal_wall_seconds) == (1.0, qf.HEAL_WALL_SECONDS)

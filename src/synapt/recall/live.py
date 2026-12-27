@@ -18,8 +18,9 @@ Key design decisions:
 - **The index is asked first**: before anything is parsed, the store says up
   to which byte it holds the running chat (the query-tail cursor or a build).
   Only the end after that byte is read, newest first, under a byte and a time
-  limit; a matching line's turn goes through the same parser as a build. A
-  turn whose start the index holds is the index's to show, so none stands twice.
+  limit; a matching line's turn goes through the same parser as a build. Of a
+  turn whose start the index holds, only the lines after its byte are shown, so
+  no line stands twice.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ import re
 import threading
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
@@ -192,6 +193,7 @@ def _format_live_results(
     max_chunks: int,
     max_tokens: int,
     not_indexed: bool = False,
+    added: frozenset[int] = frozenset(),
 ) -> str:
     """Format top-K live chunks as a 'Current session context:' block.
 
@@ -220,6 +222,8 @@ def _format_live_results(
         ts = chunk.timestamp[:16].replace("T", " ") if chunk.timestamp else "now"
         # A turn read from the end has no number yet: the turns before it were not counted.
         where = "not indexed yet" if not_indexed else f"turn {chunk.turn_index}"
+        if idx in added:
+            where = "not indexed yet, lines added to a turn the index holds"
         header = f"--- [current session, {where}] {ts} ---"
 
         parts = [header]
@@ -277,6 +281,8 @@ class _TailScan:
     chunks: list = field(default_factory=list)
     # Set when a limit stopped the scan before the indexed byte: the time of the oldest line it read.
     looked_back_to: str | None = None
+    # Lines added after the indexed byte to a turn the index holds: their parts begin at that byte.
+    added_at: int | None = None
 
 
 def _line_session(line: bytes) -> str | None:
@@ -387,10 +393,11 @@ def _line_start(stream, offset: int, floor: int) -> int:  # noqa: ANN001
 
 
 def _turn_at(path: Path, stream, hit: int, floor: int, end: int, session_id: str):  # noqa: ANN001, ANN201
-    """The parsed parts of the turn holding the line at *hit*, or [] when that turn starts at or before *floor*.
+    """The parsed parts of the turn holding the line at *hit*, or [] when that turn cannot be found whole.
 
-    A turn starting before the indexed byte is the index's to show. The parse begins a little before the
-    line and goes back further while the turn it finds begins at the window's edge (it may begin before).
+    The parse begins a little before the line and goes back further while the turn it finds begins at the
+    window's edge (it may begin before). A turn that began before the indexed byte *floor* is parsed from
+    *floor* only: its parts hold just the lines the index does not, and begin at *floor*.
     """
     back = _TURN_BACK
     stream.seek(min(end, hit + _TURN_FORWARD))
@@ -405,10 +412,32 @@ def _turn_at(path: Path, stream, hit: int, floor: int, end: int, session_id: str
         first = min(c.byte_offset for c in parts)
         if first > start:
             return parts
-        # The turn begins at the window's edge: a real turn there starts with what the person said.
-        whole = any(c.user_text for c in parts if c.byte_offset == first)
-        if whole or start == floor or back >= _TURN_BACK_MAX:
-            return parts if whole else []
+        # The turn begins at the window's edge: a real turn there starts with what the person said. (Only its
+        # first part: a later part of a split turn carries a context line even when the turn was cut.)
+        whole = bool(next(c for c in parts if c.byte_offset == first).user_text)
+        if whole or (start == floor and floor > 0):
+            return parts
+        if start == floor or back >= _TURN_BACK_MAX:
+            return []
+        back *= 4
+
+
+def _turn_time(path: Path, stream, floor: int, session_id: str) -> str:  # noqa: ANN001
+    """The time of the turn running across the indexed byte *floor*, read from that turn's start ("" if not found).
+
+    The index shows that turn under this time; the lines added to it are shown under the same one.
+    """
+    back = _TURN_BACK
+    while True:
+        start = _line_start(stream, max(0, floor - back), 0)
+        parts = _parse_window(path, start, floor, session_id)
+        if parts:
+            last = max(c.byte_offset for c in parts)
+            first = next(c for c in parts if c.byte_offset == last)
+            if last > start or first.user_text or start == 0:
+                return first.timestamp
+        if start == 0 or back >= _TURN_BACK_MAX:
+            return ""
         back *= 4
 
 
@@ -461,6 +490,12 @@ def _scan_tail(path: Path, floor: int, size: int, query: str, session_id: str) -
                     continue
                 # Every part of a split turn carries the turn's start; a turn met twice is kept once.
                 parts = [p for p in _turn_at(path, stream, hit, floor, end, session_id) if p.byte_offset not in seen]
+                if parts and floor and parts[0].byte_offset == floor and not parts[0].user_text:
+                    # The added lines alone, under the turn's own time: every line before the byte is the index's,
+                    # the request too (a later part of a split turn would carry it as a context line).
+                    scan.added_at = floor
+                    when = _turn_time(path, stream, floor, session_id)
+                    parts = [replace(p, user_text="", timestamp=when) for p in parts]
                 seen.update(p.byte_offset for p in parts)
                 scan.chunks.extend(parts)
                 if len(seen) >= TAIL_SCAN_TURNS or time.monotonic() >= deadline:
@@ -568,7 +603,8 @@ def search_live_transcript(
     if scan.looked_back_to is not None:
         when = scan.looked_back_to[:16].replace("T", " ")
         looked = f"(Not indexed yet: looked back to {when}; older lines of this chat were not read.)"
-    block = _format_live_results(chunks, scored, max_chunks, max_tokens, not_indexed=True)
+    added = frozenset(i for i, c in enumerate(chunks) if c.byte_offset == scan.added_at)
+    block = _format_live_results(chunks, scored, max_chunks, max_tokens, not_indexed=True, added=added)
     if looked:
         return f"{block}\n{looked}" if block else f"Current session context:\n{looked}"
     return block
