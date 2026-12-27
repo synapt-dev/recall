@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -255,6 +256,39 @@ def mark_shown(reminder_ids: list[str] | None = None, path: Path | None = None) 
     save_reminders(reminders, path, got.unread)
 
 
+# The heading of the printed list, on one line: as format_for_session_start writes it, and as the clip does.
+_HEADING = re.compile(r"(?:^| \| )Reminders(?: \(\d+; \d+ sticky; showing \d+\))?:")
+
+
+def mark_written(pending: list[Reminder], written: str, path: Path | None = None) -> None:
+    """Mark shown the reminders in *pending* that stand whole in the list in *written*, the text already written
+    out and flushed.
+
+    Call it after the write, never before: a write that fails leaves every reminder in the file. ``mark_shown``
+    reads the file again and marks by id, so a reminder added meanwhile stays as it was. The list is walked from its
+    heading in the order it was printed. A reminder's words elsewhere in the text, in a journal line or in another
+    reminder, do not count: that one may be withheld.
+    """
+    shown = _on_one_line(written)
+    for heading in reversed(list(_HEADING.finditer(shown))):  # the list comes after what may quote one
+        ids, at = [], heading.end()
+        for r in pending:
+            raw = "  " + _line(r)
+            whole = " | " + _on_one_line(raw)
+            # Of a reminder of several lines the clip keeps only those that open an item: printed, but not whole.
+            short = " | " + _on_one_line("\n".join(part for part in raw.splitlines() if part.startswith("  - ")))
+            if shown.startswith(whole, at):
+                ids.append(r.id)
+                at += len(whole)
+            elif shown.startswith(short, at):
+                at += len(short)
+            else:
+                break
+        if ids:  # an empty list would mark every reminder
+            mark_shown(ids, path)
+            return
+
+
 def pop_pending(path: Path | None = None) -> list[Reminder]:
     """Get pending reminders and mark them shown in a single load-save cycle.
 
@@ -280,12 +314,21 @@ def pop_pending(path: Path | None = None) -> list[Reminder]:
     return pending
 
 
+def _line(r: Reminder) -> str:
+    """A reminder as it is printed. Its text may hold line ends."""
+    return f"- {'[sticky] ' if r.sticky else ''}{r.text} (id: {r.id})"
+
+
+def _on_one_line(text: str) -> str:
+    """*text* as ``recall startup --compact`` prints it, so a reminder of several lines is found in every form."""
+    return " | ".join(part.strip() for part in text.splitlines() if part.strip())
+
+
 def format_for_session_start(reminders: list[Reminder]) -> str:
     """Format pending reminders for hook output at session start."""
     if not reminders:
         return ""
     lines = ["Reminders:"]
     for r in reminders:
-        prefix = "[sticky] " if r.sticky else ""
-        lines.append(f"  - {prefix}{r.text} (id: {r.id})")
+        lines.append("  " + _line(r))
     return "\n".join(lines)

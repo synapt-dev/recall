@@ -31,6 +31,103 @@ All notable changes to synapt are documented here.
   now takes out a replaced or removed section instead of marking it. A store that already has this fault
   stays stuck until the first start with this version and heals at that start, with nothing for you to do: the sections marked deleted by
   an earlier version are taken out before the memory files are indexed again.
+- **Confirming a queued contradiction no longer closes it with the approved words written
+  nowhere.** consolidate queues a contradiction against a fact it has written to
+  `knowledge.jsonl`, and copies that file into the index only at its end. A confirm before
+  then, while consolidate was still running or after it was stopped with Ctrl-C, found no old
+  fact in the index, wrote nothing, closed the entry as confirmed and answered "old node
+  superseded"; consolidate then copied the old fact into the index as active. The confirm now
+  takes the old fact from `knowledge.jsonl` and makes the change there first, then in the
+  index, and closes the entry last, so a confirm stopped part way leaves the entry pending
+  and confirming it again finishes the change. Where neither store holds the old fact, the
+  entry stays pending and the answer says that nothing was changed; it names ids and states,
+  never the words of either fact. A store that already met this keeps the entry closed as
+  confirmed and the old fact active, until you make the change yourself. The approved words
+  are still in that entry, in the `new_content` column of the `pending_contradictions` table
+  of `.synapt/recall/index/recall.db` (`index.db` in a split store); no command of recall
+  lists a closed entry or confirms it again. Give them, with the old fact's id, to
+  `recall_contradict` with `action="correct"` and `new_content`, once a sync or a finished
+  consolidate has brought the old fact into the index. The sync that copies `knowledge.jsonl`
+  into the index now holds the lock every save to that file takes, from its read to the end of
+  its index write, so a save that lands while it runs, a confirm or any other, waits and is
+  written to both stores after it, where before the sync wrote over the index what it had read
+  before the save. A store this already happened to, with the old fact replaced in
+  `knowledge.jsonl` and still active in the index, is put right by the next sync, which
+  consolidate runs when it has new entries to read; until then search still shows the old fact.
+- **Forgetting a fact no longer says its words back.** `recall_contradict` with `forget`
+  answered "Content was:" and the first hundred characters of the fact, and that answer
+  goes into the session transcript, which recall archives and searches. It now names the
+  fact's id and that it is archived; a sentence about a damaged line follows only when one
+  still hides the fact. A fact you forgot before stays archived in `knowledge.jsonl` and
+  the index, as before, but its words stay where the old answer put them: in the
+  transcript of that session and in recall's archived copy of it, where a search can still
+  find them. This change does not take them out, and no recall command does:
+  `synapt recall redact` takes a value out of `knowledge.jsonl` and the index and can
+  count the transcript chunks that still hold it, but leaves saved transcripts as they are.
+- **The memory sync counts a file as synced only when the save says it wrote it, not when its
+  reply holds the word "saved".** A save that failed answers "Knowledge save failed:" with the
+  error, and when that error named a path holding "saved" (a folder `saved-work`), as it does
+  when the store cannot be written, the sync counted the file as synced and said "complete"
+  while the store did not have it. The other way round, a re-sync of a file whose update got
+  its vector answered "updated ... embedded for vector search", with no "saved" in it, and the
+  sync called that good file an error. The save now hands the sync what it did, and the sync
+  counts by that; any other answer is an error that names the file and the first line of the
+  reply. What `recall_save` says is unchanged, word for word. If a sync of yours said
+  "complete" while the store could not be written, the files it could not write are not in
+  your store, or the store holds their older text: nothing records them as synced, so the next
+  sync that can write the store takes them up by itself, and until then search does not see
+  them, or sees the older text.
+- **A saved fact that another fact's id stood over is set aside, not deleted, when the store is
+  tidied.** Two long facts that begin with the same words could get the same id, and the
+  later one stood in place of the first. The first one's words stayed in
+  `.synapt/recall/knowledge.jsonl` only until the next tidy of that file, which removed them
+  for good and called them a "stale version". The file is tidied when a build indexes
+  something new (one you run with `synapt recall build`, one your agent's build tool starts, or
+  the one the hook runs as your agent compacts its context), when you import an archive with
+  `--merge`, and when facts that say the same words are merged (in a build, or after
+  `synapt recall consolidate`). An import with `--merge` could also bring a fact with the id of
+  one of yours, and yours was gone. From this release on, each of those first copies the earlier
+  fact, cleaned of anything that looks like a secret, to
+  `.synapt/recall/knowledge-set-aside.jsonl`, and the build names it by id, never by its
+  words. `synapt recall hidden` lists them by id only; `--show <id>` prints the words, dates and
+  status of one and changes nothing, `--restore <id>` brings one back as a fact of its own,
+  with the confidence, tags, sessions, turns and dates it was saved with, and
+  `--drop <id>` removes the last saved copy of one. The session transcript it came from may
+  still be in the store and hold its words; `--drop` does not look there. A fact that was retracted, forgotten or
+  replaced is kept with that status and is not offered back. If that file cannot be written,
+  the tidy does not run, `knowledge.jsonl` stays as it was, and the build or the import says
+  so in one line; `synapt recall consolidate` keeps what it made and says so in its log.
+  `synapt recall redact` reaches the file too, in the words and the tags of a fact there, and
+  names the id a fact it rewrote comes back under now. It is never exported, and an import that
+  replaces the store keeps it. `synapt recall stats` and the closing lines of a build name a
+  line of it that recall cannot read, as they do for the other store files. On Linux and macOS
+  only you can read it; on Windows it has the rights of its folder, and since the store is
+  rewritten in place there, a stop in the middle of a tidy can cut `knowledge.jsonl` short, as
+  before, though the set-aside file is written first.
+  What stays as it is: a fact tidied away before this release is in no file of the store any
+  more, and nothing brings it back. Its words may still be in the session transcript it came
+  from, in a copy of the store kept by an earlier import, or in an archive you exported; recall
+  does not look there by itself. Two such facts still share an id; until that is fixed, each
+  new pair is set aside at its next tidy. When an archive brings a fact with the id of one of
+  yours and yours was changed last, yours stays and the archive's is not added; it is still in the
+  archive. An older version of a fact you changed can stand in
+  the list too, if the change was made by a release that kept no date for it; read it with
+  `--show`, then drop it, or leave it.
+- **A reminder is taken out of the file only after it was written out.** `remind --pending`
+  and the session start took the pending reminders out of `reminders.json` first and printed
+  after, so a print that failed (a closed pipe, or with `--pending` a terminal whose code page
+  has no sign for a letter in a reminder) lost every reminder it was about to show, and the
+  session start also took out the reminders past the eight it shows. Now the reminders are
+  read, printed, and marked after the print by id in a file read again, so a reminder another
+  session added meanwhile stays; a once-only reminder still goes after it is shown and a sticky
+  one still counts up. The session start leaves the reminders it withheld in the file for a
+  later start; with eight or more sticky ones ahead of it a once-only reminder is not reached
+  there, and `remind --pending` shows it. `--pending` prints a letter the terminal cannot show
+  as its escape (such as `\U0001f680`). Reminders a failed print or the clip already took out cannot be brought back.
+  As it stays: the MCP tool's `recall_remind` with `pending` takes them out when it answers, as
+  before, and two sessions starting at the same moment can still show one reminder in both
+  or lose one that was added between them, until that is mended on its own. A start that is
+  stopped between its print and its mark shows those reminders once more next time.
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is
   concerned; a store in one file has no `CURRENT` and was never affected. In a split store, recall keeps

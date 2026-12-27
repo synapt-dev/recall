@@ -41,6 +41,7 @@ from synapt.recall.journal import (
 )
 from synapt.recall.knowledge import (
     KnowledgeNode,
+    SetAsideFailed,
     _knowledge_path,
     _new_id,
     append_node,
@@ -4627,10 +4628,14 @@ def consolidate(
             # same batch). Look-alikes stay; content-type-aware thresholds
             # only decide which pairs are compared.
             _jt, _ct = _get_dedup_thresholds(content_profile)
-            merged = dedup_knowledge_nodes(
-                threshold=_jt, project_dir=project_dir,
-                embedding_threshold=_ct,
-            )
+            try:
+                merged = dedup_knowledge_nodes(
+                    threshold=_jt, project_dir=project_dir,
+                    embedding_threshold=_ct,
+                )
+            except SetAsideFailed as exc:
+                logger.warning("Post-consolidation dedup NOT DONE, the store is as it was: %s", exc)
+                merged = 0
             if merged:
                 logger.info(
                     "Post-consolidation dedup merged %d duplicate(s)", merged,
@@ -4862,6 +4867,11 @@ def _sync_knowledge_to_db(project_dir: Path | None, kn_path: Path) -> None:
     own default) -- the type hint previously said ``Path``, but the function
     always worked correctly with ``None`` at runtime since it does nothing
     but forward the argument to project_index_dir; widened to match.
+
+    The lock a save takes on the file is held from the read to the end of the
+    index write. Without it a save landing in between wrote the file and the
+    index, and this then wrote over the index what it had read before it.
+    Now such a save waits, and writes both stores after this.
     """
     from synapt.recall.sharding import live_store_path
     index_dir = project_index_dir(project_dir)
@@ -4869,13 +4879,17 @@ def _sync_knowledge_to_db(project_dir: Path | None, kn_path: Path) -> None:
     if not db_path.exists():
         return
     try:
+        from synapt.recall.knowledge import _store_locked
         from synapt.recall.storage import RecallDB
-        nodes = read_nodes(kn_path)
-        if not nodes:
-            return
-        db = RecallDB(db_path)
-        db.save_knowledge_nodes([n.to_dict() for n in nodes])
-        db.close()
+        with _store_locked(kn_path) as held:
+            if held is None:
+                return
+            nodes = read_nodes(kn_path)
+            if not nodes:
+                return
+            db = RecallDB(db_path)
+            db.save_knowledge_nodes([n.to_dict() for n in nodes])
+            db.close()
     except Exception as exc:
         logger.warning("Failed to sync knowledge to DB: %s", exc)
 

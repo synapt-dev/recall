@@ -3072,7 +3072,7 @@ def recall_contradict(
     if index is None or not index._db:
         return "No index found. Run `synapt recall setup` first."
 
-    from synapt.recall.scrub import scrub_text, scrub_to_save
+    from synapt.recall.scrub import scrub_to_save
 
     (claim, new_content, reason), taken_out = scrub_to_save(claim, new_content, reason)
     taken_out = f" {taken_out}" if taken_out else ""
@@ -3258,7 +3258,7 @@ def recall_contradict(
             new_id = _contradiction_node_id(pending_row)
             try:
                 if pending_row["old_node_id"]:
-                    _apply_supersession(
+                    applied = _apply_supersession(
                         index._db,
                         old_node_id=pending_row["old_node_id"],
                         new_content=pending_row["new_content"],
@@ -3272,6 +3272,15 @@ def recall_contradict(
                         valid_until=pending_row["valid_until"],
                         new_id=new_id,
                     )
+                    if not applied:
+                        # Only ids and states: a model reads any words of the
+                        # facts as the change having been made.
+                        return (
+                            f"Nothing was changed. Contradiction #{contradiction_id} is NOT "
+                            f"confirmed and stays pending: its old fact "
+                            f"'{pending_row['old_node_id']}' is in neither knowledge.jsonl nor "
+                            "the index. Dismiss it to close it."
+                        )
                 else:
                     # Free-text claim confirmed — create a new knowledge node
                     _create_knowledge_from_claim(index._db, pending_row, new_id)
@@ -3305,8 +3314,10 @@ def recall_contradict(
             # Same status in the knowledge DB (index.db when sharded, recall.db when monolithic):
             # search and quick read it there, so a jsonl-only archive left the node still being served.
             index._db.upsert_knowledge_node({**node, "status": "archived"})
+            # No words of the fact: the person has taken them back, and this answer
+            # stands in the session transcript that recall archives and searches.
             return (
-                f"Forgotten: node '{old_node_id}' archived. Content was: {scrub_text(node['content'])[:100]}"
+                f"Forgotten: node '{old_node_id}' archived."
                 f"{_still_hidden_note(old_node_id, _knowledge_path(), 'archived')}"
             )
 
@@ -3566,11 +3577,16 @@ def _apply_supersession(
     valid_from: str | None = None,
     valid_until: str | None = None,
     new_id: str | None = None,
-) -> None:
+) -> bool:
     """Execute a confirmed supersession: mark old node, create replacement.
 
     *new_id* names the replacement for a caller that may run again (a queue
     entry confirmed twice); a write that is already done is not made twice.
+
+    The old node is taken from the index, else from knowledge.jsonl: consolidate
+    queues a contradiction against a fact in the file and copies the file into
+    the index only at its end. Returns False, having written nothing, when
+    neither store holds it.
 
     *valid_from*/*valid_until* are the queued contradiction's candidate bounds (BLOCKER 2 fix,
     Sentinel 2026-07-15) — the candidate's bound is preferred over the confirm-time ``now()``
@@ -3597,9 +3613,23 @@ def _apply_supersession(
     valid_until = _validate_iso_date(valid_until)
     now = datetime.now(timezone.utc).isoformat()
 
+    from synapt.recall.knowledge import (
+        KnowledgeNode,
+        _knowledge_path,
+        append_node,
+        read_nodes,
+    )
+
+    kn_path = _knowledge_path()
     old_node = db.get_knowledge_node(old_node_id)
+    indexed = old_node is not None
     if old_node is None:
-        return
+        # A fact in the file alone was passed over here, and the caller closed
+        # the queue entry with the approved words written nowhere.
+        in_file = next((n for n in read_nodes(kn_path) if n.id == old_node_id), None)
+        if in_file is None:
+            return False
+        old_node = in_file.to_dict()
 
     lineage_id = old_node.get("lineage_id", "") or old_node["id"]
     old_version = old_node.get("version", 1)
@@ -3618,14 +3648,6 @@ def _apply_supersession(
     # change survive dedup by construction rather than by append position: the
     # contradicted record is a strictly newer version of this node id, so no
     # ordering question arises even if the records are ever read out of order.
-    from synapt.recall.knowledge import (
-        KnowledgeNode,
-        _knowledge_path,
-        append_node,
-        read_nodes,
-    )
-
-    kn_path = _knowledge_path()
     if new_id is None and old_node.get("status", "active") == "active":
         # A correction stopped before the old fact was marked left its new fact
         # standing; the same words in the same line are that fact, not a new one.
@@ -3687,13 +3709,20 @@ def _apply_supersession(
     except sqlite3.Error as exc:
         index_error = exc
     if old_node.get("superseded_by") == new_id and index_error is None:
-        return
+        if not indexed:
+            # Stopped after the file was marked: the index gets the row it lacks.
+            try:
+                db.upsert_knowledge_node(old_node)
+            except sqlite3.Error as exc:
+                raise _IndexBehind(exc) from exc
+        return True
     _mark_superseded(
         db, old_node, successor_id=new_id, lineage_id=lineage_id, reason=reason, now=now,
         index=index_error is None,
     )
     if index_error is not None:
         raise _IndexBehind(index_error) from index_error
+    return True
 
 
 def _mark_superseded(
@@ -4534,6 +4563,46 @@ def recall_save(
             without it and the refusal names the successor node; restore
             makes the node active again under the new content.
     """
+    outcome, text = _save_knowledge(
+        content, category, confidence, tags, source_sessions, source_turns,
+        node_id, retract, restore_retracted, restore,
+    )
+    return SaveReply(text, outcome)
+
+
+# What a save did, handed to a caller as a status: a word in the reply decides nothing.
+SAVE_CREATED = "created"
+SAVE_UPDATED = "updated"
+SAVE_RESTORED = "restored"
+SAVE_RETRACTED = "retracted"
+SAVE_RETRACTED_FILE_ONLY = "retracted-file-only"
+SAVE_REFUSED = "refused"
+SAVE_FAILED = "failed"
+# The outcomes in which the fact as given is now in the store. Any other, or none, is a failure.
+SAVE_WROTE_THE_FACT = frozenset({SAVE_CREATED, SAVE_UPDATED, SAVE_RESTORED})
+
+
+class SaveReply(str):
+    """recall_save's reply, word for word, carrying what the save did as ``outcome``.
+
+    A str, so every reader of the text sees what it saw before. The memory sync calls
+    recall_save itself (one metered write per file, as before) and reads ``outcome``;
+    a plain str, from a wrapper or a stand-in, has none and counts as a failure.
+    """
+
+    outcome: str
+
+    def __new__(cls, text: str, outcome: str):
+        reply = super().__new__(cls, text)
+        reply.outcome = outcome
+        return reply
+
+
+def _save_knowledge(
+    content, category, confidence, tags, source_sessions, source_turns,
+    node_id, retract, restore_retracted, restore,
+) -> tuple[str, str]:
+    """recall_save's work: returns (outcome, the reply). Every return names one SAVE_* outcome."""
     try:
         import hashlib
         from datetime import datetime, timezone
@@ -4548,21 +4617,21 @@ def recall_save(
         from synapt.recall.storage import RecallDB
 
         if not retract and category is not None and category not in VALID_CATEGORIES:
-            return (
+            return SAVE_REFUSED, (
                 f"Error: unrecognized category {category!r}. "
                 f"Valid categories: {', '.join(sorted(VALID_CATEGORIES))}."
             )
         # A number that is no number ("nan", "inf") was clamped to 1.0 and saved as fully sure.
         if not retract and isinstance(confidence, float) and not math.isfinite(confidence):
-            return f"Error: confidence {confidence!r} is not a number from 0.0 to 1.0. Nothing was saved."
+            return SAVE_REFUSED, f"Error: confidence {confidence!r} is not a number from 0.0 to 1.0. Nothing was saved."
         # One word given where a list is asked for was split into its letters.
         for name, given in (("tags", tags), ("source_sessions", source_sessions), ("source_turns", source_turns)):
             if not retract and isinstance(given, str):
-                return f"Error: {name} must be a list of words, like [{given!r}], not one word. Nothing was saved."
+                return SAVE_REFUSED, f"Error: {name} must be a list of words, like [{given!r}], not one word. Nothing was saved."
             # An item that is no word was written, and the fact was then left out of every listing.
             for item in () if retract else given or ():
                 if item and not isinstance(item, str):
-                    return f"Error: {name} must be a list of words; {item!r} is not one. Nothing was saved."
+                    return SAVE_REFUSED, f"Error: {name} must be a list of words; {item!r} is not one. Nothing was saved."
 
         # None => resolve via SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT + inference.
         # Forwarding Path.cwd() would suppress the override, same pattern as
@@ -4573,10 +4642,10 @@ def recall_save(
             # --- Retract path ---
             if retract:
                 if not node_id:
-                    return "Error: node_id is required for retract."
+                    return SAVE_REFUSED, "Error: node_id is required for retract."
                 existing = db.get_knowledge_node(node_id)
                 if not existing:
-                    return f"Error: node {node_id} not found."
+                    return SAVE_REFUSED, f"Error: node {node_id} not found."
                 now = datetime.now(timezone.utc).isoformat()
                 # DUAL STORE. The retract branch used to write SQLite
                 # only, and `_sync_knowledge_to_db` treats knowledge.jsonl as
@@ -4605,14 +4674,14 @@ def recall_save(
                     if not in_file:
                         # A node the file lacks: nothing was written, as before.
                         raise
-                    return (
+                    return SAVE_RETRACTED_FILE_ONLY, (
                         f"Knowledge node {node_id} is retracted in knowledge.jsonl, but the "
                         f"index could not be written ({exc}), so search can still show it "
                         f"until the next sync."
                     )
                 # db.close() handled by finally below
                 _invalidate_cache()
-                return (
+                return SAVE_RETRACTED, (
                     f"Knowledge node retracted: {node_id}. Hidden from search, preserved for audit."
                     f"{_still_hidden_note(node_id, _knowledge_path(), 'retracted')}"
                 )
@@ -4624,14 +4693,14 @@ def recall_save(
             tags = clean_tags if tags else tags
             clean_content = (content or "").strip()
             if not clean_content:
-                return "Error: content is required."
+                return SAVE_REFUSED, "Error: content is required."
 
             from synapt.recall.knowledge import check_content_length
 
             try:
                 check_content_length(clean_content)
             except ValueError as exc:
-                return f"Error: {exc}"
+                return SAVE_REFUSED, f"Error: {exc}"
 
             resolved_node_id = node_id or hashlib.sha1(
                 clean_content.encode("utf-8")
@@ -4655,7 +4724,7 @@ def recall_save(
                 # another agent deliberately buried. Refuse and name the
                 # explicit restore path (no restore path existed before this
                 # parameter; the refusal is what makes the state load-bearing).
-                return (
+                return SAVE_REFUSED, (
                     f"Error: node {resolved_node_id} is retracted (hidden from "
                     "search, preserved for audit); updates are refused so a "
                     "buried fact is not revived silently. To restore it "
@@ -4672,7 +4741,7 @@ def recall_save(
                 # An update must not silently revive a node a newer fact
                 # replaced. Refuse and name the successor.
                 successor = existing.get("superseded_by") or "(none recorded)"
-                return (
+                return SAVE_REFUSED, (
                     f"Error: node {resolved_node_id} is "
                     f"{existing.get('status')}; its successor is {successor}. "
                     "Update the successor instead, or to revive this node "
@@ -4715,7 +4784,7 @@ def recall_save(
             # Before anything is written: a fact the readers would leave out is refused, not saved out of sight.
             wrong = field_the_reader_refuses(node)
             if wrong:
-                return f"Error: {wrong} holds the wrong kind of value ({getattr(node, wrong)!r}). Nothing was saved."
+                return SAVE_REFUSED, f"Error: {wrong} holds the wrong kind of value ({getattr(node, wrong)!r}). Nothing was saved."
             # COMPUTE AND PACK THE VECTOR BEFORE THE NODE IS COMMITTED.
             # The operation that FAILS is the PACK, not the embed: on a width
             # mismatch embed() SUCCEEDS and returns a vector of the wrong width,
@@ -4810,16 +4879,17 @@ def recall_save(
             existing and existing.get("status") == "retracted" and restore_retracted
         ) or bool(replaced and restore)
         action = "re-activated" if was_retracted else ("updated" if existing else "saved")
+        outcome = SAVE_RESTORED if was_retracted else (SAVE_UPDATED if existing else SAVE_CREATED)
         emb_status = "embedded for vector search" if embedded else "saved without embeddings"
         version_tag = f", v{node.version}" if node.version > 1 else ""
-        return (
+        return outcome, (
             f"Knowledge node {action}: {node.id} ({node.category}, "
             f"confidence={node.confidence:.2f}{version_tag}). {emb_status}."
             + (f" {taken_out}" if taken_out else "")
             + (f" {conflict_note}" if conflict_note else "")
         )
     except Exception as exc:
-        return f"Knowledge save failed: {exc}"
+        return SAVE_FAILED, f"Knowledge save failed: {exc}"
 
 
 def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
@@ -4938,8 +5008,9 @@ def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
                     node_id=stable_id,
                 )
 
-                # A refusal can end "Nothing was saved": it is an error before any word is looked for.
-                if not result.startswith("Error") and "saved" in result.lower():
+                # The save's outcome decides, never a word: a failure's text can hold "saved" (a path),
+                # and an update that got its vector says "updated" and no "saved".
+                if getattr(result, "outcome", None) in SAVE_WROTE_THE_FACT:
                     synced += 1
                 else:
                     failures.append(f"{md_file}: {result.strip().splitlines()[0] if result.strip() else 'recall_save returned nothing'}")

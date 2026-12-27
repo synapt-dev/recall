@@ -1922,24 +1922,33 @@ def _archive_and_build_locked(
     # Compact + dedup knowledge nodes
     try:
         from synapt.recall.knowledge import (
-            dedup_knowledge_nodes, compact_knowledge, _knowledge_path,
-            format_dedup_pairs, hidden_by_merge,
+            SetAsideFailed, dedup_knowledge_nodes, compact_knowledge, _knowledge_path,
+            format_dedup_pairs, hidden_by_merge, set_aside_note,
         )
         # Always compact first — removes same-ID duplicates from append-only JSONL
         kn_path = _knowledge_path(project_dir)
-        if kn_path.exists():
-            with phase("knowledge: compact"):
-                compacted = compact_knowledge(kn_path)
-            if compacted:
-                print(f"  Knowledge compact: removed {compacted} stale version(s)")
-        # Then merge semantically similar nodes (different IDs, same content)
+        set_aside: list = []
         merged_pairs: list = []
         lookalikes: list = []
-        with phase("knowledge: dedup"):
-            merged = dedup_knowledge_nodes(
-                threshold=0.7, project_dir=project_dir,
-                merged_pairs=merged_pairs, lookalikes=lookalikes,
-            )
+        try:
+            if kn_path.exists():
+                with phase("knowledge: compact"):
+                    compacted = compact_knowledge(kn_path, set_aside)
+                if compacted and set_aside:
+                    print(f"  Knowledge compact: removed {compacted} line(s); among them earlier facts, set aside below")
+                elif compacted:
+                    print(f"  Knowledge compact: removed {compacted} stale version(s)")
+            # Then merge semantically similar nodes (different IDs, same content)
+            with phase("knowledge: dedup"):
+                merged = dedup_knowledge_nodes(
+                    threshold=0.7, project_dir=project_dir,
+                    merged_pairs=merged_pairs, lookalikes=lookalikes, set_aside=set_aside,
+                )
+        except SetAsideFailed as exc:
+            print(f"  Knowledge compact: NOT DONE, your saved facts are as they were: {exc}")
+            merged = 0
+        if set_aside:
+            print(f"  {set_aside_note(set_aside, kn_path)}")
         if merged or lookalikes:
             _print_facts_on_any_terminal()
         if merged:
@@ -2906,19 +2915,107 @@ def _onnx_model_available(model_name: str) -> bool:
         return False
 
 
+def _set_aside_part() -> None:
+    """The part of ``recall hidden`` for facts a rewrite of the store set aside: ids and counts, never their words."""
+    from synapt.recall.knowledge import set_aside_facts
+
+    entries = set_aside_facts()
+    offered = [e for e in entries if e["status"] == "active"]
+    print("Set aside by a build, because a later fact took the id:")
+    if not offered:
+        print("  none to bring back.")
+    for e in offered:
+        made = e.get("created_at") if isinstance(e.get("created_at"), str) else ""
+        made = f"  made {made[:10]}" if re.fullmatch(r"\d{4}-\d\d-\d\d", made[:10]) else ""
+        print(f"  {e['new_id']}{made}  {len(e['text'])} chars  (its id {e['id']} now holds another fact)")
+    if len(entries) > len(offered):
+        print(f"  {len(entries) - len(offered)} more kept with the status they had (retracted, forgotten or replaced); "
+              "not offered back.")
+    if offered:
+        print("  Read one: synapt recall hidden --show <id>. Bring one back: synapt recall hidden --restore <id>. "
+              "Let one go: synapt recall hidden --drop <id>")
+        print("  One of these can be an older version of a fact you changed, if it was changed before recall kept "
+              "the date a fact was made. Read it with --show; if it is, drop it, or leave it.")
+
+
+def _show_set_aside(new_id: str) -> bool:
+    """--show for a fact a rewrite set aside: its words, dates and status; nothing changes. False when no entry has
+    exactly that id."""
+    from synapt.recall.knowledge import set_aside_facts
+
+    entry = next((e for e in set_aside_facts() if e["new_id"] == new_id), None)
+    if entry is None:
+        return False
+    dates = []
+    for name, said in (("created_at", "made"), ("set_aside_at", "set aside")):
+        value = entry.get(name)
+        if isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\d", value[:10]):
+            dates.append(f"{said} {value[:10]}")
+    _print_facts_on_any_terminal()
+    print(f"{new_id}  status {entry['status']}  {'  '.join(dates) or 'no date kept'}  (its id was {entry['id']})")
+    print(entry["text"])
+    tags = [t for t in entry.get("tags") or () if isinstance(t, str)] if isinstance(entry.get("tags"), list) else []
+    if tags:
+        from synapt.recall.scrub import scrub_text
+
+        print(f"tags: {', '.join(scrub_text(t) for t in tags)}")
+    print("Nothing was changed: the fact is still set aside.")
+    return True
+
+
+def _restore_set_aside(new_id: str) -> bool:
+    """--restore for a fact a rewrite set aside. False when no set-aside fact has that id; exits on a refusal."""
+    from synapt.recall.knowledge import restore_set_aside
+
+    done, entry = restore_set_aside(new_id)
+    if done == "unknown":
+        return False
+    if done == "refused":
+        print(f"Not brought back: {new_id} was set aside with the status {entry['status']}, not as an active fact. "
+              f"Drop it with: synapt recall hidden --drop {new_id}", file=sys.stderr)
+        sys.exit(5)
+    if done == "taken":
+        print(f"Not brought back: another fact now holds the id {new_id}. The set-aside fact is kept.", file=sys.stderr)
+        sys.exit(5)
+    _print_facts_on_any_terminal()
+    if done == "already":
+        print(f"Already back as {new_id}: {entry['text']}")
+    else:
+        print(f"Brought back {new_id}; search shows it again: {entry['text']}")
+    return True
+
+
 def cmd_hidden(args: argparse.Namespace) -> None:
-    """List facts an older dedup hid although their words differ, or bring ONE back.
+    """List facts an older dedup hid although their words differ, and facts a rewrite set aside; or bring ONE back.
 
-    Exit 0: listed, or the fact is back. 4: --restore named an id that is not in the list.
+    Exit 0: listed, shown, or the fact is back, or dropped. 4: --show, --restore or --drop named an id that is not in
+    the list. 5: --restore named a set-aside fact that was not active, or whose id another fact holds now.
+    --drop removes the last saved copy of the fact; the session transcript it came from may still hold its words.
     """
-    from synapt.recall.knowledge import hidden_by_merge, restore_hidden
+    from synapt.recall.knowledge import drop_set_aside, hidden_by_merge, restore_hidden
 
+    if args.show:
+        if not _show_set_aside(args.show):
+            print(f"Not in the list of facts set aside: {args.show}; give the whole id the list shows",
+                  file=sys.stderr)
+            sys.exit(4)
+        return
+    if args.drop:
+        if not drop_set_aside(args.drop):
+            print(f"Not in the list of facts set aside: {args.drop}; nothing was changed", file=sys.stderr)
+            sys.exit(4)
+        print(f"Dropped {args.drop}: the last saved copy of this fact is gone from this store. The session "
+              "transcript it came from may still be in the store and hold its words.")
+        return
+    if args.restore and _restore_set_aside(args.restore):
+        return
     if args.restore:
         if not restore_hidden(args.restore):
             print(f"Not in the list of hidden facts: {args.restore}", file=sys.stderr)
             sys.exit(4)
         print(f"Brought back {args.restore}; search shows it again.")
         return
+    _set_aside_part()
     hidden = hidden_by_merge()
     _print_facts_on_any_terminal()
     if not hidden:
@@ -2970,6 +3067,10 @@ def cmd_redact(args: argparse.Namespace) -> None:
         f"in the index tables: {res.db_left}, in knowledge_fts: {res.fts_left}, in the masked backup "
         f"({res.backup_dir}): {res.backup_left}"
     )
+    if res.set_aside_file is not None:
+        print(f"redact: left in the facts a build set aside ({res.set_aside_file}): {res.set_aside_left}")
+    for old, new in res.set_aside_renamed:
+        print(f"redact: the set-aside fact {old} is now {new}; use that id with 'synapt recall hidden'")
     print(
         f"redact: NOT touched by this command: transcript chunks still holding the value: {res.chunks_left} "
         "(-1 = not measured); other stores and their backups were not opened."
@@ -4179,7 +4280,8 @@ def cmd_remind(args: argparse.Namespace) -> None:
         add_reminder,
         clear_and_say,
         read_reminders,
-        pop_pending,
+        get_pending,
+        mark_written,
         format_for_session_start,
         said_for_failure,
         unread_sentence,
@@ -4187,13 +4289,19 @@ def cmd_remind(args: argparse.Namespace) -> None:
 
     if args.pending:
         try:
-            pending = pop_pending()  # Single load-save cycle
+            pending = get_pending()
         except (RemindersUnreadable, OSError) as exc:
             print(f"Reminders: {said_for_failure(exc)}")  # one line, exit 0: a hook runs this
             return
         if not pending:
             return  # Silent — no reminders (hook context)
-        print(format_for_session_start(pending))
+        _print_facts_on_any_terminal()
+        text = format_for_session_start(pending)
+        print(text, flush=True)
+        try:  # only what was written out is shown; a print that failed took nothing out
+            mark_written(pending, text)
+        except (RemindersUnreadable, OSError) as exc:
+            print(f"Reminders: {said_for_failure(exc)}", file=sys.stderr)
         return
 
     if args.list:
@@ -4773,6 +4881,7 @@ def generate_startup_context(
     *,
     include_continuity: bool = True,
     current_session_id: str | None = None,
+    reminders_to_mark: list | None = None,
 ) -> list[str]:
     """Generate startup context lines for any tool (Claude, Codex, etc.).
 
@@ -4790,6 +4899,9 @@ def generate_startup_context(
     and cmd_startup (Codex / tool-agnostic startup). Side effects like
     background indexing, archiving, and enrichment are NOT included here;
     those belong in cmd_hook which runs inside Claude's hook lifecycle.
+
+    With *reminders_to_mark* the pending reminders are read, not taken out: they are put in that list, for the
+    caller to mark with reminders.mark_written once its text is written out. Without it they are taken out here.
     """
     continuity_lines: list[str] = []
     lines: list[str] = []
@@ -5034,10 +5146,14 @@ def generate_startup_context(
     # 7. Pending reminders
     try:
         from synapt.recall.reminders import (
-            RemindersUnreadable, pop_pending, said_for_failure, format_for_session_start as fmt_reminders,
+            RemindersUnreadable, get_pending, pop_pending, said_for_failure, format_for_session_start as fmt_reminders,
         )
         try:
-            pending = pop_pending()
+            if reminders_to_mark is None:
+                pending = pop_pending()
+            else:
+                pending = get_pending()
+                reminders_to_mark.extend(pending)
         except (RemindersUnreadable, OSError) as exc:
             pending = []
             lines.append(f"Reminders: {said_for_failure(exc)}")
@@ -5249,7 +5365,9 @@ def cmd_startup(args: argparse.Namespace) -> None:
         or os.environ.get("SYNAPT_SESSION_ID")
         or None
     )
-    context_lines = generate_startup_context(project, current_session_id=current_session_id)
+    reminders: list = []
+    context_lines = generate_startup_context(project, current_session_id=current_session_id,
+                                             reminders_to_mark=reminders)
 
     if not context_lines:
         if getattr(args, "json", False):
@@ -5258,7 +5376,8 @@ def cmd_startup(args: argparse.Namespace) -> None:
 
     if getattr(args, "json", False):
         import json
-        print(json.dumps({"context": "\n".join(context_lines)}, indent=2))
+        written = "\n".join(context_lines)  # looked through for the reminders before JSON escapes their letters
+        print(json.dumps({"context": written}, indent=2), flush=True)
     elif getattr(args, "compact", False):
         # The compact form is embedded directly into a runtime prompt. Give it
         # the same source-aware byte budget as SessionStart before flattening;
@@ -5282,10 +5401,17 @@ def cmd_startup(args: argparse.Namespace) -> None:
                 .rstrip()
                 + suffix
             )
-        print(compact)
+        written = compact
+        print(written, flush=True)
     else:
-        for line in context_lines:
-            print(line)
+        written = "\n".join(context_lines)
+        print(written, flush=True)
+    # As the hook: only a reminder in what was written out is shown.
+    try:
+        from synapt.recall.reminders import mark_written
+        mark_written(reminders, written)
+    except Exception:
+        pass
 
 
 def cmd_grep_intercept(args: argparse.Namespace) -> None:
@@ -5495,11 +5621,13 @@ def cmd_hook(args: argparse.Namespace) -> None:
 
         # 3. Surface startup context from EXISTING state (shared with
         #    cmd_startup for Codex parity) ...
+        reminders: list = []
         with run.phase("context"):
             lines = generate_startup_context(
                 project,
                 include_continuity=include_continuity,
                 current_session_id=str(payload.get("session_id") or "") or None,
+                reminders_to_mark=reminders,
             )
 
         # 4. ... rendered inside the byte budget, head line first, full text
@@ -5508,6 +5636,13 @@ def cmd_hook(args: argparse.Namespace) -> None:
             text = render_wake(lines, source=source, run=run,
                                warning=warning, banners=banners)
         sys.stdout.write(text)
+        sys.stdout.flush()
+        # Only a reminder in the text written out is shown: one the clip withheld stays for the next session.
+        try:
+            from synapt.recall.reminders import mark_written
+            mark_written(reminders, text)
+        except Exception:
+            pass
 
         # 5. Dev-loop activation prompt — deterministic hook replaces
         #    unreliable skill auto-activation (~20%). The agent reads this
@@ -6901,12 +7036,23 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
         "hidden",
         help="List saved facts an earlier build hid although their words differ",
         description="List the saved facts an earlier build hid because another fact looked like them, although "
-                    "their words differ. Each is shown with its id and the fact that hid it. Nothing is changed "
-                    "unless you give --restore.",
+                    "their words differ. Each is shown with its id and the fact that hid it. Then list, by id "
+                    "only, the facts a build set aside because a later fact took their id; --show prints the "
+                    "words of one. Nothing is changed unless you give --restore or --drop.",
     )
-    hidden_parser.add_argument(
+    hidden_what = hidden_parser.add_mutually_exclusive_group()
+    hidden_what.add_argument(
+        "--show", metavar="ID", default=None,
+        help="Print the words, dates and status of the one set-aside fact with this full id; nothing changes",
+    )
+    hidden_what.add_argument(
         "--restore", metavar="ID", default=None,
         help="Bring back the one listed fact with this id; nothing else changes",
+    )
+    hidden_what.add_argument(
+        "--drop", metavar="ID", default=None,
+        help="Remove the last saved copy of the one set-aside fact with this full id; nothing else changes. The "
+             "session transcript it came from may still hold its words",
     )
 
     # Sessions
