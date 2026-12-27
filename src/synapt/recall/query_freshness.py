@@ -45,6 +45,8 @@ class QueryFreshnessPolicy:
     step_bytes: int = 4 * 1024 * 1024
     byte_cap: int = 32 * 1024 * 1024
     wall_seconds: float = 5.0
+    # How long an indexed prefix is proven again while a caller waits; see _prove_prefix.
+    prefix_wait_seconds: float = 0.25
 
     def __post_init__(self) -> None:
         if self.age_threshold_seconds < 0 or self.byte_trigger < 0:
@@ -153,6 +155,63 @@ def _prefix_digest(path: Path, end: int):  # noqa: ANN201
             digest.update(block)
             remaining -= len(block)
     return digest
+
+
+# While somebody waits for a search, the refresh proves an indexed prefix again for a short time only
+# (QueryFreshnessPolicy.prefix_wait_seconds). The hash goes on in the background, and a later search finds
+# it proven while the file is the same one.
+_PREFIX_MARK_BYTES = 64 * 1024
+_PROOFS: dict = {}
+
+
+def _prefix_mark(path: Path, end: int) -> bytes:
+    """The bytes just before *end*: a proof taken earlier stands only while these are the same."""
+    with path.open("rb") as stream:
+        stream.seek(max(0, end - _PREFIX_MARK_BYTES))
+        return stream.read(end - max(0, end - _PREFIX_MARK_BYTES))
+
+
+class _PrefixProof:
+    def __init__(self, path: Path, end: int, claimed_hash: str) -> None:
+        import threading
+
+        self.done = threading.Event()
+        self.digest = None
+        self.mark = b""
+        threading.Thread(target=self._run, args=(path, end, claimed_hash), daemon=True).start()
+
+    def _run(self, path: Path, end: int, claimed_hash: str) -> None:
+        try:
+            mark = _prefix_mark(path, end)
+            digest = _prefix_digest(path, end)
+            if digest.hexdigest() == claimed_hash and _prefix_mark(path, end) == mark:
+                self.digest, self.mark = digest, mark
+        except OSError:
+            pass
+        finally:
+            self.done.set()
+
+
+def _prove_prefix(path: Path, stat, end: int, claimed_hash: str, wait: float):  # noqa: ANN001, ANN201
+    """The digest of the first *end* bytes when they hash to *claimed_hash*, False when they do not, None when
+    the proof did not finish within *wait* seconds (it goes on, for the next call).
+
+    A proof is kept per file, device, inode, offset and hash, and stands only while the file is not shorter
+    than when it was asked and the bytes just before *end* are unchanged; else it is made again.
+    """
+    ident = (str(path), getattr(stat, "st_dev", 0), getattr(stat, "st_ino", 0), end, claimed_hash)
+    held = _PROOFS.get(ident[0])
+    if held is not None and (held[0] != ident or stat.st_size < held[1]
+                             or (held[2].done.is_set() and held[2].digest is not None
+                                 and _prefix_mark(path, end) != held[2].mark)):
+        held = None
+    if held is None:
+        held = (ident, stat.st_size, _PrefixProof(path, end, claimed_hash))
+        _PROOFS[ident[0]] = held
+    proof = held[2]
+    if not proof.done.wait(wait):
+        return None
+    return proof.digest.copy() if proof.digest is not None else False
 
 
 def _replace_with_nothing(
@@ -483,8 +542,23 @@ def refresh_current_session(
                 == source_stat.st_mtime_ns
             )
             if cursor_proven and not stat_matches_cursor:
-                prefix_digest = _prefix_digest(source.path, claimed_offset)
-                cursor_proven = prefix_digest.hexdigest() == claimed_hash
+                # Somebody waits: the indexed prefix is proven again for a short time only, the rest after.
+                proof = _prove_prefix(source.path, source_stat, claimed_offset, claimed_hash, policy.prefix_wait_seconds)
+                if proof is None:
+                    return QueryFreshnessResult(
+                        state=QueryFreshnessState.PARTIAL,
+                        session_id=source.session_id,
+                        source_path=source.path,
+                        source_key=key,
+                        observed_complete_offset=claimed_offset,
+                        live_bytes=live_size,
+                        remaining_bytes=live_size - claimed_offset,
+                        cut_short=True,
+                        wall_seconds=time.monotonic() - started,
+                        reason="prefix_proof_pending",
+                    )
+                prefix_digest = proof or None
+                cursor_proven = proof is not False
         starting_extent = cursor if cursor_proven else {}
         observed = int(starting_extent.get("observed_complete_offset", 0))
         rewind = int(starting_extent.get("rewind_offset", 0))
