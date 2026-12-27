@@ -345,21 +345,33 @@ def test_R8_the_record_sits_beside_the_deferral_row_and_not_in_the_ambient_file(
     assert not precompact_env.ambient.exists(), "the record went to the ambient file instead of the project's store"
 
 
-def test_R9_a_run_with_nothing_to_rebuild_leaves_no_row_and_adds_no_resolver_call(precompact_env, monkeypatch):
-    """Before the record existed this branch touched the store resolver exactly once: the hook's own opt-out check
-    (the no-auto-capture file) asks for the project's data directory on every event, so that call is the baseline and
-    cannot be removed. The record must add none to it: no row, and no second call, so the resolver's own named
-    refusals cannot be reached a second time from a directory the hook has nothing to do in."""
+def test_R9_a_run_with_nothing_to_rebuild_leaves_a_row_that_says_so(precompact_env, monkeypatch, capsys):
+    """A precompact with nothing to rebuild used to leave no row at all, so a hook that found no transcripts (a
+    session that had run `cd sub`, say) could not be told from one that never ran. It now leaves one row saying
+    why, in the project's store, and a line on stderr."""
     monkeypatch.setattr(cli, "project_transcript_dirs", lambda project: [])
-    calls = []
-
-    def _counted(*a, **k):
-        calls.append(1)
-        return precompact_env.log.parent
-
-    monkeypatch.setattr(cli, "project_data_dir", _counted)
     cli.cmd_hook(_args())
 
-    assert len(calls) == 1, "%d resolver calls; the opt-out check makes one and the record must add none" % len(calls)
-    assert not precompact_env.log.exists() and not precompact_env.ambient.exists()
+    rows = _precompact_rows(precompact_env.log)
+    assert [r["status"] for r in rows] == ["started", "completed"]
+    assert rows[-1]["skipped"] == "no_transcripts"
+    assert not precompact_env.ambient.exists()
     assert precompact_env.built == [] and precompact_env.journaled == []
+    assert "no transcripts" in capsys.readouterr().err
+
+
+def test_R9b_a_store_that_refuses_the_row_does_not_fail_the_hook(precompact_env, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "project_transcript_dirs", lambda project: [])
+    real = cli.project_data_dir
+    calls = []
+
+    def _refuses_second(*a, **k):
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("store refused for the test")
+        return real(*a, **k)
+
+    monkeypatch.setattr(cli, "project_data_dir", _refuses_second)
+    cli.cmd_hook(_args())
+    err = capsys.readouterr().err
+    assert "no transcripts" in err and "store refused for the test" in err
