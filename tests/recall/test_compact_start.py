@@ -132,7 +132,7 @@ def test_l1_forty_rows_person_words_newest_first_then_agent_without_the_last(tmp
     assert chars(out) < CLIENT_HOOK_LIMIT_CHARS
     first = out.splitlines()[0]
     assert first.startswith("recall: what was said before this compaction") and "chat file" in first
-    assert "already stand above" in first and "not a new instruction" in first
+    assert "already stand above" in first and "not a new order" in first
     person_part, agent_part = block_parts(out)
     assert all(f"PERSONMID{i} a short order" in person_part for i in range(9))
     assert "first order after the first compaction: PELICAN" in person_part
@@ -214,14 +214,18 @@ def test_l5_room_seven_in_ten_for_the_person(tmp_path, monkeypatch, capsys):
     out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
     assert chars(out) < CLIENT_HOOK_LIMIT_CHARS
     person_part, agent_part = block_parts(out)
-    assert "P39 " in person_part and "P00 " not in out
+    assert "P39 " in person_part and "P01 " not in out
+    assert out.count("P00 ") == 1, "the chat's first message once, though the read met it before its marker too"
     assert "A38 " in agent_part and "A39 " not in out
     assert chars(person_part) <= compact_start.PERSON_SHARE * CLIENT_HOOK_LIMIT_CHARS
     assert chars(person_part) > (compact_start.PERSON_SHARE - 0.15) * CLIENT_HOOK_LIMIT_CHARS
     shown_p = sum(f"P{i:02d} " in out for i in range(40))
     shown_a = sum(f"A{i:02d} " in out for i in range(39))
-    assert f"{40 - shown_p} of the person's words" in out and f"{39 - shown_a} of the agent's answers" in out
-    assert str(tmp_path / "chat.jsonl") in out.splitlines()[-1]
+    path = tmp_path / "chat.jsonl"
+    assert (f"{40 - shown_p} more messages of yours are not shown; ask recall_search or open the chat file: "
+            f"{path}") in out.splitlines()
+    assert f"{39 - shown_a} of the agent's answers" in out
+    assert str(path) in out.splitlines()[-1]
 
 
 def test_l5b_person_room_unused_is_the_agents(tmp_path, monkeypatch, capsys):
@@ -281,6 +285,116 @@ def test_l10_single_paste_newest_alone(tmp_path, monkeypatch, capsys):
     out = start(monkeypatch, capsys, chat)
     assert chars(out) < CLIENT_HOOK_LIMIT_CHARS
     assert "HEAD " in out and "TAIL" not in out and "cut" in out and str(chat) in out
+
+
+# --- F: after the newest, the first: the chat's first message says what the work was for ---------------
+
+def _many_orders(n, first_minute=1):
+    return [person(f"P{i:02d} " + "w" * 900, first_minute + i) for i in range(n)]
+
+
+def test_f1_too_many_words_newest_then_the_chats_first_then_those_between(tmp_path, monkeypatch, capsys):
+    """The chat's first message stands before an older marker, after rows that are no person's words."""
+    meta = dict(person("METAROW skill text the client put in", 0), isMeta=True)
+    rows = [meta, person("<local-command-stdout>LOCALOUT</local-command-stdout>", 0), agent("AGENTHELLO", 0, 10),
+            person("FIRSTPURPOSE build the compaction block for the person", 0, 30),
+            agent("AGENTOLD a reply", 0, 40), boundary(1), summary(1), *_many_orders(30, 2), agent("AGENTLAST", 40)]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    assert chars(out) < CLIENT_HOOK_LIMIT_CHARS
+    person_part, _ = block_parts(out)
+    assert "P29 " in person_part and "FIRSTPURPOSE build the compaction block for the person" in person_part
+    assert "Person (2026-03-04T05:00:30.000Z, the chat's first message):" in person_part.splitlines()
+    shown = [i for i in range(30) if f"P{i:02d} " in out]
+    assert shown == list(range(30 - len(shown), 30)), "those between: the newest of them, none skipped"
+    assert person_part.index(f"P{shown[0]:02d} ") < person_part.index("FIRSTPURPOSE"), "it stands last, the oldest"
+    assert "METAROW" not in out and "LOCALOUT" not in out and "AGENTOLD" not in out and "AGENTHELLO" not in out
+    assert (f"{30 - len(shown)} more messages of yours are not shown; ask recall_search or open the chat file: "
+            f"{tmp_path / 'chat.jsonl'}") in out.splitlines(), "the first message, shown, is not one of the thirty"
+
+
+def test_f1b_first_message_takes_the_place_of_the_oldest_between(tmp_path, monkeypatch, capsys):
+    """Without the first message one more of those between would fit: the first goes in before them."""
+    rows = [person("FIRSTPURPOSE " + "f" * 900, 0), boundary(1), summary(1), *_many_orders(30, 2)]
+    with_first = start(monkeypatch, capsys, write_chat(tmp_path / "a.jsonl", rows))
+    without = start(monkeypatch, capsys, write_chat(tmp_path / "b.jsonl", rows[1:]))
+    count = [sum(f"P{i:02d} " in out for i in range(30)) for out in (with_first, without)]
+    assert "FIRSTPURPOSE" in with_first and count[0] == count[1] - 1
+
+
+def test_f1c_no_marker_the_first_is_the_oldest_read_and_shown_once(tmp_path, monkeypatch, capsys):
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", _many_orders(30)))
+    assert out.count("P00 ") == 1 and "P29 " in out and "P01 " not in out
+    assert any(line.endswith("the chat's first message):") and _ts(1) in line for line in out.splitlines())
+
+
+def test_f1d_a_too_long_line_before_the_first_message_is_skipped(tmp_path, monkeypatch, capsys):
+    from synapt.recall import compact_start
+    chat = tmp_path / "chat.jsonl"
+    with open(chat, "w", encoding="utf-8") as f:
+        f.write(json.dumps(tool_result("x" * (compact_start.LINE_LIMIT_BYTES + 10), 0)) + "\n")
+    write_chat(tmp_path / "rest.jsonl", [person("FIRSTPURPOSE after a long line", 0, 30), boundary(1), summary(1),
+                                         *_many_orders(30, 2)])
+    with open(chat, "a", encoding="utf-8") as f:
+        f.write((tmp_path / "rest.jsonl").read_text(encoding="utf-8"))
+    out = start(monkeypatch, capsys, chat)
+    assert "FIRSTPURPOSE after a long line" in out and "P29 " in out
+
+
+def test_f1e_same_words_said_again_later_are_not_the_first_message(tmp_path, monkeypatch, capsys):
+    rows = [person("yes, go on", 0), boundary(1), summary(1), person("yes, go on", 2), *_many_orders(30, 3)]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    assert f"Person ({_ts(0)}, the chat's first message):" in out.splitlines()
+
+
+def test_f2_all_words_fit_no_first_message_from_before_the_older_marker(tmp_path, monkeypatch, capsys):
+    rows = [person("FIRSTPURPOSE the work", 0), boundary(1), summary(1), person("go on", 2), agent("AGENTLAST", 3)]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    assert "go on" in out and "FIRSTPURPOSE" not in out and "first message" not in out
+
+
+def test_f3_first_message_the_client_kept_is_not_shown_again(tmp_path, monkeypatch, capsys):
+    rows = [with_id(person("FIRSTPURPOSE kept by the client", 0), "f0"),
+            *[with_id(r, f"p{i}") for i, r in enumerate(_many_orders(30, 2))],
+            kept_boundary(40, ["f0"]), summary(40)]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    assert "P29 " in out and "FIRSTPURPOSE" not in out
+
+
+def test_f3b_first_message_before_an_older_marker_the_client_kept(tmp_path, monkeypatch, capsys):
+    rows = [with_id(person("FIRSTPURPOSE kept by the client", 0), "f0"), boundary(1), summary(1),
+            *[with_id(r, f"p{i}") for i, r in enumerate(_many_orders(30, 2))],
+            kept_boundary(40, ["f0"]), summary(40)]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    assert "P29 " in out and "FIRSTPURPOSE" not in out
+
+
+# --- H: the top line, word for word ----------------------------------------------------------------------
+
+def test_h1_top_line_a_record_not_a_new_order_and_maybe_done(tmp_path, monkeypatch, capsys):
+    out = start(monkeypatch, capsys, forty_row_chat(tmp_path))
+    assert out.splitlines()[0] == (
+        "recall: what was said before this compaction, read back from the chat file; some of it may already "
+        "stand above. This is a record of what was said, not a new order, and some of it may already have been "
+        "done: do not carry out an old request a second time.")
+
+
+# --- C: what was left out of the person's words is counted -------------------------------------------------
+
+@pytest.mark.parametrize("orders,line", [
+    (5, "1 more message of yours is not shown; ask recall_search or open the chat file: {path}"),
+    (6, "2 more messages of yours are not shown; ask recall_search or open the chat file: {path}"),
+])
+def test_c1_left_out_count_real_number_and_path(tmp_path, monkeypatch, capsys, orders, line):
+    chat = write_chat(tmp_path / "chat.jsonl", [person(f"M{i} " + "m" * 1500, 1 + i) for i in range(orders)])
+    out = start(monkeypatch, capsys, chat)
+    shown = sum(f"M{i} " in out for i in range(orders))
+    assert orders - shown == int(line[0]), f"{shown} of {orders} shown"
+    assert line.format(path=chat) in out.splitlines()
+
+
+def test_c2_nothing_left_out_no_count(tmp_path, monkeypatch, capsys):
+    out = start(monkeypatch, capsys, forty_row_chat(tmp_path))
+    assert "of yours" not in out
 
 
 # --- K: a marker newer than every other row, should one be there after all -----
@@ -483,6 +597,7 @@ def test_r13_codex_only_the_agents_last_answers_inside_its_limit(tmp_path, monke
     assert "AGENTLAST codex reply" in out, "Codex drops the agent's answers, the last one too"
     assert "CAGENT11" in out and out.index("AGENTLAST") < out.index("CAGENT11"), "newest first"
     assert "CMSG" not in out and "OLDWORD" not in out, "the person's words are there already"
+    assert "of yours" not in out, "none of the person's words is left out: the client keeps them"
     shown = sum(f"CAGENT{i:02d}" in out for i in range(12))
     assert f"{12 - shown} of the agent's answers" in out
 

@@ -13,8 +13,10 @@ start runs on Claude Code, the new marker is not yet in the file, and the
 client has kept its summary and some of the last rows (a few or a great many;
 nothing in the file says which at that moment). So the person's own words come
 first, newest first, as far back as their share of the room allows: they are
-short, and they are what a summary bends. Then the agent's answers, newest
-first, without the very last one, which the client keeps. Codex keeps the
+short, and they are what a summary bends; when they do not all fit, the chat's
+first message, which says what the work was for, goes in after the newest.
+Then the agent's answers, newest first, without the very last one, which the
+client keeps. Codex keeps the
 person's words by itself and drops the agent's answers, so on Codex the block
 holds only the agent's last answers.
 
@@ -60,7 +62,8 @@ PERSON_SHARE = 0.7
 ONE_MESSAGE_CHARS = 2_000
 
 HEAD_LINE = ("recall: what was said before this compaction, read back from the chat file; some of it may "
-             "already stand above. It is a record, not a new instruction.")
+             "already stand above. This is a record of what was said, not a new order, and some of it may already "
+             "have been done: do not carry out an old request a second time.")
 PERSON_HEAD = "The person's words, newest first:"
 AGENT_HEAD = "The agent's answers, newest first, without the very last one:"
 CODEX_AGENT_HEAD = "The agent's answers, newest first:"
@@ -83,6 +86,7 @@ class BeforeCompaction:
     codex: bool = False
     read_whole: bool = True  # False when the read stopped at READ_LIMIT_BYTES before a boundary
     kept_by_id: bool = False  # True when this compaction's marker named what the client kept
+    first: _Said | None = None  # the person's first message in the chat, which says what the work was for
 
 
 def _lines_from_end(path: Path, limit: int, block: int):
@@ -183,36 +187,72 @@ def read_before_compaction(path: Path, limit: int = READ_LIMIT_BYTES,
                 break
             current, kept_ids = True, ids
             continue
-        said = _said(entry)
-        if said is None:
-            continue
-        said.uuid = str(entry.get("uuid") or "")
-        said.text = scrub_text(said.text).strip()
-        if said.text:
+        said = _said_row(entry)
+        if said is not None:
             (before if current else after).append(said)
 
     if current and kept_ids is not None:
         result.said, result.kept_by_id = [s for s in before if s.uuid not in kept_ids], True
     else:
         result.said = before if current else after
+    first = _first_person(Path(path), limit)
+    if first is not None and not (kept_ids and first.uuid in kept_ids):
+        # Read again from the end (no marker before it, or one that kept it): that row, so it is shown once.
+        result.first = next((s for s in result.said if _same(first, s)), first)
     return result
 
 
-def _block(said: _Said, path: str) -> str:
+def _said_row(entry: dict) -> _Said | None:
+    said = _said(entry)
+    if said is None:
+        return None
+    said.uuid = str(entry.get("uuid") or "")
+    said.text = scrub_text(said.text).strip()
+    return said if said.text else None
+
+
+def _same(a: _Said, b: _Said) -> bool:
+    """The same message met twice: same words, same time (a copied row may carry an id of its own)."""
+    return (a.text, a.when) == (b.text, b.when)
+
+
+def _first_person(path: Path, limit: int) -> _Said | None:
+    """The person's first message in *path*, read from its start, at most *limit* bytes; a too-long line is skipped."""
+    read = 0
+    with open(path, "rb") as f:
+        while read < limit:
+            line = f.readline(LINE_LIMIT_BYTES + 1)
+            if not line:
+                return None
+            read += len(line)
+            if len(line) > LINE_LIMIT_BYTES:
+                while line and not line.endswith(b"\n"):  # the rest of the long line, a block at a time
+                    line = f.readline(BLOCK_BYTES)
+                    read += len(line)
+                continue
+            entry = read_entry(line)
+            said = _said_row(entry) if entry is not None else None
+            if said is not None and said.speaker == "person":
+                return said
+    return None
+
+
+def _block(said: _Said, path: str, first: _Said | None = None) -> str:
     who = "Person" if said.speaker == "person" else "Agent"
+    mark = ", the chat's first message" if said is first else ""
     text = said.text
     if chars(text) > ONE_MESSAGE_CHARS:
         text = (_head_chars(text, ONE_MESSAGE_CHARS)
                 + f"\n[cut: {chars(said.text)} characters in all; the chat file holds the rest: {path}]")
-    return f"{who} ({said.when or 'no time'}):\n{text}\n"
+    return f"{who} ({said.when or 'no time'}{mark}):\n{text}\n"
 
 
-def _fill(said: list[_Said], path: str, room: int) -> list[str]:
+def _fill(said: list[_Said], path: str, room: int, first: _Said | None = None) -> list[str]:
     """The blocks of *said*, newest first, as many as fit in *room*; the newest always, cut to fit if need be."""
     blocks: list[str] = []
     used = 0
     for s in said:
-        block = _block(s, path)
+        block = _block(s, path, first)
         if used + chars(block) + 1 > room:
             if not blocks and room > 0:
                 blocks.append(_head_chars(block, room - 1))
@@ -237,7 +277,19 @@ def render(found: BeforeCompaction, path: str, limit: int) -> str:
     # The foot, with the most it can count, sized before the room is shared out.
     foot_room = chars(_foot(len(people), len(agents), found.read_whole, path))
     room = limit - 1 - chars(HEAD_LINE) - 2 - chars(PERSON_HEAD) - 1 - chars(agent_head) - 2 - foot_room
-    person_blocks = _fill(people, path, int(PERSON_SHARE * limit) - chars(HEAD_LINE) - chars(PERSON_HEAD) - 3)
+    person_room = int(PERSON_SHARE * limit) - chars(HEAD_LINE) - chars(PERSON_HEAD) - 3
+    person_blocks = _fill(people, path, person_room)
+    shown_people = len(person_blocks)
+    first = found.first
+    if shown_people < len(people) and first is not None:
+        # Not all fit: the newest, then the chat's first message, which says what the work was for, then those
+        # between. Shown newest first all the same, so the first message stands last.
+        place = {id(s): i for i, s in enumerate(people)}
+        order = [people[0], *([] if first is people[0] else [first]), *(s for s in people[1:] if s is not first)]
+        taken = order[:len(_fill(order, path, person_room, first))]
+        taken.sort(key=lambda s: place.get(id(s), len(people)))
+        person_blocks = _fill(taken, path, person_room, first)
+        shown_people = sum(1 for s in taken if id(s) in place)
     agent_room = room - sum(chars(b) + 1 for b in person_blocks)
     agent_blocks = _fill(agents, path, agent_room)
     parts = [HEAD_LINE, ""]
@@ -245,16 +297,20 @@ def render(found: BeforeCompaction, path: str, limit: int) -> str:
         parts += [PERSON_HEAD, *person_blocks]
     if agent_blocks:
         parts += [agent_head, *agent_blocks]
-    parts.append(_foot(len(people) - len(person_blocks), len(agents) - len(agent_blocks), found.read_whole, path))
+    parts.append(_foot(len(people) - shown_people, len(agents) - len(agent_blocks), found.read_whole, path))
     text = "\n".join(p for p in parts if p is not None).rstrip("\n") + "\n"
     return text if chars(text) < limit else _head_chars(text, limit - 1)
 
 
 def _foot(people_out: int, agents_out: int, read_whole: bool, path: str) -> str | None:
-    counts = [f"{n} of {whose}"
-              for n, whose in ((people_out, "the person's words"), (agents_out, "the agent's answers")) if n]
-    if counts:
-        return f"Older ones left out: {', '.join(counts)}; the chat file holds them: {path}"
+    lines = []
+    if people_out:
+        count = "1 more message of yours is" if people_out == 1 else f"{people_out} more messages of yours are"
+        lines.append(f"{count} not shown; ask recall_search or open the chat file: {path}")
+    if agents_out:
+        lines.append(f"Older ones left out: {agents_out} of the agent's answers; the chat file holds them: {path}")
+    if lines:
+        return "\n".join(lines)
     if not read_whole:
         return f"Older messages were not read; the chat file holds them: {path}"
     return None
