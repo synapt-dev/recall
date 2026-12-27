@@ -378,7 +378,7 @@ def _top_line(people: list[_Said], blocks: list[str], path: str, first: _Said | 
 def _foot(people_out: int, agents_out: int, read_whole: bool, path: str) -> str | None:
     lines = []
     if people_out:
-        count = "1 more message of yours is" if people_out == 1 else f"{people_out} more messages of yours are"
+        count = "1 more message of the person is" if people_out == 1 else f"{people_out} more messages of the person are"
         lines.append(f"{count} not shown; ask recall_search or open the chat file: {path}")
     if agents_out:
         lines.append(f"Older ones left out: {agents_out} of the agent's answers; the chat file holds them: {path}")

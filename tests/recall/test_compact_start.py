@@ -229,7 +229,7 @@ def test_l5_room_seven_in_ten_for_the_person(tmp_path, monkeypatch, capsys):
     shown_p = sum(f"P{i:02d} " in out for i in range(40))
     shown_a = sum(f"A{i:02d} " in out for i in range(39))
     path = tmp_path / "chat.jsonl"
-    assert (f"{40 - shown_p} more messages of yours are not shown; ask recall_search or open the chat file: "
+    assert (f"{40 - shown_p} more messages of the person are not shown; ask recall_search or open the chat file: "
             f"{path}") in out.splitlines()
     assert f"{39 - shown_a} of the agent's answers" in out
     assert str(path) in out.splitlines()[-1]
@@ -315,13 +315,13 @@ def test_f1_too_many_words_newest_then_the_chats_first_then_those_between(tmp_pa
     assert shown == list(range(30 - len(shown), 30)), "those between: the newest of them, none skipped"
     assert person_part.index(f"P{shown[0]:02d} ") < person_part.index("FIRSTPURPOSE"), "it stands last, the oldest"
     assert "METAROW" not in out and "LOCALOUT" not in out and "AGENTOLD" not in person_part
-    assert (f"{30 - len(shown)} more messages of yours are not shown; ask recall_search or open the chat file: "
+    assert (f"{30 - len(shown)} more messages of the person are not shown; ask recall_search or open the chat file: "
             f"{tmp_path / 'chat.jsonl'}") in out.splitlines(), "the first message, shown, is not one of the thirty"
 
 
 def test_f1b_first_message_takes_the_place_of_the_oldest_between(tmp_path, monkeypatch, capsys):
     """Without the first message one more of those between would fit: the first goes in before them."""
-    rows = [person("FIRSTPURPOSE " + "f" * 900, 0), boundary(1), summary(1), *_many_orders(30, 2)]
+    rows = [person("FIRSTPURPOSE " + "f" * 891, 0), boundary(1), summary(1), *_many_orders(30, 2)]
     with_first = start(monkeypatch, capsys, write_chat(tmp_path / "a.jsonl", rows))
     without = start(monkeypatch, capsys, write_chat(tmp_path / "b.jsonl", rows[1:]))
     count = [sum(f"P{i:02d} " in out for i in range(30)) for out in (with_first, without)]
@@ -459,8 +459,8 @@ def test_q5_the_question_is_found_when_the_client_keeps_that_row(tmp_path, monke
 # --- C: what was left out of the person's words is counted -------------------------------------------------
 
 @pytest.mark.parametrize("orders,line", [
-    (5, "1 more message of yours is not shown; ask recall_search or open the chat file: {path}"),
-    (6, "2 more messages of yours are not shown; ask recall_search or open the chat file: {path}"),
+    (5, "1 more message of the person is not shown; ask recall_search or open the chat file: {path}"),
+    (6, "2 more messages of the person are not shown; ask recall_search or open the chat file: {path}"),
 ])
 def test_c1_left_out_count_real_number_and_path(tmp_path, monkeypatch, capsys, orders, line):
     chat = write_chat(tmp_path / "chat.jsonl", [person(f"M{i} " + "m" * 1500, 1 + i) for i in range(orders)])
@@ -472,7 +472,7 @@ def test_c1_left_out_count_real_number_and_path(tmp_path, monkeypatch, capsys, o
 
 def test_c2_nothing_left_out_no_count(tmp_path, monkeypatch, capsys):
     out = start(monkeypatch, capsys, forty_row_chat(tmp_path))
-    assert "of yours" not in out
+    assert "of the person" not in out
 
 
 # --- K: a marker newer than every other row, should one be there after all -----
@@ -675,7 +675,7 @@ def test_r13_codex_only_the_agents_last_answers_inside_its_limit(tmp_path, monke
     assert "AGENTLAST codex reply" in out, "Codex drops the agent's answers, the last one too"
     assert "CAGENT11" in out and out.index("AGENTLAST") < out.index("CAGENT11"), "newest first"
     assert "CMSG" not in out and "OLDWORD" not in out, "the person's words are there already"
-    assert "of yours" not in out, "none of the person's words is left out: the client keeps them"
+    assert "of the person" not in out, "none of the person's words is left out: the client keeps them"
     shown = sum(f"CAGENT{i:02d}" in out for i in range(12))
     assert f"{12 - shown} of the agent's answers" in out
 
@@ -862,7 +862,7 @@ def test_o2c_read_limit_before_the_start_the_first_still_last_and_not_counted(tm
     shown = sum(f"P{i:02d} " in out for i in range(40))
     last_order = max(person_part.index(f"P{i:02d} ") for i in range(40) if f"P{i:02d} " in person_part)
     assert person_part.index("FIRSTPURPOSE the work") > last_order, "the first message stands last"
-    assert f"{read - shown} more messages of yours are not shown; ask recall_search or open the chat file: {chat}" \
+    assert f"{read - shown} more messages of the person are not shown; ask recall_search or open the chat file: {chat}" \
         in out.splitlines()
 
 
@@ -883,7 +883,7 @@ def test_o3_the_read_holds_no_more_than_the_room_and_counts_the_rest(tmp_path, m
     out = start(monkeypatch, capsys, chat)
     shown = sum(f"Q{i:03d} " in out for i in range(300))
     assert "Q000 " in out and "Q299 " in out
-    assert f"{300 - shown} more messages of yours are not shown; ask recall_search or open the chat file: {chat}" \
+    assert f"{300 - shown} more messages of the person are not shown; ask recall_search or open the chat file: {chat}" \
         in out.splitlines(), "the first message, shown, is not counted as left out"
 
 
