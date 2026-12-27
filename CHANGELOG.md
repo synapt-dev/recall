@@ -227,8 +227,8 @@ All notable changes to synapt are documented here.
   every record the same score and did not rank. Embeddings are kept now, and search ranks by them.
   Records saved before this version have no embedding in the file and stay unranked until they are
   saved again.
-- CrewAI: a delete given an empty list of record ids deleted every record. An empty list now
-  deletes none.
+- CrewAI: a delete given an empty list of record ids or of categories, or an empty metadata
+  filter, deleted every record. An empty condition now deletes none.
 - CrewAI: a delete or search given several categories took only records that had all of them. It
   now takes a record with any of them, as CrewAI's own store does.
 - CrewAI: records whose times carried a time zone beside records whose times did not made a save,

@@ -121,13 +121,27 @@ def test_delete_with_no_condition_takes_all(tmp_path: Path, monkeypatch: pytest.
     assert _left(path) == []
 
 
-def test_delete_with_empty_record_ids_takes_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("other", [{}, {"older_than": CUTOFF}, {"scope_prefix": "/"}], ids=["alone", "older_than", "scope"])
+@pytest.mark.parametrize("empty", [{"record_ids": []}, {"categories": []}, {"metadata_filter": {}}], ids=["ids", "categories", "metadata"])
+def test_delete_with_an_empty_condition_takes_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty: dict, other: dict) -> None:
     monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     storage = _seed(path, MemoryRecord(content="old", created_at=OLD), MemoryRecord(content="new", created_at=NEW))
 
-    assert storage.delete(record_ids=[]) == 0
+    assert storage.delete(**empty, **other) == 0
     assert _left(path) == ["new", "old"]
+
+
+def test_memory_forget_with_empty_categories_takes_none_and_reset_takes_all(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
+    path = tmp_path / "crewai.jsonl"
+    _seed(path, MemoryRecord(content="old", created_at=OLD), MemoryRecord(content="new", created_at=NEW))
+    memory = synapt_crewai.SynaptMemory(path=path)
+
+    assert memory.forget(categories=[]) == 0
+    assert _left(path) == ["new", "old"]
+    memory.reset()
+    assert _left(path) == []
 
 
 def test_reset_with_scope_takes_that_scope_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

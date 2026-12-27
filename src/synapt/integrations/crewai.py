@@ -96,7 +96,7 @@ class SynaptStorage:
         return True
 
     def _doomed(self, record: MemoryRecord, scope_prefix: str | None, categories: list[str] | None, record_ids: list[str] | None, older_than: datetime | None, metadata_filter: dict[str, Any] | None) -> bool:
-        # Every condition given must hold; none given takes all (reset). An empty id list matches nothing.
+        # Every condition given must hold; none given takes all (reset).
         if record_ids is not None and record.id not in record_ids:
             return False
         if older_than is not None and not _older(record.created_at, older_than):
@@ -144,6 +144,9 @@ class SynaptStorage:
         return sorted(matches, key=lambda item: item[1], reverse=True)[:limit]
 
     def delete(self, scope_prefix: str | None = None, categories: list[str] | None = None, record_ids: list[str] | None = None, older_than=None, metadata_filter: dict[str, Any] | None = None) -> int:
+        # A condition given and empty matches nothing. In a search or a list, empty means no filter.
+        if any(given is not None and not given for given in (categories, record_ids, metadata_filter)):
+            return 0
         keep, removed = [], 0
         for record in self._load():
             if self._doomed(record, scope_prefix, categories, record_ids, older_than, metadata_filter):
