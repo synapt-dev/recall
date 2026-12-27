@@ -151,6 +151,14 @@ All notable changes to synapt are documented here.
   find them. This change does not take them out, and no recall command does:
   `synapt recall redact` takes a value out of `knowledge.jsonl` and the index and can
   count the transcript chunks that still hold it, but leaves saved transcripts as they are.
+- **The code index carries its parsers.** Until now the parsers were fetched from GitHub at first use, and
+  behind a firewall the code search found nothing. The `code-index` extra now installs tree-sitter with one
+  package per language (tree-sitter-python, -javascript, -typescript, -rust, -go) in place of
+  tree-sitter-language-pack. A language whose parser is missing or does not load is named in the answer with
+  the reason and what to install, and its files are left unindexed so a later run picks them up. After an
+  upgrade, install again with the extra you already have, for example `uv tool install "synapt[all]"` or
+  `uv tool install "synapt[code-index]"`, to get the five packages; `uv tool install` drops an extra you do
+  not name.
 - **The memory sync counts a file as synced only when the save says it wrote it, not when its
   reply holds the word "saved".** A save that failed answers "Knowledge save failed:" with the
   error, and when that error named a path holding "saved" (a folder `saved-work`), as it does

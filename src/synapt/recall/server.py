@@ -1849,6 +1849,16 @@ def _code_hit_lines(result: dict) -> list[str]:
     return lines
 
 
+def _parser_note_lines(stack_missing: bool, missing_parsers: dict[str, str]) -> list[str]:
+    """Why some or all code went unindexed, so an empty answer is never a bare no-hit line."""
+    if stack_missing:
+        return [
+            "  (tree-sitter and its parser packages are not installed, so the code index is "
+            "empty: uv tool install 'synapt[code-index]', or the extra you installed, or pip install it in a virtualenv)"
+        ]
+    return [f"  ({reason}; its files are not indexed)" for reason in missing_parsers.values()]
+
+
 def _format_recall_code(result: dict, root: Path, db: Path, stats) -> str:
     """Render a code_search.recall_code() result as one readable block."""
     lines: list[str] = []
@@ -1858,11 +1868,12 @@ def _format_recall_code(result: dict, root: Path, db: Path, stats) -> str:
     )
     lines.append(f"Code hits for \"{result['query']}\" in {root.name} ({fresh}; index {db}):")
     lines.extend(_code_hit_lines(result))
-    if getattr(stats, "parser_stack_missing", False):
-        lines.append(
-            "  (tree-sitter-language-pack is not installed, so the code index is empty: "
-            "uv tool install 'synapt[code-index]', or pip install it in a virtualenv)"
+    lines.extend(
+        _parser_note_lines(
+            getattr(stats, "parser_stack_missing", False),
+            getattr(stats, "missing_parsers", {}),
         )
+    )
     lines.append("")
     lines.append("What the team said:")
     lines.append(result["memories"])
@@ -1895,6 +1906,7 @@ def _recall_code_members(query: str, root: Path, members, max_symbols: int, max_
     hits: list[dict] = []
     notes: list[str] = []
     parser_missing = False
+    missing_parsers: dict[str, str] = {}
     # A member's tag is its directory name, so a direct call with repo_root=<member> shares
     # its cache. Two members with one directory name would share a tag and prune each other
     # on every call, so those (and only those) are tagged by their path under the root.
@@ -1910,6 +1922,7 @@ def _recall_code_members(query: str, root: Path, members, max_symbols: int, max_
             notes.append(f"{m.rel_path}: code index failed: {exc}")
             continue
         parser_missing = parser_missing or getattr(stats, "parser_stack_missing", False)
+        missing_parsers.update(getattr(stats, "missing_parsers", {}))
         try:
             result = _recall_code(
                 query,
@@ -1948,11 +1961,7 @@ def _recall_code_members(query: str, root: Path, members, max_symbols: int, max_
     lines = [f"Code hits for \"{query}\" across the {len(cloned)} declared members of {root.name}:"]
     lines.extend(f"  ({n})" for n in notes)
     lines.extend(_code_hit_lines({"symbols": hits[:max_symbols]}))
-    if parser_missing:
-        lines.append(
-            "  (tree-sitter-language-pack is not installed, so the code index is empty: "
-            "uv tool install 'synapt[code-index]', or pip install it in a virtualenv)"
-        )
+    lines.extend(_parser_note_lines(parser_missing, missing_parsers))
     lines.append("")
     lines.append("What the team said:")
     lines.append(memories)

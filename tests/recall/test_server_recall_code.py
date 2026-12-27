@@ -18,7 +18,7 @@ from synapt.recall import code_index
 
 pytestmark = pytest.mark.skipif(
     not code_index._parser_stack_available(),
-    reason="tree-sitter-language-pack not installed",
+    reason="tree-sitter not installed",
 )
 
 

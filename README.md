@@ -66,6 +66,8 @@ The base install is small (about 40 MB in our test) and its search is keyword-on
 
 **Optional second step, semantic search:** `uv tool install "synapt[all]"` adds the embedding provider, the integrations and the code index. It is several GB: the closest install we measured, the `full-runtime` extra (which `all` includes), was about 6 GB and eight minutes on a CPU-only Linux box, much of it GPU packages (torch, nvidia), and `all` adds more. In that test it fell back to keyword search without saying why. We are fixing that; until then, start with the base install.
 
+The code index alone is the `code-index` extra (`uv tool install "synapt[code-index]"`). Its parsers come with the package, one small package per language (Python, JavaScript, TypeScript, Rust, Go), so `synapt code` needs no download at first use.
+
 `synapt init` changes nothing outside the project. To also write the Claude hooks for automatic archive and build, run `synapt init --install-hooks`; the `claude mcp add` line above is the MCP registration, and `synapt init --register-mcp` runs it for you.
 
 ### If you are an AI agent setting this up
