@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,19 @@ def _storage_path(project_dir: str | Path | None, path: str | Path | None) -> Pa
     return root.resolve()
 
 
+def _older(created_at: datetime, cutoff: datetime) -> bool:
+    # CrewAI stamps created_at naive in UTC; read a naive side as UTC so a mixed compare does not raise.
+    if (created_at.tzinfo is None) != (cutoff.tzinfo is None):
+        created_at, cutoff = (d if d.tzinfo else d.replace(tzinfo=timezone.utc) for d in (created_at, cutoff))
+    return created_at < cutoff
+
+
+def _scope(path: str | None) -> str | None:
+    # Read a scope as CrewAI's normalize_scope_path stores it; "/" and empty mean every scope.
+    parts = [part for part in (path or "").split("/") if part]
+    return "/" + "/".join(parts) if parts else None
+
+
 def _recall_save(**kwargs: Any) -> str:
     from synapt.recall.server import recall_save
 
@@ -53,6 +67,7 @@ class SynaptStorage:
         self.path.write_text(f"{text}\n" if text else "")
 
     def _match(self, record: MemoryRecord, scope_prefix: str | None, categories: list[str] | None, metadata_filter: dict[str, Any] | None) -> bool:
+        scope_prefix = _scope(scope_prefix)
         if scope_prefix and not record.scope.startswith(scope_prefix):
             return False
         if categories and not set(categories).issubset(set(record.categories)):
@@ -60,6 +75,14 @@ class SynaptStorage:
         if metadata_filter and any(record.metadata.get(k) != v for k, v in metadata_filter.items()):
             return False
         return True
+
+    def _doomed(self, record: MemoryRecord, scope_prefix: str | None, categories: list[str] | None, record_ids: list[str] | None, older_than: datetime | None, metadata_filter: dict[str, Any] | None) -> bool:
+        # Every condition given must hold; none given takes all (reset). An empty id list matches nothing.
+        if record_ids is not None and record.id not in record_ids:
+            return False
+        if older_than is not None and not _older(record.created_at, older_than):
+            return False
+        return self._match(record, scope_prefix, categories, metadata_filter)
 
     def _score(self, left: list[float] | None, right: list[float]) -> float:
         if not left:
@@ -104,8 +127,7 @@ class SynaptStorage:
     def delete(self, scope_prefix: str | None = None, categories: list[str] | None = None, record_ids: list[str] | None = None, older_than=None, metadata_filter: dict[str, Any] | None = None) -> int:
         keep, removed = [], 0
         for record in self._load():
-            doomed = (record_ids and record.id in record_ids) or (older_than and record.created_at < older_than) or (not record_ids and self._match(record, scope_prefix, categories, metadata_filter))
-            if doomed:
+            if self._doomed(record, scope_prefix, categories, record_ids, older_than, metadata_filter):
                 removed += 1
                 _recall_save(node_id=record.id, retract=True)
             else:

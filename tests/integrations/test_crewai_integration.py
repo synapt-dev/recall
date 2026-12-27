@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -59,3 +60,123 @@ def test_list_scopes_returns_immediate_children(tmp_path: Path, monkeypatch: pyt
 
     assert storage.list_scopes("/") == ["/crew", "/ops"]
     assert storage.list_scopes("/crew") == ["/crew/test"]
+
+
+OLD = datetime(2020, 1, 1)
+NEW = datetime(2030, 1, 1)
+CUTOFF = datetime(2025, 1, 1)
+
+
+def _seed(path: Path, *records: MemoryRecord) -> object:
+    storage = synapt_crewai.SynaptStorage(path=path)
+    storage.save(list(records))
+    return storage
+
+
+def _left(path: Path) -> list[str]:
+    return sorted(r.content for r in synapt_crewai.SynaptStorage(path=path).list_records())
+
+
+def test_older_than_alone_keeps_new_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    storage = _seed(path, MemoryRecord(content="old", created_at=OLD), MemoryRecord(content="new", created_at=NEW))
+
+    assert storage.delete(older_than=CUTOFF) == 1
+    assert _left(path) == ["new"]
+
+
+def test_older_than_with_scope_keeps_old_record_of_another_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    storage = _seed(
+        path,
+        MemoryRecord(content="old a", scope="/a", created_at=OLD),
+        MemoryRecord(content="old b", scope="/b", created_at=OLD),
+        MemoryRecord(content="new a", scope="/a", created_at=NEW),
+    )
+
+    assert storage.delete(older_than=CUTOFF, scope_prefix="/a") == 1
+    assert _left(path) == ["new a", "old b"]
+
+
+def test_older_than_with_record_ids_takes_only_old_named_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    old_one = MemoryRecord(content="old one", created_at=OLD)
+    new_one = MemoryRecord(content="new one", created_at=NEW)
+    storage = _seed(path, old_one, MemoryRecord(content="old two", created_at=OLD), new_one)
+
+    assert storage.delete(record_ids=[old_one.id, new_one.id], older_than=CUTOFF) == 1
+    assert _left(path) == ["new one", "old two"]
+
+
+def test_delete_with_no_condition_takes_all(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    storage = _seed(path, MemoryRecord(content="old", created_at=OLD), MemoryRecord(content="new", scope="/a", created_at=NEW))
+
+    assert storage.delete() == 2
+    assert _left(path) == []
+
+
+def test_delete_with_empty_record_ids_takes_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    storage = _seed(path, MemoryRecord(content="old", created_at=OLD), MemoryRecord(content="new", created_at=NEW))
+
+    assert storage.delete(record_ids=[]) == 0
+    assert _left(path) == ["new", "old"]
+
+
+def test_reset_with_scope_takes_that_scope_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    storage = _seed(path, MemoryRecord(content="in a", scope="/a/x"), MemoryRecord(content="in b", scope="/b"))
+
+    storage.reset(scope_prefix="/a")
+
+    assert _left(path) == ["in b"]
+
+
+@pytest.mark.parametrize(
+    ("created_tz", "cutoff_tz"),
+    [(None, timezone.utc), (timezone.utc, None), (timezone(timedelta(hours=5)), timezone.utc)],
+)
+def test_older_than_compares_naive_and_aware_times(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, created_tz, cutoff_tz) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    storage = _seed(path, MemoryRecord(content="old", created_at=OLD.replace(tzinfo=created_tz)), MemoryRecord(content="new", created_at=NEW.replace(tzinfo=created_tz)))
+
+    assert storage.delete(older_than=CUTOFF.replace(tzinfo=cutoff_tz)) == 1
+    assert _left(path) == ["new"]
+
+
+def test_memory_forget_older_than_keeps_new_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    _seed(path, MemoryRecord(content="old", created_at=OLD), MemoryRecord(content="new", created_at=NEW))
+    memory = synapt_crewai.SynaptMemory(path=path)
+
+    assert memory.forget(older_than=CUTOFF) == 1
+    assert _left(path) == ["new"]
+
+
+@pytest.mark.parametrize("scope", ["crew/x", "/crew/x/", "/crew/x"])
+def test_delete_with_record_ids_reads_scope_as_crewai_stores_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    named = MemoryRecord(content="named", scope="/crew/x")
+    storage = _seed(path, named, MemoryRecord(content="other", scope="/crew/x"))
+
+    assert storage.delete(record_ids=[named.id], scope_prefix=scope) == 1
+    assert _left(path) == ["other"]
+
+
+def test_older_than_reads_naive_time_as_utc_hours_apart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    storage = _seed(path, MemoryRecord(content="noon", created_at=datetime(2026, 6, 1, 12)), MemoryRecord(content="two", created_at=datetime(2026, 6, 1, 14)))
+
+    assert storage.delete(older_than=datetime(2026, 6, 1, 13, tzinfo=timezone.utc)) == 1
+    assert _left(path) == ["two"]
