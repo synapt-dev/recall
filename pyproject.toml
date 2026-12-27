@@ -58,13 +58,13 @@ anthropic = ["anthropic>=0.77.0"]
 openai = ["openai-agents>=0.10.0"]
 google-adk = ["google-adk>=1.0.0"]
 langchain = ["langchain-core>=0.2"]
-crewai = ["crewai>=1.4.0"]
+crewai = ["crewai>=1.15.4"]
 all-integrations = [
     "anthropic>=0.77.0",
     "openai-agents>=0.10.0",
     "google-adk>=1.0.0",
     "langchain-core>=0.2",
-    "crewai>=1.4.0",
+    "crewai>=1.15.4",
 ]
 hf = ["huggingface_hub>=0.20"]
 onnx = ["onnxruntime>=1.16", "optimum[onnxruntime]>=1.16"]
@@ -85,7 +85,7 @@ all = [
     "openai-agents>=0.10.0",
     "google-adk>=1.0.0",
     "langchain-core>=0.2",
-    "crewai>=1.4.0",
+    "crewai>=1.15.4",
     "huggingface_hub>=0.20",
     "onnxruntime>=1.16",
     "optimum[onnxruntime]>=1.16",
@@ -112,7 +112,7 @@ full = [
     "nh3>=0.2.14",
     "google-adk>=1.0.0",
     "langchain-core>=0.2",
-    "crewai>=1.4.0",
+    "crewai>=1.15.4",
     "huggingface_hub>=0.20",
     "onnxruntime>=1.16",
     "optimum[onnxruntime]>=1.16",
