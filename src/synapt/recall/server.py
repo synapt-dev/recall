@@ -3094,6 +3094,7 @@ def recall_consolidate(
         if result.inference_unavailable:
             resolved = _resolve_consolidation_model(model or None)
             return f"Consolidation refused: {inference_refusal_detail(result, resolved)}{aside}"
+        aside += "".join(f"\n{line}" for line in result.left_alone)
         parts = []
         if result.nodes_created:
             parts.append(f"{result.nodes_created} created")
@@ -5082,9 +5083,16 @@ def _save_knowledge(
                     if existing and existing.get("category")
                     else "workflow"
                 )
+            # A forgotten fact is buried the same way: an update kept it hidden while it
+            # answered "updated", and no call brought it back.
+            buried = {"retracted": "retracted", "archived": "forgotten"}
+            replaced = existing and (
+                existing.get("status") in ("contradicted", "superseded")
+                or existing.get("superseded_by")
+            )
             if (
                 existing
-                and existing.get("status") == "retracted"
+                and existing.get("status") in buried
                 and not restore_retracted
             ):
                 # An update must not silently un-retract a node
@@ -5092,18 +5100,16 @@ def _save_knowledge(
                 # explicit restore path (no restore path existed before this
                 # parameter; the refusal is what makes the state load-bearing).
                 return SAVE_REFUSED, (
-                    f"Error: node {resolved_node_id} is retracted (hidden from "
+                    f"Error: node {resolved_node_id} is {buried[existing.get('status')]} (hidden from "
                     "search, preserved for audit); updates are refused so a "
                     "buried fact is not revived silently. To restore it "
                     f"deliberately, call recall_save(node_id='{resolved_node_id}', "
                     "content=<the fact>, category=<its category>, "
-                    "restore_retracted=true) — or file the corrected fact as a "
+                    # Corrected first and buried later: the call needs both flags.
+                    + ("restore=true, " if replaced else "")
+                    + "restore_retracted=true) — or file the corrected fact as a "
                     "new node."
                 )
-            replaced = existing and (
-                existing.get("status") in ("contradicted", "superseded")
-                or existing.get("superseded_by")
-            )
             if replaced and not restore:
                 # An update must not silently revive a node a newer fact
                 # replaced. Refuse and name the successor.
@@ -5113,7 +5119,8 @@ def _save_knowledge(
                     f"{existing.get('status')}; its successor is {successor}. "
                     "Update the successor instead, or to revive this node "
                     f"deliberately call recall_save(node_id='{resolved_node_id}', "
-                    "content=<the fact>, restore=true)."
+                    "content=<the fact>, restore=true"
+                    + (", restore_retracted=true)." if existing.get("status") in buried else ").")
                 )
             # Same rule as category: an omitted (None) tags/sources/confidence
             # on an update keeps the existing node's value instead of resetting
@@ -5142,7 +5149,7 @@ def _save_knowledge(
                 node.created_at = existing.get("created_at", node.created_at)
                 node.version = existing.get("version", 1) + 1
                 node.lineage_id = existing.get("lineage_id", "") or existing["id"]
-                if not replaced and existing.get("status") != "retracted":
+                if not replaced and existing.get("status") not in buried:
                     # An update keeps the node's lifecycle fields; only a
                     # restore (or restore_retracted) makes it active again.
                     node.status = existing.get("status") or "active"
@@ -5243,7 +5250,7 @@ def _save_knowledge(
 
         _invalidate_cache()
         was_retracted = bool(
-            existing and existing.get("status") == "retracted" and restore_retracted
+            existing and existing.get("status") in buried and restore_retracted
         ) or bool(replaced and restore)
         action = "re-activated" if was_retracted else ("updated" if existing else "saved")
         outcome = SAVE_RESTORED if was_retracted else (SAVE_UPDATED if existing else SAVE_CREATED)

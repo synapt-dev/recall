@@ -210,7 +210,7 @@ def _next_revision(prior: int | None) -> int:
     return 0 if prior is None else prior + 1
 
 
-def append_node(node: KnowledgeNode, path: Path | None = None) -> Path:
+def append_node(node: KnowledgeNode, path: Path | None = None, *, written: dict | None = None) -> Path:
     """Append a knowledge node to the JSONL file, stamping its ``revision``.
 
     THE REVISION IS STAMPED BY THE APPENDER, not by the callers, because a
@@ -238,6 +238,8 @@ def append_node(node: KnowledgeNode, path: Path | None = None) -> Path:
     Uses exclusive file locking (same pattern as journal.py). Two writers can
     still read the same maximum and append the same revision — they then tie, and
     ``_dedup_nodes`` resolves ties by file position, which is the later write.
+
+    *written*, when given, gets the record as it went into the file, with the revision it was stamped with.
     """
     path = path or _knowledge_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -249,6 +251,8 @@ def append_node(node: KnowledgeNode, path: Path | None = None) -> Path:
     from synapt.recall.journal import _open_locked
     with _open_locked(path, "a+") as f:  # a save that waited for a rewrite writes to the new file
         write_line(f, json.dumps(record))
+    if written is not None:
+        written.update(record)
     return path
 
 
@@ -973,9 +977,14 @@ def update_node(
 
     Returns True if the node was found and updated.
     """
+    return update_node_record(node_id, updates, path) is not None
+
+
+def update_node_record(node_id: str, updates: dict, path: Path | None = None) -> dict | None:
+    """:func:`update_node`, giving back the record it wrote (its revision and updated_at), or None."""
     path = path or _knowledge_path()
     if not path.exists():
-        return False
+        return None
     nodes = _dedup_nodes(_read_all_nodes(path))
     target = None
     for n in nodes:
@@ -983,7 +992,7 @@ def update_node(
             target = n
             break
     if target is None:
-        return False
+        return None
 
     d = target.to_dict()
     d.update(updates)
@@ -991,8 +1000,9 @@ def update_node(
     # `revision` is NOT stamped here: append_node stamps it from the file, so
     # this path and every other appender share one authority.
     updated = KnowledgeNode.from_dict(d)
-    append_node(updated, path)
-    return True
+    written: dict = {}
+    append_node(updated, path, written=written)
+    return written
 
 
 def batch_update_nodes(
@@ -1351,6 +1361,106 @@ def format_dedup_pairs(pairs: list, joiner: str, limit: int = 5) -> list[str]:
     return lines
 
 
+# The decision-log action the tool writes when it puts a fact down with this status itself.
+_TOOL_MARK_ACTION = {"superseded": "auto-supersede", "contradicted": "contradict"}
+
+
+def tool_marks(decision_log_path: Path) -> dict:
+    """(fact id, action) -> the tool's marks of that fact in the decision log at *decision_log_path*.
+
+    Each mark is ``(revision, updated_at, time)``. A line the tool writes now names the record its mark wrote: the
+    fact's revision and updated_at there (``existing_revision``, ``existing_updated_at``). A line written before
+    that has neither, and gives ``(None, None, time)``. A log that cannot be read gives no marks.
+    """
+    marks: dict = {}
+    try:
+        with open(decision_log_path, encoding="utf-8", errors="replace", newline="") as f:
+            lines = f.read().split("\n")
+    except OSError:
+        return marks
+    for raw in lines:
+        try:
+            entry = json.loads(raw)
+            when = datetime.fromisoformat(entry["timestamp"])
+        except (ValueError, KeyError, TypeError, RecursionError):
+            continue
+        if not isinstance(entry, dict) or entry.get("action") not in _TOOL_MARK_ACTION.values():
+            continue
+        if not isinstance(entry.get("existing_id"), str):  # a damaged line: a list or an object is no key
+            continue
+        if "existing_revision" in entry:
+            mark = (entry["existing_revision"], entry.get("existing_updated_at"), when)
+        else:
+            mark = (None, None, when)
+        marks.setdefault((entry.get("existing_id"), entry["action"]), []).append(mark)
+    return marks
+
+
+def _marked_by_tool(node: KnowledgeNode, marks: dict) -> bool:
+    """True when a mark in *marks* (see :func:`tool_marks`) wrote the record *node* is now.
+
+    A line with a revision counts only for the record of that revision and updated_at: a person's later write
+    takes a higher revision, whatever the clock says, and a line from another store names a record this one never
+    wrote. Only a line from before the revision was written is matched by time: at or after the fact's updated_at.
+    """
+    for revision, stamp, when in marks.get((node.id, _TOOL_MARK_ACTION[node.status]), ()):
+        if revision is not None:
+            if type(revision) is int and revision == node.revision and stamp == node.updated_at:
+                return True
+            continue
+        try:
+            if when >= datetime.fromisoformat(node.updated_at):
+                return True
+        except (ValueError, TypeError):
+            continue
+    return False
+
+
+def put_down_word(node: KnowledgeNode, marks: dict) -> str | None:
+    """How a fact a person may have put down is named, or None when it may come back.
+
+    Retracted and forgotten are a person's acts. Superseded and contradicted are also written by the tool
+    (the contradict with no index, a dedup merge, the containment mark of older code); a decision-log line of that
+    mark says the tool did it (see :func:`_marked_by_tool`). Without one nobody can tell, so the fact stays down.
+    """
+    if node.status == "retracted":
+        return "retracted"
+    if node.status == "archived":
+        return "forgotten"
+    if node.status not in _TOOL_MARK_ACTION:
+        return None
+    if node.status == "contradicted" and (node.contradiction_note or "").startswith("Merged ("):
+        return None
+    if _marked_by_tool(node, marks):
+        return None
+    return f"{node.status}, by whom is not recorded"
+
+
+def put_down_twin(nodes: list[KnowledgeNode], text: str, marks: dict) -> tuple[KnowledgeNode, str] | None:
+    """The put-down fact whose words *text* repeats, with its word (see :func:`put_down_word`), or None.
+
+    *nodes* is every fact of the store, all statuses, as the caller read it; *marks* comes from :func:`tool_marks`.
+    An ACTIVE fact with the same words wins: then the words were said again since, and nothing is left alone.
+    The words decide, never the id alone.
+    """
+    from synapt.recall.consolidate import _same_fact_words
+
+    words = _same_fact_words(text)
+    if not words:
+        return None
+    found = None
+    for node in nodes:
+        if _same_fact_words(node.content) != words:
+            continue
+        if node.status == "active":
+            return None
+        if found is None:
+            word = put_down_word(node, marks)
+            if word:
+                found = (node, word)
+    return found
+
+
 def hidden_by_merge(project_dir: Path | None = None) -> list[tuple[KnowledgeNode, KnowledgeNode, KnowledgeNode]]:
     """Facts an older dedup hid although their words differ from the one that hid them.
 
@@ -1385,9 +1495,35 @@ def hidden_by_merge(project_dir: Path | None = None) -> list[tuple[KnowledgeNode
     return found
 
 
+def put_down_unrecorded(project_dir: Path | None = None) -> list[tuple[KnowledgeNode, KnowledgeNode | None]]:
+    """Superseded or contradicted facts that consolidate leaves alone: no decision-log line says the tool put them down.
+
+    A person may have (a correction, a review that turned the fact down), or the tool did and its log was lost; see
+    :func:`put_down_word`. A fact :func:`hidden_by_merge` lists is not listed here. Returns ``(fact, replaced_by)``,
+    where ``replaced_by`` is the fact named in its ``superseded_by``, or None.
+    """
+    kn_path = _knowledge_path(project_dir)
+    if not kn_path.exists():
+        return []
+    by_id = {n.id: n for n in _dedup_nodes(_read_all_nodes(kn_path))}
+    marks = None
+    found = []
+    for node in by_id.values():
+        if node.status not in _TOOL_MARK_ACTION:
+            continue
+        if marks is None:
+            marks = tool_marks(kn_path.parent / "dedup_decisions.jsonl")
+        if put_down_word(node, marks) is None:
+            continue
+        found.append((node, by_id.get(node.superseded_by or "")))
+    found.sort(key=lambda t: t[0].created_at)
+    return found
+
+
 def restore_hidden(node_id: str, project_dir: Path | None = None) -> bool:
-    """Bring back ONE fact listed by ``hidden_by_merge``; False if it is not listed."""
-    if node_id not in {h.id for h, _, _ in hidden_by_merge(project_dir)}:
+    """Bring back ONE fact listed by ``hidden_by_merge`` or ``put_down_unrecorded``; False if it is in neither."""
+    listed = {h.id for h, _, _ in hidden_by_merge(project_dir)} | {n.id for n, _ in put_down_unrecorded(project_dir)}
+    if node_id not in listed:
         return False
     kn_path = _knowledge_path(project_dir)
     update_node(

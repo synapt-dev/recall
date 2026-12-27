@@ -3115,13 +3115,14 @@ def _restore_set_aside(new_id: str) -> bool:
 
 
 def cmd_hidden(args: argparse.Namespace) -> None:
-    """List facts an older dedup hid although their words differ, and facts a rewrite set aside; or bring ONE back.
+    """List facts an older dedup hid although their words differ, facts a rewrite set aside, and facts put down by
+    someone not recorded that consolidate leaves alone; or bring ONE back.
 
-    Exit 0: listed, shown, or the fact is back, or dropped. 4: --show, --restore or --drop named an id that is not in
-    the list. 5: --restore named a set-aside fact that was not active, or whose id another fact holds now.
+    Exit 0: listed, shown, or the fact is back, or dropped. 4: --show, --restore or --drop named an id that is in no
+    part of the list. 5: --restore named a set-aside fact that was not active, or whose id another fact holds now.
     --drop removes the last saved copy of the fact; the session transcript it came from may still hold its words.
     """
-    from synapt.recall.knowledge import drop_set_aside, hidden_by_merge, restore_hidden
+    from synapt.recall.knowledge import drop_set_aside, hidden_by_merge, put_down_unrecorded, restore_hidden
 
     if args.show:
         if not _show_set_aside(args.show):
@@ -3146,16 +3147,26 @@ def cmd_hidden(args: argparse.Namespace) -> None:
         return
     _set_aside_part()
     hidden = hidden_by_merge()
+    put_down = put_down_unrecorded()
     _print_facts_on_any_terminal()
-    if not hidden:
-        print("No facts hidden by a merge whose words differ.")
+    if not hidden and not put_down:
+        print("No facts hidden by a merge whose words differ, and none put down by someone not recorded.")
         return
-    for node, hider, standing in hidden:
-        print(f"{node.id}  {node.content}")
-        print(f"    hidden by {hider.id}  {hider.content}")
-        if standing.id != hider.id:
-            print(f"    which stands under {standing.id}  {standing.content}")
-    print(f"{len(hidden)} fact(s). Bring one back: synapt recall hidden --restore <id>")
+    if hidden:
+        print("Hidden by an older merge although the words differ:")
+        for node, hider, standing in hidden:
+            print(f"{node.id}  {node.content}")
+            print(f"    hidden by {hider.id}  {hider.content}")
+            if standing.id != hider.id:
+                print(f"    which stands under {standing.id}  {standing.content}")
+    if put_down:
+        print("Put down, by whom is not recorded:")
+        print("    consolidate will not write these back by itself, even when your notes say them again.")
+        for node, replaced_by in put_down:
+            print(f"{node.id}  {node.status}  {node.content}")
+            if replaced_by is not None:
+                print(f"    replaced by {replaced_by.id}  {replaced_by.content}")
+    print(f"{len(hidden) + len(put_down)} fact(s). Bring one back: synapt recall hidden --restore <id>")
 
 
 def cmd_redact(args: argparse.Namespace) -> None:
@@ -4404,6 +4415,8 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
         print(f"\n[consolidate] Done! Knowledge nodes: {', '.join(parts)}.")
     else:
         print(f"\n[consolidate] No knowledge extracted from {result.entries_processed} entries.")
+    for line in result.left_alone:
+        print(f"[consolidate] {line}")
 
     # What the content filters turned away. Diagnostics, so stderr; stdout above is unchanged.
     if result.nodes_rejected:
@@ -7200,11 +7213,14 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
 
     hidden_parser = subparsers.add_parser(
         "hidden",
-        help="List saved facts an earlier build hid although their words differ",
+        help="List saved facts an earlier build hid although their words differ, and facts put down by someone "
+             "not recorded",
         description="List the saved facts an earlier build hid because another fact looked like them, although "
                     "their words differ. Each is shown with its id and the fact that hid it. Then list, by id "
                     "only, the facts a build set aside because a later fact took their id; --show prints the "
-                    "words of one. Nothing is changed unless you give --restore or --drop.",
+                    "words of one. A last part lists superseded or contradicted facts with no record that the "
+                    "tool put them down; consolidate will not write these back by itself. Nothing is changed "
+                    "unless you give --restore or --drop.",
     )
     hidden_what = hidden_parser.add_mutually_exclusive_group()
     hidden_what.add_argument(
@@ -7213,7 +7229,7 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     )
     hidden_what.add_argument(
         "--restore", metavar="ID", default=None,
-        help="Bring back the one listed fact with this id; nothing else changes",
+        help="Bring back the one listed fact with this id, from any part; nothing else changes",
     )
     hidden_what.add_argument(
         "--drop", metavar="ID", default=None,

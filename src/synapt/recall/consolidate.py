@@ -49,9 +49,12 @@ from synapt.recall.knowledge import (
     append_node,
     batch_update_nodes,
     dedup_knowledge_nodes,
+    put_down_twin,
     read_nodes,
     compute_confidence,
+    tool_marks,
     update_node,
+    update_node_record,
 )
 from synapt.recall.clustering import _jaccard
 from synapt.recall.scrub import scrub_text, strip_markdown_formatting
@@ -407,6 +410,9 @@ class ConsolidationResult:
     taken_changed: int = 0
     # Said when the list of taken entries could not be read.
     taken_note: str = ""
+    # Facts the model said again that a person may have put down: one line each, the id and the call that
+    # brings it back, never the words.
+    left_alone: list[str] = field(default_factory=list)
 
     @property
     def groups_failed(self) -> int:
@@ -1384,6 +1390,21 @@ def _same_fact(a: str, b: str) -> bool:
     return bool(wa) and wa == wb
 
 
+def _restore_call(node: KnowledgeNode) -> str:
+    """The one call that brings *node* back, as the save tool takes it; the person fills in the words."""
+    # The save tool asks for one flag for a replaced fact and another for a retracted or forgotten one. A fact
+    # that was corrected and then retracted keeps its successor, so it needs both.
+    buried = node.status in ("retracted", "archived")
+    args = [f"node_id={json.dumps(node.id)}", "content=<the fact>"]
+    if buried:
+        args.append(f"category={json.dumps(node.category)}")
+    if node.superseded_by or not buried:
+        args.append("restore=true")
+    if buried:
+        args.append("restore_retracted=true")
+    return f"recall_save({', '.join(args)})"
+
+
 # Cached embedding provider for inline dedup (loaded once per process).
 _inline_emb_provider = None
 _inline_emb_loaded = False
@@ -1676,6 +1697,7 @@ def _log_dedup_decision(
     contradiction_note: str = "",
     negative_pairs: list[dict] | None = None,
     reason: str = "",
+    marked: dict | None = None,
 ) -> None:
     """Append one pairwise decision to the dedup decisions JSONL file.
 
@@ -1687,6 +1709,9 @@ def _log_dedup_decision(
     ``"chronology_contest"`` (section 10's contested-memory-lifecycle escalation: judge
     flags CONFLICT, no direction is auto-applied) — matching guard 6's own precedent of
     logging *why*, not just *what*.
+
+    *marked* is the record a mark of the tool wrote to the existing fact: its revision and updated_at go on the
+    line, so a reader can tell that record from a person's later one (knowledge.tool_marks).
     """
     entry = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -1708,6 +1733,9 @@ def _log_dedup_decision(
         entry["negative_pairs"] = negative_pairs
     if reason:
         entry["reason"] = reason
+    if marked:
+        entry["existing_revision"] = marked.get("revision")
+        entry["existing_updated_at"] = marked.get("updated_at")
 
     try:
         from synapt.recall._filelock import lock_exclusive
@@ -2089,6 +2117,7 @@ def _merge_filter_counts(total: "ConsolidationResult", part: "ConsolidationResul
     room = _REJECTED_PREVIEW_MAX - len(total.rejected_preview)
     if room > 0:
         total.rejected_preview.extend(part.rejected_preview[:room])
+    total.left_alone.extend(part.left_alone)
 
 
 def _create_beside(knowledge_path: "Path", content: str, **fields) -> KnowledgeNode:
@@ -2147,6 +2176,38 @@ def _apply_consolidation_result(
     # Index existing nodes by ID for lookups
     existing_by_id = {n.id: n for n in existing_nodes}
 
+    # What a person put down does not come back by itself: no create or contradict here writes
+    # words a person retracted, forgot, or (as far as the record tells) superseded. existing_nodes
+    # holds active facts only, so every fact is read from the file, once, when first asked.
+    store_nodes: list[KnowledgeNode] | None = None
+    marks: dict = {}
+
+    def _put_down_twin(text: str) -> "tuple[KnowledgeNode, str] | None":
+        nonlocal store_nodes, marks
+        if store_nodes is None:
+            store_nodes = read_nodes(knowledge_path)
+            marks = tool_marks(decision_log_path or knowledge_path.parent / "dedup_decisions.jsonl")
+        return put_down_twin(store_nodes, text, marks)
+
+    def _leave_alone(found: "tuple[KnowledgeNode, str]", text_category: str) -> None:
+        # No words of the fact, nor of the candidate, which are the same words: a person may have
+        # put it down for its words, the line goes into a transcript, and export carries the log.
+        twin, word = found
+        line = f"Left alone, {word}: {twin.id}. To bring it back: {_restore_call(twin)}"
+        result.left_alone.append(line)
+        logger.info("%s", line)
+        if decision_log_path:
+            _log_dedup_decision(
+                decision_log_path,
+                action="left-alone",
+                candidate_content="",
+                candidate_category=text_category,
+                existing_id=twin.id,
+                source=f"put-down-{twin.status}",
+                session_ids=cluster_sessions,
+                reason=_restore_call(twin),
+            )
+
     for raw_node in nodes_list:
         if not isinstance(raw_node, dict):
             continue
@@ -2176,6 +2237,14 @@ def _apply_consolidation_result(
 
         if not content:
             continue
+
+        # Asked before the filters, which print what they turn away: words a person put down are
+        # neither written nor printed again.
+        if action in ("create", "contradict"):
+            twin = _put_down_twin(content)
+            if twin is not None:
+                _leave_alone(twin, category)
+                continue
 
         if not _create_content_passes_filters(
             content, content_profile, is_create=(action == "create"),
@@ -2264,7 +2333,7 @@ def _apply_consolidation_result(
                 )
             elif target:
                 # Legacy path (no DB): auto-apply contradiction
-                update_node(
+                marked = update_node_record(
                     target.id,
                     {"status": "contradicted", "contradiction_note": contradiction_note},
                     knowledge_path,
@@ -2285,7 +2354,8 @@ def _apply_consolidation_result(
                 new_node.valid_from = candidate_valid_from or cluster_valid_from or now
                 if candidate_valid_until:
                     new_node.valid_until = candidate_valid_until
-                update_node(target.id, {"superseded_by": new_node.id}, knowledge_path)
+                # The second write is the record the mark leaves; the log line names it.
+                marked = update_node_record(target.id, {"superseded_by": new_node.id}, knowledge_path) or marked
                 append_node(new_node, knowledge_path)
                 result.nodes_created += 1
             else:
@@ -2294,6 +2364,7 @@ def _apply_consolidation_result(
             if decision_log_path and target:
                 _log_dedup_decision(
                     decision_log_path,
+                    marked=None if db is not None else marked,
                     action="contradict-queued" if db else "contradict",
                     candidate_content=content,
                     candidate_category=category,
@@ -2330,6 +2401,12 @@ def _apply_consolidation_result(
                  if n.status == "active" and _same_fact(content, n.content)),
                 None,
             )
+            if best_match is None:
+                # A corroborate of an id no active fact holds lands here as a create.
+                twin = _put_down_twin(content)
+                if twin is not None:
+                    _leave_alone(twin, category)
+                    continue
             best_sim = 1.0 if best_match else 0.0
             best_method = "same-words" if best_match else "jaccard"
             all_sims: list[tuple[float, KnowledgeNode]] = []
@@ -4680,7 +4757,7 @@ def consolidate(
             # Collection extraction: find entity groups across sessions
             if not _env_flag("SYNAPT_DISABLE_ENTITY_COLLECTION"):
                 collections_created = extract_collections(
-                    project_dir, model=model, adapter_path=adapter_path,
+                    project_dir, model=model, adapter_path=adapter_path, into=result,
                 )
                 if collections_created:
                     result.nodes_created += collections_created
@@ -4703,6 +4780,7 @@ def extract_collections(
     project_dir: Path | None = None,
     model: str | None = None,
     adapter_path: str = "",
+    into: ConsolidationResult | None = None,
 ) -> int:
     """Extract entity-collection knowledge nodes from existing knowledge.
 
@@ -4710,7 +4788,7 @@ def extract_collections(
     knowledge nodes to find groups of 3+ similar entities across sessions,
     then creates "collection" category nodes that enumerate them.
 
-    Returns number of collection nodes created.
+    Returns number of collection nodes created. The lines of facts it left alone go into *into*.
     """
     model = _resolve_consolidation_model(model)
     if _env_flag("SYNAPT_DISABLE_ENTITY_COLLECTION"):
@@ -4777,9 +4855,13 @@ def extract_collections(
 
     # Apply results — only create/corroborate, use the standard apply function
     dummy_cluster: list[JournalEntry] = []  # No journal entries for collection pass
+    # With the decision log, so a fact this pass puts down has its line, and may come back.
     collection_result = _apply_consolidation_result(
         parsed, existing_nodes, dummy_cluster, kn_path,
+        decision_log_path=_dedup_decisions_path(project_dir),
     )
+    if into is not None:
+        into.left_alone.extend(collection_result.left_alone)
 
     if collection_result.nodes_created:
         logger.info("Extracted %d collection node(s)", collection_result.nodes_created)

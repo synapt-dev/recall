@@ -232,6 +232,20 @@ All notable changes to synapt are documented here.
   archive. An older version of a fact you changed can stand in
   the list too, if the change was made by a release that kept no date for it; read it with
   `--show`, then drop it, or leave it.
+- **consolidate no longer writes back a fact you put down because your notes say it again.** A
+  fact you retracted, forgot, corrected or turned down in a review stays as you left it when a later
+  run finds its words in your notes, in any capitals. The run prints one line for it, such as
+  `Left alone, retracted: <id>. To bring it back: recall_save(node_id="<id>", content=<the fact>, ...)`,
+  with the id and none of the words; the decision log and the tool's reply say the same. This is
+  asked before the content filters, which print the words they turn away. A fact the tool put down
+  itself (the contradict consolidate makes with no index, the containment mark of older versions)
+  may still come back: its decision-log line now names the revision that mark wrote, and the
+  collection pass now writes that line too. A superseded or contradicted fact with no such line,
+  including one whose log was lost, stays down and is listed by `synapt recall hidden` in a part of
+  its own, "Put down, by whom is not recorded"; `--restore` takes its id. The build still counts
+  only the facts an older merge hid. `recall_save(..., restore_retracted=true)` now brings back a
+  forgotten fact as it does a retracted one; an update used to keep it hidden and answer "updated".
+  A fact an earlier run already brought back stays active until you retract it again.
 - **A reminder is taken out of the file only after it was written out.** `remind --pending`
   and the session start took the pending reminders out of `reminders.json` first and printed
   after, so a print that failed (a closed pipe, or with `--pending` a terminal whose code page
