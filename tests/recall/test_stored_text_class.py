@@ -40,6 +40,10 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="the caller's tail bindi
 MARK = "QZSTORED"
 COLUMNS = ("chunks.session_id", "chunks.assistant_text", "knowledge.content", "query_tail_cursors.transcript_path")
 CALL_TIMEOUT_S = 90
+# A command still running at this many seconds writes the stack of every thread to a file of its own, and a
+# command stopped at CALL_TIMEOUT_S gives back the tail of that file: a stop says where the command stood.
+STACK_DUMP_S = 60
+STACK_TAIL_CHARS = 4000
 # Tools that rewrite or replace the store run last, so the others meet the bad text first.
 TOOLS_LAST = ("recall_import", "recall_setup", "recall_sync_memory", "recall_enrich", "recall_consolidate",
               "recall_build", "recall_reload")
@@ -72,6 +76,16 @@ CLOSED = frozenset({
 
 OBSERVER = r'''
 import os, sys
+# The stack file is the command's own: taken out of the environment, so a child of the command does not write it.
+_stack = os.environ.pop("STORED_TEXT_STACK_FILE", None)
+_stack_after = os.environ.pop("STORED_TEXT_STACK_AFTER_S", None)
+if _stack and _stack_after:
+    try:
+        import faulthandler
+        _stack_file = open(_stack, "w", encoding="utf-8")  # held open: faulthandler writes to its descriptor
+        faulthandler.dump_traceback_later(float(_stack_after), file=_stack_file)
+    except Exception:
+        pass
 _log = os.environ.get("STORED_TEXT_RAISE_LOG")
 if _log and hasattr(sys, "monitoring"):
     _seen = {}
@@ -111,9 +125,12 @@ def child_env(world: Path, raise_log: Path | None = None) -> dict:
     return env
 
 
-def run_cli(world: Path, args: list[str], env: dict) -> dict:
-    """One child in its own process group, killed whole on a timeout."""
-    p = subprocess.Popen([sys.executable, "-m", "synapt.cli", "recall", *args], cwd=world / "proj", env=env,
+def run_cli(world: Path, args: list[str], env: dict, head: tuple[str, ...] = ("-m", "synapt.cli", "recall")) -> dict:
+    """One child in its own process group, killed whole on a timeout; a stopped one gives back its threads' stack."""
+    stack = world / "stack.txt"
+    stack.unlink(missing_ok=True)
+    env = {**env, "STORED_TEXT_STACK_FILE": str(stack), "STORED_TEXT_STACK_AFTER_S": str(STACK_DUMP_S)}
+    p = subprocess.Popen([sys.executable, *head, *args], cwd=world / "proj", env=env,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          start_new_session=True)
     try:
@@ -121,7 +138,10 @@ def run_cli(world: Path, args: list[str], env: dict) -> dict:
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)
         out, err = p.communicate()
-        return {"out": "", "err": "", "timeout": True}
+        dumped = stack.read_text(encoding="utf-8", errors="replace") if stack.exists() else ""
+        return {"out": "", "err": (f"stopped at {CALL_TIMEOUT_S} s; its threads at {STACK_DUMP_S} s, the tail of "
+                                   f"{stack}:\n{dumped[-STACK_TAIL_CHARS:] or '(nothing was written)'}"),
+                "timeout": True}
     return {"out": out.decode("utf-8", "replace"), "err": err.decode("utf-8", "replace"), "timeout": False}
 
 
@@ -341,7 +361,7 @@ def walked(template):
             done = run_cli(world, argv, child_env(world, log))
             place = f"command {name}"
             if done["timeout"]:
-                got["timeouts"].append(place)
+                got["timeouts"].append(f"{place}: {done['err']}")
             if _raises(log):
                 got["reached"].add(place)
             if MARK in done["out"] + done["err"]:
@@ -353,7 +373,7 @@ def walked(template):
 def test_a_stored_text_is_seen_only_where_it_is_named_open_and_the_raw_control_holds(walked, column):
     got = walked[column]
     assert got["changed"] > 0 and got["control"], f"{column}: the damage did not take ({got['changed']} rows)"
-    assert not got["timeouts"], got["timeouts"]
+    assert not got["timeouts"], "\n\n".join(got["timeouts"])
     seen = {(place, column) for place in got["seen"]}
     listed = {pair for pair in OPEN if pair[1] == column}
     assert not seen - listed, f"newly seen, not on the open list: {sorted(seen - listed)}"
@@ -368,6 +388,25 @@ def test_each_closed_pair_is_reached_so_not_seen_means_cut_on_3_12_and_later(wal
     want = {place for place, col in CLOSED if col == column}
     assert want <= got["reached"], f"not reached, so not seen proves nothing: {sorted(want - got['reached'])}"
     assert not want & got["seen"], sorted(want & got["seen"])
+
+
+def test_a_stopped_command_gives_back_where_its_threads_stood(tmp_path, monkeypatch):
+    """A child that sleeps on purpose past the limit gives back its stack, both threads, not empty text."""
+    for name in ("home", "proj", "tmp", "obs"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "obs" / "sitecustomize.py").write_text(OBSERVER, encoding="utf-8")
+    # The dump and the stop come sooner here only so the row is quick; every other row keeps 60 and 90 seconds.
+    monkeypatch.setattr(sys.modules[__name__], "STACK_DUMP_S", 1)
+    monkeypatch.setattr(sys.modules[__name__], "CALL_TIMEOUT_S", 4)
+    sleeper = ("import threading, time\n"
+               "def sleeps_beside(): time.sleep(30)\n"
+               "def sleeps_on_purpose(): time.sleep(30)\n"
+               "threading.Thread(target=sleeps_beside, daemon=True).start()\n"
+               "sleeps_on_purpose()\n")
+    done = run_cli(tmp_path, [], child_env(tmp_path), head=("-c", sleeper))
+    assert done["timeout"], done
+    assert "stopped at 4 s; its threads at 1 s" in done["err"], done["err"]
+    assert "in sleeps_on_purpose" in done["err"] and "in sleeps_beside" in done["err"], done["err"]
 
 
 # ---------------------------------------------------------------- real defaults
