@@ -67,6 +67,18 @@ All notable changes to synapt are documented here.
   was, with a line that says so.
 
 ### Fixed
+- **A search after a build that was killed says the build did not finish, not "No results found."**
+  A build killed from outside (out of memory, or ended by the system) could not say it stopped, and
+  a search then answered "No results found." as if there were nothing to find. Now a search there
+  says "The last index build did not finish, so nothing was saved to search yet. Run `synapt init`
+  again to finish it.", or, when part of the index was saved, gives the results and says on stderr
+  that the index may be missing recent chats or topic groups. MCP searches say the same above the
+  freshness line. While a build is running over an empty index, a search says so. The next
+  `synapt init` says it builds on what the last build left, and `synapt init` now builds
+  incrementally, so a second init reads only what changed; `synapt recall build --full` reads
+  everything again. A second `synapt init` or `synapt recall build` that finds nothing new now
+  builds the embeddings when a provider was installed since the first, as it says it does; before,
+  it said "building them now" and built none.
 - **A fact you had recall forget is no longer listed by the Anthropic memory tool.** A later session
   of the memory tool still listed a forgotten fact under a file name made of its first words, and
   opened it whole; a fact replaced by a correction, or merged into another, was listed the same way.

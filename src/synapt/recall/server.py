@@ -1022,6 +1022,7 @@ class _FreshnessLine(str):
 
     result: object
     started: float
+    unfinished: str = ""
 
 
 def _query_freshness_line(index_dir: Path) -> str:
@@ -1064,6 +1065,9 @@ def _query_freshness_line(index_dir: Path) -> str:
     line = _FreshnessLine(format_query_freshness(result))
     line.result = result
     line.started = started
+    from synapt.recall.cli import unfinished_build_line
+
+    line.unfinished = unfinished_build_line(index_dir)
     return line
 
 
@@ -1125,6 +1129,10 @@ def _take_tail(index_dir: Path, token) -> None:  # noqa: ANN001
 
 
 def _with_query_freshness(result: str, freshness_line: str) -> str:
+    # A build that did not finish is said above the freshness line, on hits and misses alike.
+    unfinished = getattr(freshness_line, "unfinished", "")
+    if unfinished:
+        result = f"{result}\n\n{unfinished}"
     if isinstance(freshness_line, _FreshnessLine):
         from synapt.recall.query_freshness import format_query_freshness
 
