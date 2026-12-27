@@ -129,6 +129,11 @@ ROWS = {
                                    {"before": A, "context": 1}, must=["zzs10t0"]),
     "beside/context1-max1": _row({**_old_strong(), "s20": [(NEW[0], 0), (NEW[0], 1), (NEW[0], 0)]},
                                  {"max_sessions": 1, "context": 1}, must=["zzs20t1"]),
+    # DATES WITH AN OFFSET, as the door hands them over: 09:00-06:00 is 15:00 UTC, 06:00-06:00 is 12:00 UTC
+    "dates/after-offset-as-utc": _row({**_old_strong(), "s20": [(A_DAY, 1)] * 6}, {"after": f"{A}T15:00:00Z"},
+                                      must=["zzs20t5"]),
+    "dates/before-offset-as-utc": _row({**{f"s{20 + n:02d}": [(NEW[n], 5)] * 6 for n in range(10)}, "s10": [(A_DAY, 1)] * 6},
+                                       {"before": f"{A}T12:00:00Z"}, must=["zzs10t0", "zzs10t1"]),
     # THE EMPTY ANSWER
     "empty/max-full": _row({"s00": [(OLD[0], 5)] * 3, **{f"s{n:02d}": [(OLD[n], 0)] * 2 for n in range(1, 12)}},
                            {"max_sessions": 2}, empty="max"),
@@ -299,14 +304,10 @@ def _root(tmp_path_factory, monkeypatch):
 # Rows red today, each for a reason a later change must take away. Strict: a row that turns green fails until its
 # name leaves this table. A red row not named here stays red.
 KNOWN_RED = {
-    "words/cross-chat-max1": "with max_sessions the turn before a hit is shown from before the dates",
     "words/max2-only-old-matches": "max_sessions counts the newest sessions that match, not the newest sessions",
     "topic-full/max1": "max_sessions counts the newest sessions that match, not the newest sessions",
     "fact/max1": "with max_sessions a saved fact brings its source turn from an older session",
     "fact/after-max1": "with max_sessions a saved fact brings its source turn from an older session",
-    "beside/previously-asked-after": "\"User previously asked\" shows a turn from outside the dates",
-    "beside/context1-after": "context= takes the turns beside a hit from outside the dates",
-    "beside/context1-before": "context= takes the turns beside a hit from outside the dates",
     "empty/max-full": "max_sessions counts the newest sessions that match, not the newest sessions",
     "empty/max-concise": "max_sessions counts the newest sessions that match, not the newest sessions",
 }

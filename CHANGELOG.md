@@ -284,6 +284,10 @@ All notable changes to synapt are documented here.
   journal entries only, the newest sessions of how many. With no dates it adds that saved facts are always
   searched; with dates, that saved facts from outside them were left out, when some were. Searches without
   these filters give the same answer as before.
+- **With `after=`, `before=` or `agent_id=`, the turns shown beside a hit come from what the filters allow.**
+  A turn from outside the dates or of another agent was still shown as a neighbour from `context=`, as the
+  "User previously asked" line over a hit, and as the source snippet of a saved fact; those turns are now left
+  out, and whether the saved fact comes is not changed. Searches without these filters give the same answer as before.
 - **`synapt recall stats` names each store file with lines recall cannot read.** A line
   the reader of its file passes over was skipped without a word. Stats now says, per
   file, how many lines and which: `journal.jsonl: 1 line can't be read (line 2); it is

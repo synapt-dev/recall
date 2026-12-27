@@ -2783,8 +2783,10 @@ class TranscriptIndex:
         rows = [row for row in more if row[0] not in shown]
         return self._rerank_candidates(query, rows)[:room] if rows and room > 0 else []
 
-    def _with_neighbours(self, rows: list[tuple[int, float]], context: int, seen: set[int]) -> list[tuple[int, float]]:
-        """Each line with the turns around it (grep -C), without those in *seen*."""
+    def _with_neighbours(
+        self, rows: list[tuple[int, float]], context: int, seen: set[int], allowed: set[int] | None = None,
+    ) -> list[tuple[int, float]]:
+        """Each line with the turns around it (grep -C), without those in *seen* and only those *allowed* holds."""
         expanded = []
         for idx, score in rows:
             if idx >= len(self.chunks):
@@ -2800,6 +2802,8 @@ class TranscriptIndex:
                 # Find chunk with matching session_id and turn_index
                 for ci, c in enumerate(self.chunks):
                     if c.session_id == sid and c.turn_index == target_ti and ci not in seen:
+                        if allowed is not None and ci not in allowed:
+                            break
                         # Context chunks get the matched chunk's score (discounted)
                         ctx_score = score if offset == 0 else score * 0.5
                         expanded.append((ci, ctx_score))
@@ -2920,18 +2924,20 @@ class TranscriptIndex:
 
         return filtered
 
-    def _get_preceding_turn(self, chunk: TranscriptChunk) -> TranscriptChunk | None:
-        """Find the chunk with turn_index - 1 in the same session (O(1) lookup)."""
+    def _get_preceding_turn(self, chunk: TranscriptChunk, allowed: set[int] | None = None) -> TranscriptChunk | None:
+        """Find the chunk with turn_index - 1 in the same session (O(1) lookup), if *allowed* holds it."""
         if chunk.turn_index == 0:
             return None
         prev = self._turn_lookup.get((chunk.session_id, chunk.turn_index - 1))
         if prev is None or prev.agent_id not in (None, chunk.agent_id):
             return None  # another agent's turn is not context for this one
+        idx = self._id_to_idx.get(prev.id)
+        if allowed is not None and idx not in allowed:
+            return None  # a turn the filters keep out is not context either
         if not self._lazy_chunks:
             return prev
         # The lookup holds headers. A side-table turn is read here, since the caller shows its text; a base turn
         # shows only when something else has read it, as before the side table had headers.
-        idx = self._id_to_idx.get(prev.id)
         return self._get_chunk(idx) if idx is not None and self._idx_to_rowid.get(idx, 0) < 0 else prev
 
     def lookup(
@@ -3474,12 +3480,12 @@ class TranscriptIndex:
         # surrounding chunks from the same session.
         dedup_headroom = _dedup_limit(max_chunks)
         if context > 0:
-            top = self._with_neighbours(top, context, set())
+            top = self._with_neighbours(top, context, set(), allowed)
         top = top[:dedup_headroom]
         room = dedup_headroom - len(top)
         more = self._added_after(top, more, room, query)
         if context > 0:
-            more = self._with_neighbours(more, context, {idx for idx, _ in top})[:room]
+            more = self._with_neighbours(more, context, {idx for idx, _ in top}, allowed)[:room]
         return self._format_results(
             [*top, *more], max_tokens, added={idx for idx, _ in more},
             knowledge_results=knowledge_results,
@@ -3781,7 +3787,7 @@ class TranscriptIndex:
         top = self._expand_cross_session(top, max_chunks, allowed)
 
         dedup_headroom = _dedup_limit(max_chunks)
-        return self._format_results(top[:dedup_headroom], max_tokens, query=query, agent_id=agent_id)
+        return self._format_results(top[:dedup_headroom], max_tokens, query=query, agent_id=agent_id, allowed=allowed)
 
     def _progressive_lookup(
         self,
@@ -3962,6 +3968,7 @@ class TranscriptIndex:
             max_knowledge=max_knowledge,
             intent=intent,
             agent_id=agent_id,
+            allowed=allowed,
         )
 
     def _progressive_lookup_bm25(
@@ -4035,6 +4042,7 @@ class TranscriptIndex:
             hits[:max_chunks], max_tokens,
             query=query,
             agent_id=agent_id,
+            allowed=allowed,
         )
 
 
@@ -4722,7 +4730,7 @@ class TranscriptIndex:
                     if not indices:
                         continue
                     i = indices[0]
-                    if i in ranked_indices:
+                    if i in ranked_indices or (allowed is not None and i not in allowed):
                         continue
                     chunk = self._get_chunk(i)
                     # Agent scoping: skip source chunks from other agents
@@ -4775,7 +4783,7 @@ class TranscriptIndex:
                 source_candidates.sort(key=lambda x: x[1], reverse=True)
                 for i, overlap in source_candidates[:max_per_node]:
                     source_score = base_score * 0.6
-                    cblock = self._format_chunk_block(i, intent=intent, query=query)
+                    cblock = self._format_chunk_block(i, intent=intent, query=query, allowed=allowed)
                     emit_items.append(
                         (source_score, cblock, "chunk", self._get_chunk(i).id, self._get_chunk(i).timestamp)
                     )
@@ -4808,7 +4816,7 @@ class TranscriptIndex:
                 elif intent == "status" and "Next steps:" in chunk.assistant_text:
                     score *= 1.5
                     score *= self._status_recency_multiplier(chunk.timestamp)
-            block = self._format_chunk_block(idx, intent=intent, query=query)
+            block = self._format_chunk_block(idx, intent=intent, query=query, allowed=allowed)
             emit_items.append((score, block, "chunk", chunk.id, chunk.timestamp))
 
         # Apply adaptive score boosts before final sort:
@@ -5261,8 +5269,8 @@ class TranscriptIndex:
         end = min(len(text), best_end + margin)
         return (begin, end)
 
-    def _format_chunk_block(self, idx: int, intent: str = "", query: str = "") -> str:
-        """Format a single chunk as a display block.
+    def _format_chunk_block(self, idx: int, intent: str = "", query: str = "", allowed: set[int] | None = None) -> str:
+        """Format a single chunk as a display block; the turn before it shows only if *allowed* holds it.
 
         When *query* is provided, attempts to extract the best-matching
         sentence span and emits a focused snippet instead of the full turn.
@@ -5333,7 +5341,7 @@ class TranscriptIndex:
         # the preceding turn context to save tokens.
         is_subchunk = chunk.user_text.startswith("(context:")
         if not is_subchunk:
-            prev = self._get_preceding_turn(chunk)
+            prev = self._get_preceding_turn(chunk, allowed)
             if prev and prev.user_text:
                 ctx = prev.user_text[:200]
                 if len(prev.user_text) > 200:
