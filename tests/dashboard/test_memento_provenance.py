@@ -30,7 +30,7 @@ def _client(tmp_path: Path, monkeypatch) -> TestClient:
     # the /memento helpers resolve project_data_dir(None) -> cwd each request,
     # so chdir'ing into a bare temp root points them at our fixture store.
     monkeypatch.chdir(tmp_path)
-    return TestClient(create_app())
+    return TestClient(create_app(), base_url="http://127.0.0.1:8420")
 
 
 def test_provenance_who_is_never_fabricated(tmp_path, monkeypatch):

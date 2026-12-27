@@ -25,10 +25,11 @@ from urllib.parse import quote
 
 import markdown as _md
 import nh3
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from sse_starlette.sse import EventSourceResponse
 
+from synapt.dashboard.gate import HostOriginGate, check_allow_host
 from synapt.dashboard.pane_output import PaneOutputReader
 
 from synapt.recall.channel import _channels_dir
@@ -46,6 +47,9 @@ from synapt.recall.registry import list_agents as _registry_list_agents
 from synapt.recall.session_start import _pid_alive
 
 _MD = _md.Markdown(extensions=["fenced_code", "tables", "nl2br"])
+
+# Sent by the dashboard's own page with a request that asks a model.
+_PAGE_HEADER = "X-Synapt-Page"
 
 _SAFE_TAGS = {
     "p", "br", "hr",
@@ -319,14 +323,14 @@ def _render_agent_tile(agent: dict) -> str:
         f'<div class="tile-project">{escape(griptree)}</div>' if griptree else ""
     )
     return (
-        f'<div class="tile clickable" data-agent="{escape(name)}" style="border-left:4px solid {color}">'
+        f'<div class="tile clickable" data-agent="{escape(name)}" style="border-left:4px solid {escape(color)}">'
         f'<div class="tile-name">{escape(name)}</div>'
         f'{project_badge}'
         f'<div class="tile-role">{escape(role)}</div>'
         f'<div class="tile-meta">'
-        f'<span style="color:{color}">{status}</span>'
+        f'<span style="color:{escape(color)}">{escape(status)}</span>'
         f' &middot; {escape(channels)}'
-        f' &middot; {seen}'
+        f' &middot; {escape(seen)}'
         f'</div></div>'
     )
 
@@ -336,10 +340,64 @@ def _attachment_url(rel_path: str) -> str:
     return f"/api/attachments/{quote(rel_path, safe='/')}"
 
 
+# The only attachments served inline, each with its own type; every other one
+# (html and svg included) is a download, so nothing stored can run as a page in
+# the dashboard's origin.
+_INLINE_IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+
+
 def _is_image_attachment(rel_path: str) -> bool:
     """Return True when the attachment should render inline as an image."""
-    suffix = Path(rel_path).suffix.lower()
-    return suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+    return Path(rel_path).suffix.lower() in _INLINE_IMAGE_TYPES
+
+
+def _attachment_response(path: Path) -> FileResponse:
+    """Serve a stored attachment: known images inline, everything else as a download."""
+    headers = {"X-Content-Type-Options": "nosniff"}
+    media_type = _INLINE_IMAGE_TYPES.get(path.suffix.lower())
+    if media_type is None:
+        # An ASCII fallback name with no quote or control character, plus the
+        # real name percent-coded, so an odd name cannot break the header.
+        fallback = re.sub(r"[^A-Za-z0-9._-]", "_", path.name) or "attachment"
+        headers["Content-Disposition"] = (
+            f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(path.name, safe='')}"
+        )
+        media_type = "application/octet-stream"
+    return FileResponse(path, media_type=media_type, headers=headers)
+
+
+def _plain_name(value: str) -> bool:
+    """True when ``value`` is one plain folder or file name, never a path."""
+    return bool(value) and value not in (".", "..") and not any(
+        ch in value for ch in ("/", "\\", "\0", ":")
+    )
+
+
+def _check_channel_name(channel: str) -> str:
+    """Return ``channel`` when it names one channel file in a store, else answer 400."""
+    # ':' stays allowed here: the store writes it as '--' (dm:a:b).
+    name = channel.lstrip("#") or channel
+    if name in ("", ".", "..") or any(ch in name for ch in ("/", "\\", "\0")):
+        raise HTTPException(
+            status_code=400,
+            detail="A channel name is one plain name, with no slash, backslash or '..'.",
+        )
+    return channel
+
+
+def _safe_upload_name(filename: str) -> tuple[str, str]:
+    """Return (stem, suffix) of an uploaded file name, reduced to plain letters."""
+    base = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    stem, suffix = Path(base).stem, Path(base).suffix
+    stem = re.sub(r"[^A-Za-z0-9_-]", "_", stem).strip("_") or "upload"
+    suffix = re.sub(r"[^A-Za-z0-9]", "", suffix)
+    return stem[:80], (f".{suffix[:16]}" if suffix else "")
 
 
 def _render_attachments(msg: dict) -> str:
@@ -406,6 +464,8 @@ def _render_message(msg: dict) -> str:
                 )
         return ''.join(parts)
     body_html = _sanitize_html(_color_mentions(body_html))
+    ts_short = escape(ts_short)
+    color = escape(color)
     if msg_type == "directive":
         return (
             f'<div class="msg directive">'
@@ -528,6 +588,7 @@ def _background_command(
     port: int,
     *,
     tmux_session: str | None = None,
+    allow_hosts: tuple[str, ...] = (),
 ) -> list[str]:
     """Build the detached child command for the dashboard server."""
     command = [
@@ -542,6 +603,8 @@ def _background_command(
         str(port),
         "--no-open",
     ]
+    for name in allow_hosts:
+        command.extend(("--allow-host", name))
     if tmux_session is not None:
         command.extend(("--tmux-session", tmux_session))
     return command
@@ -553,6 +616,7 @@ def _start_dashboard_background(
     no_open: bool,
     project_dir: Path | None = None,
     tmux_session: str | None = None,
+    allow_hosts: tuple[str, ...] = (),
 ) -> int:
     """Spawn the dashboard server in the background and persist its PID."""
     synapt_dir = project_data_dir(project_dir).parent
@@ -569,7 +633,9 @@ def _start_dashboard_background(
             webbrowser.open(f"http://{host}:{port}")
         return existing_pid
 
-    cmd = _background_command(host, port, tmux_session=tmux_session)
+    cmd = _background_command(
+        host, port, tmux_session=tmux_session, allow_hosts=allow_hosts
+    )
     with log_path.open("ab") as log:
         proc = subprocess.Popen(
             cmd,
@@ -651,21 +717,54 @@ def _all_channels_nav() -> dict:
 
 
 def _channels_dir_for(org: str | None, project: str | None) -> "Path | None":
-    """Return the channels directory for a specific org/project, or None for current."""
+    """Return the channels directory for a specific org/project, or None for current.
+
+    Every route that takes an org and project asks here.  Only a pair the
+    nav can offer is taken: each a single plain name, naming a folder that is
+    already in the store and resolves inside it (a link pointing out is
+    refused).  The current pair, and the "local"/"unknown" stand-ins the page
+    shows when there is none, mean the current store, which is made on first
+    post as before.  One of the two given alone also means the current store.
+    """
+    org = (org or "").strip()
+    project = (project or "").strip()
     if not org or not project:
         return None
-    return Path.home() / ".synapt" / "channels" / org / project
+    if not _plain_name(org) or not _plain_name(project):
+        raise HTTPException(
+            status_code=400,
+            detail="org and project are each one plain folder name, with no slash, backslash, ':' or '..'.",
+        )
+    base = Path.home() / ".synapt" / "channels"
+    candidate = base / org / project
+    if candidate.is_dir() and candidate.resolve().is_relative_to(base.resolve()):
+        return candidate
+    current_org = _resolve_org_id(None) or ""
+    current_project = _resolve_project_id(None) or ""
+    for stand_in in ("", "local", "unknown"):
+        if (org, project) == (current_org or stand_in, current_project or stand_in):
+            return None
+    raise HTTPException(status_code=404, detail="No such org and project in the channel store.")
 
 
-def create_app(*, tmux_session: str | None = None) -> FastAPI:
+def create_app(
+    *, tmux_session: str | None = None, allow_hosts: tuple[str, ...] = ()
+) -> FastAPI:
     """Build the dashboard with an optional, explicit tmux control capability.
 
     Without ``tmux_session`` the dashboard remains useful for channels and
     status, but every route that would read from or write to tmux fails closed.
     The value is captured at construction so a later cwd/config change cannot
     silently move the control surface to another session.
+
+    ``allow_hosts`` names hosts, besides IP addresses and localhost, that the
+    browser may use to reach the dashboard (see synapt.dashboard.gate).
     """
     app = FastAPI(title="synapt dashboard", docs_url=None, redoc_url=None)
+    app.add_middleware(
+        HostOriginGate,
+        allow_hosts=frozenset(check_allow_host(name) for name in allow_hosts),
+    )
 
     def scoped_tmux_target(name: str) -> str:
         session = _require_tmux_session(tmux_session)
@@ -711,6 +810,7 @@ def create_app(*, tmux_session: str | None = None) -> FastAPI:
         org: str | None = None,
         project: str | None = None,
     ):
+        _check_channel_name(channel)
         ch_dir = _channels_dir_for(org, project)
         msgs = channel_messages_json(
             channel=channel, limit=limit, since=since, channels_dir=ch_dir
@@ -722,12 +822,13 @@ def create_app(*, tmux_session: str | None = None) -> FastAPI:
         path = _resolve_attachment_path(attachment_path)
         if not path.is_file():
             raise HTTPException(status_code=404, detail="Attachment not found")
-        return FileResponse(path)
+        return _attachment_response(path)
 
     _dashboard_joined: set[tuple[str, str]] = set()
 
     @app.post("/api/join/{channel}")
     async def api_join(channel: str, name: str = Form("dashboard")):
+        _check_channel_name(channel)
         _ensure_dashboard_join(_dashboard_joined, channel=channel, name=name)
         return {"ok": True}
 
@@ -741,13 +842,14 @@ def create_app(*, tmux_session: str | None = None) -> FastAPI:
         attachment: UploadFile | None = File(None),
     ):
         agent_name = "dashboard"
+        _check_channel_name(channel)
         ch_dir = _channels_dir_for(org or None, project or None)
         _ensure_dashboard_join(_dashboard_joined, channel=channel, name=name)
 
         attachment_paths: list[str] | None = None
         tmp_path: Path | None = None
         if attachment is not None and attachment.filename:
-            suffix = Path(attachment.filename).suffix
+            _stem, suffix = _safe_upload_name(attachment.filename)
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 shutil.copyfileobj(attachment.file, tmp)
                 tmp_path = Path(tmp.name)
@@ -775,6 +877,7 @@ def create_app(*, tmux_session: str | None = None) -> FastAPI:
         org: str | None = None,
         project: str | None = None,
     ):
+        _check_channel_name(channel)
         ch_dir = _channels_dir_for(org, project)
 
         async def generate():
@@ -878,8 +981,7 @@ def create_app(*, tmux_session: str | None = None) -> FastAPI:
         target = resolve_tmux_target(name)
         if not file.filename:
             raise HTTPException(status_code=400, detail="No file provided")
-        suffix = Path(file.filename).suffix
-        stem = Path(file.filename).stem
+        stem, suffix = _safe_upload_name(file.filename)
         # Unique filename to avoid collisions
         ts = int(time.time())
         dest = _UPLOAD_DIR / f"{stem}-{ts}{suffix}"
@@ -947,6 +1049,8 @@ def create_app(*, tmux_session: str | None = None) -> FastAPI:
     @app.get("/api/agent/{name}/output")
     async def api_agent_output(request: Request, name: str, lines: int = 50):
         """Stream agent output from pipe-pane log file via SSE."""
+        if not _plain_name(name):
+            raise HTTPException(status_code=400, detail="An agent name is one plain name, with no slash, backslash or '..'.")
         # Resolve log path from team.db or convention
         log_dir = project_data_dir() / ".." / "logs" / name
         log_path = log_dir / "output.log"
@@ -1007,10 +1111,6 @@ def create_app(*, tmux_session: str | None = None) -> FastAPI:
             return resp
         except FileNotFoundError:
             return {"agent": name, "content": "", "error": "tmux not available"}
-
-    # -----------------------------------------------------------------
-    # Terminal pop-out: xterm.js + WebSocket bridge to tmux
-    # -----------------------------------------------------------------
 
     # ------------------------------------------------------------------
     # Memento portal — four polaroids, one per agent, chat inside the frame.
@@ -1604,17 +1704,24 @@ def create_app(*, tmux_session: str | None = None) -> FastAPI:
         return {"agent": name, "reachable": bool(entries), "act1": act1, "act3": q, "generated": generated}
 
     @app.get("/memento/leonard/{name}")
-    async def memento_leonard(name: str, asof: str = "", smart: int = 1):
+    async def memento_leonard(request: Request, name: str, asof: str = "", smart: int = 1):
         """The Leonard Test for a being, staged from live journal memory.
 
         ?asof=YYYY-MM-DD scopes memory to on/before that day; ?smart=0 forces the
         fixed template questions (deterministic) instead of the live 3B-generated
         ones. Runs in a thread so the model call never blocks the event loop.
+
+        The model is asked only when the request carries X-Synapt-Page: 1, which
+        the dashboard's own page sends.  A picture, script tag, link or form on
+        another site cannot set a header, and over plain http to an address other
+        than this machine a browser may send no Sec-Fetch-Site for the gate to
+        read; without the header the answer is the fixed questions, as smart=0.
         """
         safe = re.sub(r"[^a-z]", "", name.lower())
         asof_d = asof if re.match(r"^\d{4}-\d{2}-\d{2}$", asof) else None
+        ask_model = bool(smart) and request.headers.get(_PAGE_HEADER) == "1"
         # run on the handler thread (not a worker pool): MLX must stay single-threaded
-        return _memento_leonard(safe, asof_d, bool(smart))
+        return _memento_leonard(safe, asof_d, ask_model)
 
     # -----------------------------------------------------------------
     # Live Console (the demo stage): coordinator-primary mission control
@@ -2166,10 +2273,14 @@ def create_app(*, tmux_session: str | None = None) -> FastAPI:
         for tm in _MEMENTO_TEAMS:
             for a in tm["agents"]:
                 authored = a.get("authored", True)
+                # The roster is built in, but every value is escaped all the same.
+                name, label, note = escape(a["name"]), escape(a["label"]), escape(a["note"])
+                lower, tilt = escape(a["label"].lower()), escape(str(a["tilt"]))
+                team, team_label = escape(tm["team"]), escape(tm["label"])
                 pend = "" if authored else " pending"
                 if authored:
                     photo_inner = (
-                        f'<img src="/memento/portrait/{a["name"]}" alt="{a["label"]}"\n'
+                        f'<img src="/memento/portrait/{name}" alt="{label}"\n'
                         '                     onerror="this.style.display=\'none\';'
                         'this.parentElement.classList.add(\'noimg\')">'
                     )
@@ -2181,24 +2292,24 @@ def create_app(*, tmux_session: str | None = None) -> FastAPI:
                         '<span class="pendlabel">mark not yet authored</span></div>'
                     )
                 cards.append(f'''
-              <div class="polaroid{pend}" style="--tilt:{a["tilt"]}deg" data-agent="{a["name"]}" data-team="{tm["team"]}" data-view="stickies">
+              <div class="polaroid{pend}" style="--tilt:{tilt}deg" data-agent="{name}" data-team="{team}" data-view="stickies">
                 <div class="tape"></div>
-                <div class="team-tag">{tm["label"]}</div>
+                <div class="team-tag">{team_label}</div>
                 <div class="photo">
                   {photo_inner}
                 </div>
                 <div class="caption">
-                  <span class="cname">{a["label"]}</span>
-                  <span class="cnote">— {a["note"]}</span>
+                  <span class="cname">{label}</span>
+                  <span class="cnote">— {note}</span>
                 </div>
                 <div class="viewtoggle" role="group" aria-label="card view">
-                  <button type="button" class="vt" data-agent="{a["name"]}" data-view="stickies" title="what {a["label"].lower()} remembers">notes</button>
-                  <button type="button" class="vt" data-agent="{a["name"]}" data-view="chat" title="what {a["label"].lower()} is working on">chat</button>
+                  <button type="button" class="vt" data-agent="{name}" data-view="stickies" title="what {lower} remembers">notes</button>
+                  <button type="button" class="vt" data-agent="{name}" data-view="chat" title="what {lower} is working on">chat</button>
                 </div>
-                <div class="provstrip" id="prov-{a["name"]}" aria-label="what {a["label"].lower()} remembers"></div>
-                <pre class="chat" id="chat-{a["name"]}">…</pre>
-                <form class="talk" data-agent="{a["name"]}">
-                  <input type="text" placeholder="say something to {a["label"].lower()}…" autocomplete="off">
+                <div class="provstrip" id="prov-{name}" aria-label="what {lower} remembers"></div>
+                <pre class="chat" id="chat-{name}">…</pre>
+                <form class="talk" data-agent="{name}">
+                  <input type="text" placeholder="say something to {lower}…" autocomplete="off">
                 </form>
               </div>''')
         cards_html = '<div class="canvas" id="canvas">' + "".join(cards) + '</div>'
@@ -2682,9 +2793,11 @@ __CARDS__
     const explicitTemplates = params.get("smart") === "0";
     const wantGenerated = !explicitTemplates;   // the 3B "Asked live" section
     const leoURL = s => "/memento/leonard/" + agent + "?smart=" + s + (_asof ? "&asof=" + encodeURIComponent(_asof) : "");
+    // the server asks the model only for a request that carries this page's header
+    const leoGet = s => fetch(leoURL(s), {headers: {"X-Synapt-Page": "1"}});
     let d;
     // static acts come from a fast smart=0 fetch (no model wait); still renders it all at once.
-    try { d = await (await fetch(leoURL(still ? 1 : 0))).json(); }
+    try { d = await (await leoGet(still ? 1 : 0)).json(); }
     catch (e) { add('could not reach memory.'); _lnRunning = false; return; }
     if (!d.reachable || !d.act1) {
       add('<div style="text-align:center;color:#8b8375">' + escProv(agent)
@@ -2747,7 +2860,7 @@ __CARDS__
       };
       if (still) { renderGen(d.generated); }
       else {
-        fetch(leoURL(1)).then(r => r.json()).then(sd => renderGen(sd.generated))
+        leoGet(1).then(r => r.json()).then(sd => renderGen(sd.generated))
           .catch(() => { const l = document.getElementById("ln-genload"); if (l) l.textContent = "(model unavailable)"; });
       }
     }
@@ -2964,329 +3077,21 @@ __CARDS__
 </body></html>'''
         return HTMLResponse(page.replace("__CARDS__", cards_html))
 
-    @app.get("/terminal/{name}")
-    async def terminal_page(name: str):
-        """Serve the xterm.js terminal pop-out page."""
-        html = _TERMINAL_HTML.replace("{{AGENT_NAME}}", name)
-        return HTMLResponse(html)
-
-    @app.websocket("/ws/terminal/{name}")
-    async def terminal_ws(websocket: WebSocket, name: str):
-        """WebSocket bridge: tmux capture-pane -> client, client input -> tmux send-keys."""
-        try:
-            target = scoped_tmux_target(name)
-        except TmuxTargetScopeError as exc:
-            await websocket.close(code=1008, reason=str(exc))
-            return
-        await websocket.accept()
-        is_codex = name in _CODEX_AGENTS
-
-        async def send_snapshots():
-            """Poll tmux and push ANSI output to the client."""
-            last_content = ""
-            while True:
-                try:
-                    result = subprocess.run(
-                        ["tmux", "capture-pane", "-t", target, "-p", "-e",
-                         "-S", "-200"],
-                        capture_output=True, text=True, timeout=5,
-                    )
-                    if result.returncode == 0 and result.stdout != last_content:
-                        last_content = result.stdout
-                        cur = subprocess.run(
-                            ["tmux", "display-message", "-t", target, "-p",
-                             "#{cursor_x} #{cursor_y} #{pane_width} #{pane_height}"],
-                            capture_output=True, text=True, timeout=3,
-                        )
-                        cursor_info = {}
-                        if cur.returncode == 0:
-                            parts = cur.stdout.strip().split()
-                            if len(parts) == 4:
-                                cursor_info = {
-                                    "cx": int(parts[0]), "cy": int(parts[1]),
-                                    "w": int(parts[2]), "h": int(parts[3]),
-                                }
-                        await websocket.send_json({
-                            "type": "output",
-                            "content": last_content,
-                            **cursor_info,
-                        })
-                except Exception:
-                    break
-                await asyncio.sleep(0.3)
-
-        async def receive_input():
-            """Read client keystrokes and forward to tmux."""
-            while True:
-                try:
-                    msg = await websocket.receive_json()
-                except Exception:
-                    break
-                msg_type = msg.get("type", "")
-                if msg_type == "input":
-                    text = msg.get("text", "")
-                    if text:
-                        subprocess.run(
-                            ["tmux", "send-keys", "-t", target, text, "Enter"],
-                            capture_output=True, timeout=5,
-                        )
-                        if is_codex:
-                            await asyncio.sleep(0.3)
-                            subprocess.run(
-                                ["tmux", "send-keys", "-t", target, "Enter"],
-                                capture_output=True, timeout=5,
-                            )
-                    else:
-                        # Bare enter
-                        subprocess.run(
-                            ["tmux", "send-keys", "-t", target, "Enter"],
-                            capture_output=True, timeout=5,
-                        )
-                elif msg_type == "key":
-                    key = msg.get("key", "")
-                    if key in _ALLOWED_KEYS:
-                        subprocess.run(
-                            ["tmux", "send-keys", "-t", target, key],
-                            capture_output=True, timeout=5,
-                        )
-
-        sender = asyncio.create_task(send_snapshots())
-        try:
-            await receive_input()
-        finally:
-            sender.cancel()
-
     return app
-
-
-# ---------------------------------------------------------------------------
-# xterm.js terminal page (inline HTML)
-# ---------------------------------------------------------------------------
-
-_TERMINAL_HTML = """<!DOCTYPE html>
-<html><head>
-<meta charset="utf-8">
-<title>Terminal: {{AGENT_NAME}}</title>
-<link rel="stylesheet" href="https://unpkg.com/@xterm/xterm@5.5.0/css/xterm.css">
-<script src="https://unpkg.com/@xterm/xterm@5.5.0/lib/xterm.js"></script>
-<script src="https://unpkg.com/@xterm/addon-fit@0.10.0/lib/addon-fit.js"></script>
-<style>
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  body {
-    background: #141420;
-    display: flex;
-    flex-direction: column;
-    height: 100vh;
-    overflow: hidden;
-    font-family: 'SF Mono', 'Fira Code', monospace;
-  }
-  #header {
-    padding: 6px 16px;
-    background: #1a1d27;
-    border-bottom: 1px solid #2a2d3a;
-    color: #8b5cf6;
-    font-size: 12px;
-    font-weight: 600;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-shrink: 0;
-  }
-  #header .status { color: #71717a; font-weight: 400; }
-  #header .status.connected { color: #4ade80; }
-  #terminal-container {
-    flex: 1;
-    padding: 4px;
-    overflow: hidden;
-  }
-  #input-bar {
-    display: flex;
-    gap: 8px;
-    padding: 8px 16px;
-    border-top: 1px solid #2a2d3a;
-    background: #1a1d27;
-    flex-shrink: 0;
-  }
-  #input-bar input {
-    flex: 1;
-    background: #0f1117;
-    color: #e4e4e7;
-    border: 1px solid #2a2d3a;
-    padding: 8px 12px;
-    border-radius: 6px;
-    font-family: inherit;
-    font-size: 13px;
-    outline: none;
-  }
-  #input-bar input:focus { border-color: #8b5cf6; }
-  #input-bar button {
-    background: #8b5cf6;
-    color: white;
-    border: none;
-    padding: 8px 16px;
-    border-radius: 6px;
-    cursor: pointer;
-    font-family: inherit;
-    font-size: 13px;
-    font-weight: 600;
-  }
-  .key-bar {
-    display: flex;
-    gap: 4px;
-    padding: 6px 16px;
-    border-top: 1px solid #2a2d3a;
-    background: #1a1d27;
-    flex-wrap: wrap;
-    align-items: center;
-    flex-shrink: 0;
-  }
-  .key-bar .kl { font-size: 10px; color: #71717a; margin-right: 4px; }
-  .key-bar button {
-    background: #0f1117;
-    border: 1px solid #2a2d3a;
-    color: #e4e4e7;
-    padding: 3px 10px;
-    border-radius: 4px;
-    font-family: inherit;
-    font-size: 11px;
-    cursor: pointer;
-  }
-  .key-bar button:hover { border-color: #8b5cf6; color: #8b5cf6; }
-  .key-bar .ks { width: 1px; height: 18px; background: #2a2d3a; margin: 0 4px; }
-</style>
-</head>
-<body>
-<div id="header">
-  <span>Terminal: {{AGENT_NAME}}</span>
-  <span class="status" id="status">connecting...</span>
-</div>
-<div id="terminal-container"></div>
-<div class="key-bar">
-  <span class="kl">Keys:</span>
-  <button data-key="Enter">Enter</button><button data-key="Escape">Esc</button>
-  <button data-key="y">y</button><button data-key="n">n</button>
-  <div class="ks"></div>
-  <button data-key="Up">Up</button><button data-key="Down">Down</button><button data-key="Tab">Tab</button>
-  <div class="ks"></div>
-  <button data-key="C-c">^C</button><button data-key="C-d">^D</button><button data-key="q">q</button>
-</div>
-<div id="input-bar">
-  <input type="text" id="inp" placeholder="Send to {{AGENT_NAME}}..." autocomplete="off" autofocus>
-  <button id="btn">Send</button>
-</div>
-<script>
-var agentName = '{{AGENT_NAME}}';
-var term = new Terminal({
-  theme: {
-    background: '#141420',
-    foreground: '#e4e4e7',
-    cursor: '#8b5cf6',
-    cursorAccent: '#141420',
-    selectionBackground: 'rgba(139,92,246,0.3)',
-    black: '#000000', red: '#cc0000', green: '#00aa00', yellow: '#aaaa00',
-    blue: '#5555ff', magenta: '#aa00aa', cyan: '#00aaaa', white: '#aaaaaa',
-    brightBlack: '#555555', brightRed: '#ff5555', brightGreen: '#55ff55',
-    brightYellow: '#ffff55', brightBlue: '#5555ff', brightMagenta: '#ff55ff',
-    brightCyan: '#55ffff', brightWhite: '#ffffff',
-  },
-  fontFamily: "'SF Mono', 'Fira Code', 'Cascadia Code', monospace",
-  fontSize: 13,
-  cursorBlink: true,
-  cursorStyle: 'block',
-  scrollback: 5000,
-  convertEol: true,
-});
-
-var fitAddon = new FitAddon.FitAddon();
-term.loadAddon(fitAddon);
-term.open(document.getElementById('terminal-container'));
-fitAddon.fit();
-window.addEventListener('resize', function() { fitAddon.fit(); });
-
-// WebSocket connection
-var wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-var ws = new WebSocket(wsProto + '//' + location.host + '/ws/terminal/' + agentName);
-var statusEl = document.getElementById('status');
-
-ws.onopen = function() {
-  statusEl.textContent = 'connected';
-  statusEl.className = 'status connected';
-};
-ws.onclose = function() {
-  statusEl.textContent = 'disconnected';
-  statusEl.className = 'status';
-};
-ws.onerror = function() {
-  statusEl.textContent = 'error';
-  statusEl.className = 'status';
-};
-
-// Receive output from server
-ws.onmessage = function(evt) {
-  try {
-    var msg = JSON.parse(evt.data);
-    if (msg.type === 'output' && msg.content) {
-      // Clear and rewrite terminal with new content
-      term.reset();
-      term.write(msg.content);
-      // Position cursor if we have coordinates
-      if (typeof msg.cy === 'number' && typeof msg.cx === 'number' && msg.h) {
-        // Move cursor to the right position in the visible area
-        var visibleStart = msg.content.split('\\n').length - msg.h;
-        if (visibleStart < 0) visibleStart = 0;
-        // xterm handles cursor positioning from the content itself
-      }
-    }
-  } catch(e) {}
-};
-
-// Send text input
-function send() {
-  var inp = document.getElementById('inp');
-  if (!inp.value.trim() && ws.readyState === 1) {
-    ws.send(JSON.stringify({ type: 'input', text: '' }));
-    return;
-  }
-  if (inp.value.trim() && ws.readyState === 1) {
-    ws.send(JSON.stringify({ type: 'input', text: inp.value }));
-    inp.value = '';
-  }
-}
-document.getElementById('btn').addEventListener('click', send);
-
-// Key forwarding from input field
-var km = {ArrowUp:'Up',ArrowDown:'Down',ArrowLeft:'Left',ArrowRight:'Right',
-           Escape:'Escape',Tab:'Tab',Enter:'Enter'};
-document.getElementById('inp').addEventListener('keydown', function(e) {
-  var inp = document.getElementById('inp');
-  var k = km[e.key];
-  if (k && !inp.value.trim() && ws.readyState === 1) {
-    e.preventDefault();
-    if (e.key === 'Enter') {
-      ws.send(JSON.stringify({ type: 'input', text: '' }));
-    } else {
-      ws.send(JSON.stringify({ type: 'key', key: k }));
-    }
-    return;
-  }
-  if (e.key === 'Enter') { e.preventDefault(); send(); }
-});
-
-// Key palette
-document.querySelector('.key-bar').addEventListener('click', function(e) {
-  var b = e.target.closest('button[data-key]');
-  if (b && ws.readyState === 1) {
-    ws.send(JSON.stringify({ type: 'key', key: b.dataset.key }));
-  }
-});
-</script>
-</body>
-</html>"""
 
 
 # ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
+
+
+def _allow_host_arg(value: str) -> str:
+    import argparse
+
+    try:
+        return check_allow_host(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def main():
@@ -3301,6 +3106,18 @@ def main():
         help=(
             "Explicit tmux session the dashboard may control. "
             "Without it, tmux routes are disabled."
+        ),
+    )
+    parser.add_argument(
+        "--allow-host",
+        action="append",
+        default=[],
+        type=_allow_host_arg,
+        metavar="NAME",
+        help=(
+            "Also accept requests addressed to this host name, for example when "
+            "the dashboard is opened through a proxy or by a machine name. "
+            "IP addresses and localhost are always accepted. Repeatable."
         ),
     )
     group = parser.add_mutually_exclusive_group()
@@ -3327,7 +3144,9 @@ def main():
         import uvicorn
 
         uvicorn.run(
-            create_app(tmux_session=args.tmux_session),
+            create_app(
+                tmux_session=args.tmux_session, allow_hosts=tuple(args.allow_host)
+            ),
             host=args.host,
             port=args.port,
             log_level="warning",
@@ -3339,6 +3158,7 @@ def main():
         port=args.port,
         no_open=args.no_open,
         tmux_session=args.tmux_session,
+        allow_hosts=tuple(args.allow_host),
     )
     print(f"synapt dashboard: {url} (pid {pid})")
 

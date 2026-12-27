@@ -4,6 +4,44 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+## [0.31.2] - 2026-12-27
+
+### Security
+- **The dashboard answers only its own page.** It has no login and listens on your machine, so
+  until now a page on any other site, open in the same browser, could post to it (a channel line,
+  a join, and with `--tmux-session` keys typed into an agent's pane), open its websocket, or reach
+  it under a name of its own pointed at 127.0.0.1 and read what it shows. It now refuses a request
+  addressed to a host name other than an IP address or `localhost` (400), one sent from a page on
+  another site or another port, or from a page with no origin (403), and a change the browser marks
+  as sent by another site (403). curl and scripts, which send none of these headers, work as
+  before, and a link from another page still opens the dashboard. If you open the dashboard by a
+  machine name or through a proxy, start it with `--allow-host NAME` (repeatable); opening it by
+  its LAN address or through a forwarded port on localhost needs nothing.
+- **A dashboard address loaded by another site is refused when the browser marks it so.** A page
+  elsewhere could load a dashboard address as a picture or a script, which ran the request without
+  reading the answer; any request the browser marks as sent by another site is now refused (403),
+  except a person opening the dashboard's pages (`/`, `/console`, `/memento`) from a link. A
+  browser sends that mark only to an https address or to this machine (`localhost`, 127.0.0.1), so
+  over plain http to a LAN address or a machine name it may send none, and such a load is not
+  refused. The Leonard Test on `/memento` now asks the model only when the dashboard's own page
+  asks; any other request gets the fixed questions, as `?smart=0` gives.
+- **No other site can show the dashboard inside a frame.** Its pages and answers now tell the browser that
+  only the dashboard's own pages may frame it, so a page elsewhere cannot lay it under its own and
+  lead your clicks onto it.
+- **With `--host` set to another address than this machine, anyone on that network can still use
+  the dashboard**, since it has no login; these checks stop other sites in your browser, not other
+  people. Do not do that on a network you do not trust.
+- **The dashboard draws every name as text.** A channel, org, project or member name holding
+  HTML could run as script in the dashboard's page; such names are now shown as they are written.
+- **Attachments that are not pictures download instead of opening in the dashboard.** png, jpg,
+  jpeg, gif and webp are shown in the page as before; any other file, a text file, svg and bmp
+  included, is now saved as a download when you open it.
+- **The dashboard keeps to the channel store.** An org or project it is asked for must already be a
+  folder in the store; one that is not there is answered with 404 and no folder is made. Channel
+  and agent names holding a slash, a backslash or `..` are refused.
+- **The dashboard's `/terminal` page is gone.** Nothing linked to it; the agent panel's pop-out
+  window does the same work.
+
 ## [0.31.1] - 2026-12-26
 
 After the update, restart your agents: a recall from before it that is still running can
