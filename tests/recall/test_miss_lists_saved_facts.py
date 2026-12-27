@@ -24,17 +24,19 @@ QUICK_EMPTY = (
 )
 SEARCH_EMPTY = "No results found — index is empty. Run `recall_setup` or `recall_build` first."
 PROCEED = "Proceeding fresh is reasonable after this keyword check."
+UNREADABLE = "The saved facts could not be read, so none are listed."
 
 
 def head(n):
     return HEAD.format(n=n, facts="fact exists" if n == 1 else "facts exist")
 
 
-def fact(i, content, status="active", day=None):
+def fact(i, content, status="active", day=None, valid_until=None):
     stamp = f"2026-11-{(day or i % 28 + 1):02d}T10:{i % 60:02d}:00+00:00"
     return {
         "id": f"kn-{i:03d}", "content": content, "category": "fact", "confidence": 0.8,
         "source_sessions": [], "created_at": stamp, "updated_at": stamp, "status": status, "tags": [],
+        "valid_until": valid_until,
     }
 
 
@@ -62,9 +64,9 @@ def quick(index, query):
         return server.recall_quick(query)
 
 
-def search(index, query):
+def search(index, query, **kw):
     with served(index):
-        return server.recall_search(query)
+        return server.recall_search(query, **kw)
 
 
 def hook(index, query):
@@ -103,15 +105,15 @@ def lines_of(total, first="x"):
 
 
 @BOTH
-def test_a_list_of_exactly_2000_characters_is_listed(tmp_path, ask):
-    out = ask(store(tmp_path, lines_of(2000)), "who approves holiday requests")
+def test_a_list_of_exactly_4000_characters_is_listed(tmp_path, ask):
+    out = ask(store(tmp_path, lines_of(4000)), "who approves holiday requests")
     assert f"{head(4)} All 4:" in out
     assert "x" * 98 in out and "w" * 50 in out
 
 
 @BOTH
 def test_one_character_more_gives_the_count_and_no_fact(tmp_path, ask):
-    out = ask(store(tmp_path, lines_of(2001)), "who approves holiday requests")
+    out = ask(store(tmp_path, lines_of(4001)), "who approves holiday requests")
     assert f"{head(4)}{TOO_MANY}" in out
     for letter in "xyzw":
         assert letter * 20 not in out
@@ -119,7 +121,7 @@ def test_one_character_more_gives_the_count_and_no_fact(tmp_path, ask):
 
 @BOTH
 def test_the_limit_counts_characters_not_bytes(tmp_path, ask):
-    out = ask(store(tmp_path, lines_of(2000, first="é")), "who approves holiday requests")
+    out = ask(store(tmp_path, lines_of(4000, first="é")), "who approves holiday requests")
     assert len(("é" * 98).encode("utf-8")) == 196
     assert f"{head(4)} All 4:" in out
     assert "é" * 98 in out
@@ -237,15 +239,10 @@ def test_both_tools_print_the_one_helper(tmp_path, ask):
     assert "HELPER-MARK" in out
 
 
-def test_the_note_keeps_the_date_filter_line():
-    diag = SearchDiagnostics(reason="no_matches", date_filter_active=True)
-    out = diag.format_message(facts_note="NOTE")
-    assert out.splitlines() == [
-        "No results found — no chunks matched your query terms.",
-        "  Index: 0 chunks across 0 sessions",
-        "  Note: date filter was active — try widening the date range",
-        "NOTE",
-    ]
+def test_unreadable_facts_keep_the_message_and_say_so():
+    for reason in ("empty_index", "no_matches"):
+        diag = SearchDiagnostics(reason=reason)
+        assert diag.format_message(facts_note=UNREADABLE) == f"{diag.format_message()}\n{UNREADABLE}"
 
 
 def test_no_store_and_no_fact_give_no_note(tmp_path):
@@ -257,7 +254,155 @@ def test_no_store_and_no_fact_give_no_note(tmp_path):
 
 def test_quick_says_a_miss_may_list_the_saved_facts():
     doc = " ".join(server.recall_quick.__doc__.split())
-    assert "A miss on a store with saved facts may list them (up to 2000 characters more)." in doc
+    assert "A miss on a store with saved facts may list them (up to 4000 characters more)." in doc
+
+
+# End dates are written in, far from any clock: 2001 has passed and 2099 has not, whenever a row runs.
+PASSED = "2001-01-01T00:00:00+00:00"
+FUTURE = "2099-12-31T00:00:00+00:00"
+
+
+@BOTH
+def test_a_fact_whose_end_date_passed_is_not_listed_or_counted(tmp_path, ask):
+    facts = [fact(1, "the kettle is descaled weekly", valid_until=PASSED), fact(2, "the van is green")]
+    out = ask(store(tmp_path, facts), "who approves holiday requests")
+    assert f"{head(1)} All 1:\n- the van is green" in out
+    assert "kettle" not in out
+
+
+@BOTH
+def test_a_fact_with_a_far_end_date_is_listed(tmp_path, ask):
+    out = ask(store(tmp_path, [fact(1, "the van is green", valid_until=FUTURE)]), "who approves holiday requests")
+    assert f"{head(1)} All 1:\n- the van is green" in out
+
+
+def unlisted(ask, index, query, **kw):
+    """Today's answer: the same ask with no note at all."""
+    with patch("synapt.recall.server.saved_facts_note", return_value=""):
+        return ask(index, query, **kw)
+
+
+@BOTH
+def test_a_store_with_only_an_expired_fact_answers_as_one_with_no_listable_fact(tmp_path, ask):
+    # Not the empty-store text: an active fact, expired or not, already takes the no-match answer today.
+    q = "who approves holiday requests"
+    expired = store(tmp_path, [fact(1, "the kettle is descaled weekly", valid_until=PASSED)])
+    out = ask(expired, q)
+    assert out == unlisted(ask, expired, q)
+    assert "not meaning" not in out and "kettle" not in out
+
+
+def test_the_expiry_switch_lists_what_the_search_then_shows(tmp_path, monkeypatch):
+    monkeypatch.setenv("SYNAPT_DISABLE_KNOWLEDGE_EXPIRY", "1")
+    out = quick(store(tmp_path, [fact(1, "the kettle is descaled weekly", valid_until=PASSED)]), "holiday requests")
+    assert f"{head(1)} All 1:\n- the kettle is descaled weekly" in out
+
+
+def test_the_search_still_leaves_an_expired_fact_out(tmp_path, monkeypatch):
+    # Both facts match the words, so the answer is the search's own, not a miss with a list.
+    facts = [fact(1, "the kettle is descaled weekly", valid_until=PASSED), fact(2, "the kettle is descaled monthly")]
+    out = search(store(tmp_path, facts), "kettle descaled")
+    assert "Past session context" in out and "not meaning" not in out
+    assert "the kettle is descaled monthly" in out
+    assert "descaled weekly" not in out
+    monkeypatch.setenv("SYNAPT_DISABLE_KNOWLEDGE_EXPIRY", "1")
+    out = search(store(tmp_path, facts), "kettle descaled")
+    assert "Past session context" in out and "the kettle is descaled weekly" in out
+
+
+@pytest.mark.parametrize("bound", [
+    {"after": "2026-01-01"}, {"before": "2030-01-01"}, {"after": "2026-01-01", "before": "2030-01-01"},
+    {"min_confidence": 0.5},
+], ids=["after", "before", "both-dates", "min-confidence"])
+def test_a_narrowed_search_gives_no_list_and_no_count(tmp_path, bound):
+    q = "who approves holiday requests"
+    index = store(tmp_path, THREE)
+    out = search(index, q, **bound)
+    assert out == unlisted(search, index, q, **bound)
+    assert "not meaning" not in out and "Leave is signed off" not in out
+
+
+def test_a_date_range_taken_from_the_query_gives_no_list(tmp_path):
+    chunk = TranscriptChunk(
+        id="sess1:t0", session_id="sess1", timestamp="2026-03-10T09:00:00+00:00", turn_index=0,
+        user_text="we talked about kettles", assistant_text="the kettle is in the kitchen",
+    )
+    db = RecallDB(tmp_path / "recall.db")
+    db.save_knowledge_nodes(THREE)
+    index = TranscriptIndex([chunk], use_embeddings=False, cache_dir=tmp_path, db=db)
+    out = search(index, "who approved holiday requests in March 2026")
+    assert index._last_diagnostics.date_filter_active is True
+    assert "not meaning" not in out and "Leave is signed off" not in out
+
+
+def damaged(tmp_path):
+    index = store(tmp_path, THREE)
+    index._db._conn.execute("UPDATE knowledge SET tags = '{not json' WHERE id = 'kn-002'")
+    index._db._conn.commit()
+    return index
+
+
+@BOTH
+def test_a_damaged_fact_keeps_the_answer_and_says_so(tmp_path, ask):
+    q = "who approves holiday requests"
+    index = damaged(tmp_path)
+    out = ask(index, q)
+    today = unlisted(ask, index, q)
+    assert f"\n{UNREADABLE}\n" in out
+    assert out.replace(f"\n{UNREADABLE}", "", 1) == today
+    assert "Search failed" not in out and "Leave is signed off" not in out
+
+
+def test_unreadable_end_dates_take_away_the_note(tmp_path):
+    from synapt.recall.core import saved_facts_note
+
+    db = store(tmp_path, THREE)._db
+    with patch.object(db, "load_knowledge_end_dates", side_effect=__import__("sqlite3").DatabaseError("malformed")):
+        assert saved_facts_note(db) == UNREADABLE
+
+
+def many(n, expired=0):
+    return [fact(i + 1, "f", valid_until=PASSED if i < expired else None) for i in range(n)]
+
+
+def counted_loads(db):
+    loads = []
+    real = db.load_knowledge_nodes
+
+    def load(status):
+        loads.append(status)
+        return real(status)
+
+    return loads, patch.object(db, "load_knowledge_nodes", side_effect=load)
+
+
+@pytest.mark.parametrize("n,expired,loaded", [(1334, 0, False), (1333, 0, True), (1334, 1, True)],
+                         ids=["1334-loads-nothing", "1333-loads", "1334-one-expired-loads"])
+def test_too_many_facts_for_any_list_are_counted_before_loading(tmp_path, n, expired, loaded):
+    from synapt.recall.core import saved_facts_note
+
+    db = store(tmp_path, many(n, expired))._db
+    loads, patched = counted_loads(db)
+    with patched:
+        out = saved_facts_note(db)
+    assert out == f"{head(n - expired)}{TOO_MANY}"
+    assert bool(loads) is loaded, loads
+
+
+def test_put_down_facts_are_not_in_the_count_that_comes_first(tmp_path):
+    from synapt.recall.core import saved_facts_note
+
+    put_down = [fact(i + 2, "f", status="retracted") for i in range(1334)]
+    db = store(tmp_path, [fact(1, "the van is green")] + put_down)._db
+    assert saved_facts_note(db) == f"{head(1)} All 1:\n- the van is green"
+
+
+@BOTH
+def test_both_tools_count_a_large_store_without_loading_it(tmp_path, ask):
+    index = store(tmp_path, many(1334))
+    with patch.object(index._db, "load_knowledge_nodes", side_effect=AssertionError("loaded")):
+        out = ask(index, "who approves holiday requests")
+    assert f"{head(1334)}{TOO_MANY}" in out
 
 
 # Ten questions over fifty facts. Nine have an answer saved in other words; the tenth has none. Each row reads the
@@ -316,42 +461,29 @@ def grade(out, answer):
     return "nothing"
 
 
-# The miss lists the facts only when their lines fit: as written they come to 2051 characters, so each miss says how
-# many there are and lists none. A question that shares a word with a plain fact (password, use) gets that stray fact,
-# as before the change, and no list.
+# Both stores fit the 4000-character limit (as written, 2051 characters; four words, 1426), so each miss lists every
+# fact. A question that shares a word with a plain fact (password, use) gets that stray fact, as before the change,
+# and no list; the question with no saved answer gets the list and no answer in it.
 GRADES = {
-    False: {
-        "where do we keep the build logs": "nothing",
-        "who approves holiday requests": "nothing",
-        "what port does the api listen on": "nothing",
-        "how big can an upload be": "nothing",
-        "when is the payroll run": "nothing",
-        "which font is used for headings": "nothing",
-        "how are passwords stored": "wrong",
-        "what clock do summaries use": "wrong",
-        "who do I call when the site is down": "nothing",
-        "what colour is the company van": "nothing",
-    },
-    True: {
-        "where do we keep the build logs": "right",
-        "who approves holiday requests": "right",
-        "what port does the api listen on": "right",
-        "how big can an upload be": "right",
-        "when is the payroll run": "right",
-        "which font is used for headings": "right",
-        "how are passwords stored": "wrong",
-        "what clock do summaries use": "wrong",
-        "who do I call when the site is down": "right",
-        "what colour is the company van": "nothing",
-    },
+    "where do we keep the build logs": "right",
+    "who approves holiday requests": "right",
+    "what port does the api listen on": "right",
+    "how big can an upload be": "right",
+    "when is the payroll run": "right",
+    "which font is used for headings": "right",
+    "how are passwords stored": "wrong",
+    "what clock do summaries use": "wrong",
+    "who do I call when the site is down": "right",
+    "what colour is the company van": "nothing",
 }
 
 
+@BOTH
 @pytest.mark.parametrize("short", [False, True], ids=["as-written", "four-words"])
-def test_ten_questions_over_fifty_facts(tmp_path, short):
+def test_ten_questions_over_fifty_facts(tmp_path, short, ask):
     facts = fifty(short)
     listing = len("\n".join("- " + f["content"] for f in facts))
-    assert len(facts) == 50 and (listing > 2000) is not short, listing
+    assert len(facts) == 50 and listing == (1426 if short else 2051), listing
     index = store(tmp_path, facts)
-    grades = {q: grade(quick(index, q), a) for q, a in ANSWERS}
-    assert grades == GRADES[short]
+    grades = {q: grade(ask(index, q), a) for q, a in ANSWERS}
+    assert grades == GRADES

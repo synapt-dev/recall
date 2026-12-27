@@ -45,12 +45,14 @@ All notable changes to synapt are documented here.
   and `recall_search` used to answer "0 sessions across 0 chunks" over a store with fifty saved facts,
   and `recall_quick` added "Proceeding fresh is reasonable" and a hint to save the fact again. When
   the search matched by words alone and missed, both now say how many saved facts exist and that the
-  answer may be saved in other words, then list every fact that stands or is in question, newest
-  first, one line each, when the lines come to 2000 characters or fewer; above that they give the
-  count and ask for other words. `recall_quick` drops the two lines. A store whose only facts are in
-  question, which said the index was empty, now lists them. A store with no saved fact, or only facts
-  that were put down, answers as before, and so does a miss after a search by meaning. The
-  grep hook's fast path lists nothing.
+  answer may be saved in other words, then list every fact that stands or is in question and whose
+  end date has not passed, newest first, one line each, when the lines come to 4000 characters or
+  fewer; above that they give the count and ask for other words. `recall_quick` drops the two lines.
+  A store whose only facts are in question, which said the index was empty, now lists them. A store
+  with no saved fact, or only facts that were put down or have passed their end date, answers as
+  before, and so does a miss after a search by meaning, a search narrowed by a date bound (given
+  or taken from the query) or `min_confidence`, and the grep hook's fast path. Facts that cannot be read leave the answer as it
+  was, with a line that says so.
 
 ### Fixed
 - **A fact you had recall forget is no longer listed by the Anthropic memory tool.** A later session

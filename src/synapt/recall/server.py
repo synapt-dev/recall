@@ -62,6 +62,7 @@ from synapt.recall.core import (
     format_size,
     project_data_dir,
     project_index_dir,
+    SAVED_FACTS_UNREADABLE,
     saved_facts_note,
     working_folder,
 )
@@ -1495,7 +1496,9 @@ def recall_search(
         # Surface diagnostics explaining why search returned nothing
         diag = index._last_diagnostics
         if diag:
-            facts_note = _miss_facts_note(index, diag)
+            # A date bound or min_confidence narrows the facts the search looked at; it gets no list and no count.
+            narrowed = bool(after or before) or bool(min_confidence and min_confidence > 0)
+            facts_note = "" if narrowed else _miss_facts_note(index, diag)
             msg = diag.format_message(facts_note=facts_note) if facts_note else diag.format_message()
             if index._embedding_status == "unavailable":
                 msg += (
@@ -1529,7 +1532,7 @@ def recall_quick(query: str, detect_contradictions: bool = True, fresh: bool = F
     or recall_context for full detail.
 
     Cost: ~500 tokens, <100ms. Cheaper than guessing wrong. A miss on a
-    store with saved facts may list them (up to 2000 characters more).
+    store with saved facts may list them (up to 4000 characters more).
     Use BEFORE making assumptions about past work, decisions, or conventions.
 
     Args:
@@ -1683,7 +1686,9 @@ def _recall_quick_impl(
                 chunks += "s"
             # The hook's fast path (semantic_fallback off) never lists facts: it runs in a 500 ms budget.
             facts_note = _miss_facts_note(index, diag) if semantic_fallback else ""
-            if facts_note:
+            # Facts that cannot be read leave today's answer, with a line that says so.
+            unreadable = f"\n{facts_note}" if facts_note == SAVED_FACTS_UNREADABLE else ""
+            if facts_note and not unreadable:
                 coverage = f"searched {sessions} across {chunks}"
                 if diag.oldest_indexed_at:
                     coverage += f", indexed back to {diag.oldest_indexed_at}"
@@ -1697,14 +1702,14 @@ def _recall_quick_impl(
                     f"The keyword check had {sessions} across {chunks}.\n"
                     "Verified absence unavailable because there was no indexed "
                     "corpus to search."
-                ), freshness_line)
+                ) + unreadable, freshness_line)
             if diag.reason == "no_matches":
                 if not chunks_searched:
                     held = f"the index holds {sessions} across {chunks}"
                     if diag.oldest_indexed_at:
                         held += f", indexed back to {diag.oldest_indexed_at}"
                     return _with_query_freshness(
-                        no_chunk_search_message(query, held), freshness_line,
+                        no_chunk_search_message(query, held) + unreadable, freshness_line,
                     )
                 coverage = f"searched {sessions} across {chunks}"
                 if diag.oldest_indexed_at:
@@ -1715,10 +1720,10 @@ def _recall_quick_impl(
                     else "semantic search was not used"
                 )
                 return _with_query_freshness(
-                    no_match_message(query, coverage, semantic_note),
+                    no_match_message(query, coverage, semantic_note) + unreadable,
                     freshness_line,
                 )
-            return _with_query_freshness(diag.format_message(), freshness_line)
+            return _with_query_freshness(diag.format_message() + unreadable, freshness_line)
         return _with_query_freshness("No results found.", freshness_line)
     except Exception as exc:
         return _with_query_freshness(f"Search failed: {_failure_text(exc)}", freshness_line)
@@ -1737,8 +1742,13 @@ def no_chunk_search_message(query: str, held: str) -> str:
 
 def _miss_facts_note(index, diag) -> str:
     """saved_facts_note() for a miss of `index`, or "" when the miss was not by
-    words alone: a meaning search that ran and missed has already looked past the words."""
-    if diag.reason not in ("empty_index", "no_matches") or diag.semantic_search_used:
+    words alone: a meaning search that ran and missed has already looked past the words.
+    A date range taken from the query bounds the facts too, so it gets no list either."""
+    if (
+        diag.reason not in ("empty_index", "no_matches")
+        or diag.semantic_search_used
+        or diag.date_filter_active
+    ):
         return ""
     return saved_facts_note(getattr(index, "_db", None))
 
