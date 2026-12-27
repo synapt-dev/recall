@@ -44,6 +44,11 @@ def _isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    # The start after a compaction writes its run row to the store; keep it out of the checkout.
+    root = tmp_path / "root"
+    root.mkdir()
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(root))
+    monkeypatch.delenv("GRIPSPACE_ROOT", raising=False)
     clear_config_cache()
     yield home
     clear_config_cache()
@@ -147,7 +152,8 @@ def test_l1_forty_rows_person_words_newest_first_then_agent_without_the_last(tmp
 
 
 def test_l2_older_marker_says_nothing_about_this_compaction(tmp_path, monkeypatch, capsys):
-    """Rows after an older marker are this compaction's rows, even the ones that marker named as kept."""
+    """An older marker's ids say nothing about this compaction: the rows it named as kept are shown, and the
+    read goes on past it. A resumed copy holds one message twice (same words, same time): shown once."""
     chat = write_chat(tmp_path / "chat.jsonl", [
         with_id(person("OLDWORD summarized at the compaction before", 1), "o1"),
         with_id(person("KEPTLASTTIME kept at the compaction before", 2), "o2"),
@@ -158,8 +164,8 @@ def test_l2_older_marker_says_nothing_about_this_compaction(tmp_path, monkeypatc
         with_id(agent("AGENTLAST still in view", 6), "u3"),
     ])
     out = start(monkeypatch, capsys, chat)
-    assert "OLDWORD" not in out, "the read stops at the older marker"
-    assert "KEPTLASTTIME" in out and "first order: PELICAN" in out
+    assert "OLDWORD summarized at the compaction before" in out, "the read goes on past the older marker"
+    assert out.count("KEPTLASTTIME") == 1 and "first order: PELICAN" in out
     assert "AGENTMID a reply" in out and "AGENTLAST" not in out
 
 
@@ -172,7 +178,7 @@ def test_l2b_rows_after_a_marker_with_earlier_times_are_shown(tmp_path, monkeypa
     ])
     out = start(monkeypatch, capsys, chat)
     assert "EARLYTIME order with a time before the marker" in out
-    assert "OLDWORD" not in out
+    assert out.index("EARLYTIME") < out.index("OLDWORD before the marker"), "newest first by place in the file"
 
 
 def test_l3_a_sentence_twenty_turns_back_is_in_the_block(tmp_path, monkeypatch, capsys):
@@ -307,7 +313,7 @@ def test_f1_too_many_words_newest_then_the_chats_first_then_those_between(tmp_pa
     shown = [i for i in range(30) if f"P{i:02d} " in out]
     assert shown == list(range(30 - len(shown), 30)), "those between: the newest of them, none skipped"
     assert person_part.index(f"P{shown[0]:02d} ") < person_part.index("FIRSTPURPOSE"), "it stands last, the oldest"
-    assert "METAROW" not in out and "LOCALOUT" not in out and "AGENTOLD" not in out and "AGENTHELLO" not in out
+    assert "METAROW" not in out and "LOCALOUT" not in out and "AGENTOLD" not in person_part
     assert (f"{30 - len(shown)} more messages of yours are not shown; ask recall_search or open the chat file: "
             f"{tmp_path / 'chat.jsonl'}") in out.splitlines(), "the first message, shown, is not one of the thirty"
 
@@ -346,10 +352,10 @@ def test_f1e_same_words_said_again_later_are_not_the_first_message(tmp_path, mon
     assert f"Person ({_ts(0)}, the chat's first message):" in out.splitlines()
 
 
-def test_f2_all_words_fit_no_first_message_from_before_the_older_marker(tmp_path, monkeypatch, capsys):
+def test_f2_all_words_fit_the_first_is_read_past_the_older_marker_not_marked(tmp_path, monkeypatch, capsys):
     rows = [person("FIRSTPURPOSE the work", 0), boundary(1), summary(1), person("go on", 2), agent("AGENTLAST", 3)]
     out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
-    assert "go on" in out and "FIRSTPURPOSE" not in out and "first message" not in out
+    assert "go on" in out and "FIRSTPURPOSE the work" in out and "first message" not in out
 
 
 def test_f3_first_message_the_client_kept_is_not_shown_again(tmp_path, monkeypatch, capsys):
@@ -435,7 +441,7 @@ def test_k1_went_on_kept_rows_before_the_marker_are_not_printed_again(tmp_path, 
     assert "first order after the first compaction: PELICAN" in out
     assert "AGENTBEFORE summarized" in out, "the ids say what was kept; the last answer before them is shown"
     assert "KEPTPERSON" not in out and "KEPTAGENT" not in out, "kept rows are still in view"
-    assert "OLDWORD" not in out and "TOOLNOISE" not in out
+    assert "OLDWORD before the previous compaction" in out and "TOOLNOISE" not in out
 
 
 def test_k2_resumed_copy_kept_rows_after_the_marker_by_id_not_text(tmp_path, monkeypatch, capsys):
@@ -465,7 +471,7 @@ def test_k3_newest_marker_without_ids_drops_the_last_answer(tmp_path, monkeypatc
     ])
     out = start(monkeypatch, capsys, chat)
     assert "first order: PELICAN" in out and "AGENTMID a reply" in out
-    assert "AGENTLAST" not in out and "OLDWORD" not in out
+    assert "AGENTLAST" not in out and "OLDWORD before the previous compaction" in out
 
 
 def test_k4_said_row_after_the_newest_marker_not_in_its_ids_makes_it_older(tmp_path, monkeypatch, capsys):
@@ -477,7 +483,7 @@ def test_k4_said_row_after_the_newest_marker_not_in_its_ids_makes_it_older(tmp_p
     ])
     out = start(monkeypatch, capsys, chat)
     assert "first order: PELICAN" in out and "LASTMINUTE said just now" in out
-    assert "OLDWORD" not in out
+    assert "OLDWORD before the marker" in out, "the older marker kept it, which says nothing about this one"
 
 
 def test_r3d_policy_off_prints_nothing(tmp_path, monkeypatch, capsys):
@@ -733,3 +739,155 @@ def test_r10b_startup_notice_when_compact_is_missing(tmp_path, monkeypatch):
 
 def test_r10b_no_notice_when_compact_is_there(tmp_path, monkeypatch):
     assert _notice(tmp_path, monkeypatch, "startup|resume|clear|compact|fork") is None
+
+
+# --- O: past the compaction before ------------------------------------------------------------------------
+# An older marker's ids say nothing about this compaction, and the person's words from before it have been
+# through two summaries: the read goes on past it, newest first, to the room or the read limit.
+
+def test_o1_a_persons_sentence_from_before_the_older_marker_is_in_the_block(tmp_path, monkeypatch, capsys):
+    from synapt.recall.compact_start import HEAD_LINE
+    rows = [person("BEFOREMARK never push to main without a review", 1), agent("AGENTOLD a reply", 2),
+            person(HEAD_LINE + "\n\nThe person's words, newest first:\nOLDBLOCK", 3, 1),
+            boundary(3), summary(3), person("go on", 4), agent("AGENTLAST", 5)]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    person_part, agent_part = block_parts(out)
+    assert "BEFOREMARK never push to main without a review" in person_part
+    assert person_part.index("go on") < person_part.index("BEFOREMARK"), "newest first"
+    assert "AGENTOLD a reply" in agent_part
+    assert "The client's own summary text" not in out and "OLDBLOCK" not in out, \
+        "the older summary and an older block are not the person's words"
+
+
+def test_o2_the_read_goes_past_more_than_one_older_marker(tmp_path, monkeypatch, capsys):
+    rows = [person("TWOBACK said before both", 1), boundary(2), summary(2), person("ONEBACK between", 3),
+            boundary(4), summary(4), person("go on", 5)]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    assert out.index("go on") < out.index("ONEBACK between") < out.index("TWOBACK said before both")
+
+
+def test_o2b_past_an_older_marker_no_marker_is_this_compactions(tmp_path, monkeypatch, capsys):
+    """Once a marker is older, every marker before it is older too, even one whose ids name every row read."""
+    rows = [with_id(person("BEFOREBOTH said first", 1), "u0"), kept_boundary(2, ["u1", "u2"]), summary(2),
+            with_id(person("MIDDLE said between", 3), "u1"), boundary(4), summary(4),
+            with_id(person("LATEST said last", 5), "u2")]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    assert "LATEST said last" in out and "MIDDLE said between" in out and "BEFOREBOTH said first" in out
+
+
+def test_o2c_read_limit_before_the_start_the_first_still_last_and_not_counted(tmp_path, monkeypatch, capsys):
+    """The read stops at its limit: the chat's first message, read from the start, still stands last, and the
+    count is of the messages read, the first not among them."""
+    from synapt.recall import compact_start
+    rows = [person("FIRSTPURPOSE the work", 0), *_many_orders(40, 1)]
+    chat = write_chat(tmp_path / "chat.jsonl", rows)
+    limit = chat.stat().st_size // 2
+    monkeypatch.setattr(compact_start.read_before_compaction, "__defaults__", (limit, compact_start.BLOCK_BYTES))
+    read = sum(s.speaker == "person" for s in compact_start.read_before_compaction(chat).said)
+    assert 0 < read < 40
+    out = start(monkeypatch, capsys, chat)
+    person_part, _ = block_parts(out)
+    shown = sum(f"P{i:02d} " in out for i in range(40))
+    last_order = max(person_part.index(f"P{i:02d} ") for i in range(40) if f"P{i:02d} " in person_part)
+    assert person_part.index("FIRSTPURPOSE the work") > last_order, "the first message stands last"
+    assert f"{read - shown} more messages of yours are not shown; ask recall_search or open the chat file: {chat}" \
+        in out.splitlines()
+
+
+def test_o3_the_read_holds_no_more_than_the_room_and_counts_the_rest(tmp_path, monkeypatch, capsys):
+    """A long chat with many markers: the text held stays near the room, and the count is of every message."""
+    from synapt.recall import compact_start
+    rows = []
+    for i in range(300):
+        rows.append(person(f"Q{i:03d} " + "q" * 1500, i // 60, i % 60))
+        if i % 50 == 49:
+            rows += [boundary(i // 60, i % 60), summary(i // 60, i % 60)]
+    chat = write_chat(tmp_path / "chat.jsonl", rows)
+    found = compact_start.read_before_compaction(chat)
+    held = sum(chars(s.text) for s in found.said)
+    # The cap, the one message that crossed it, and the chat's first message, whose words are put back.
+    assert held <= compact_start.HOLD_CHARS + 2 * compact_start.ONE_MESSAGE_CHARS
+    assert len(found.said) == 300, "every message is counted, held or not"
+    out = start(monkeypatch, capsys, chat)
+    shown = sum(f"Q{i:03d} " in out for i in range(300))
+    assert "Q000 " in out and "Q299 " in out
+    assert f"{300 - shown} more messages of yours are not shown; ask recall_search or open the chat file: {chat}" \
+        in out.splitlines(), "the first message, shown, is not counted as left out"
+
+
+# --- G: each start after a compaction leaves one row in the run log ---------------------------------------
+# "Did it run, and what did it give" could not be answered from any file. Each start writes exactly one row:
+# when, the chat id, the client, how many of the person's words and the agent's answers went in, how many
+# characters, how many were left out; or the reason there was nothing to say; or that it failed. No chat text.
+
+def _log_rows():
+    from synapt.recall.session_start import hook_run_log_path
+    path = hook_run_log_path()
+    if not path.exists():
+        return [], ""
+    text = path.read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.splitlines() if line.strip()], text
+
+
+def test_g1_a_start_with_a_block_leaves_one_row_with_its_counts(tmp_path, monkeypatch, capsys):
+    out = start(monkeypatch, capsys, forty_row_chat(tmp_path))
+    rows, text = _log_rows()
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row["event"], row["source"], row["status"]) == ("session-start", "compact", "completed")
+    assert row["chat_id"] == "s-made-up" and row["client"] == "claude" and row["finished"]
+    assert (row["person_in"], row["agent_in"], row["person_out"], row["agent_out"]) == (11, 8, 0, 0)
+    assert row["chars"] == chars(out)
+    for said in ("PELICAN", "PERSONMID", "AGENTMID", "OLDWORD"):
+        assert said not in text, "no text of the chat in the row"
+
+
+def test_g1b_the_row_counts_what_was_left_out(tmp_path, monkeypatch, capsys):
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", _many_orders(30)))
+    rows, _ = _log_rows()
+    shown = sum(f"P{i:02d} " in out for i in range(30))
+    assert len(rows) == 1 and (rows[0]["person_in"], rows[0]["person_out"]) == (shown, 30 - shown)
+
+
+def test_g2_a_start_with_nothing_to_say_leaves_one_row_with_the_reason(tmp_path, monkeypatch, capsys):
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", [agent("AGENTLAST", 1)]))
+    rows, _ = _log_rows()
+    assert out == "" and len(rows) == 1
+    assert (rows[0]["status"], rows[0]["reason"]) == ("nothing", "nothing_said")
+    assert rows[0]["chat_id"] == "s-made-up" and rows[0]["chars"] == 0
+
+
+@pytest.mark.parametrize("case, reason", [("no_path", "no_chat_path"), ("missing", "chat_not_found")])
+def test_g2b_no_chat_file_is_a_reason_too(tmp_path, monkeypatch, capsys, case, reason):
+    out = start(monkeypatch, capsys, None if case == "no_path" else tmp_path / "gone.jsonl")
+    rows, _ = _log_rows()
+    assert len(rows) == 1 and (rows[0]["status"], rows[0]["reason"]) == ("nothing", reason)
+    assert rows[0]["chars"] == chars(out)
+
+
+def test_g3_a_start_that_fails_inside_leaves_one_row_and_ends_cleanly(tmp_path, monkeypatch, capsys):
+    from synapt.recall import compact_start
+
+    def broken(*a, **k):
+        raise RuntimeError("PELICAN in the message")
+    monkeypatch.setattr(compact_start, "read_before_compaction", broken)
+    out = start(monkeypatch, capsys, forty_row_chat(tmp_path))
+    rows, text = _log_rows()
+    assert out == "" and len(rows) == 1
+    assert (rows[0]["status"], rows[0]["error"]) == ("failed", "RuntimeError")
+    assert "PELICAN" not in text
+
+
+def test_g4_policy_off_leaves_one_row_reason_off(tmp_path, monkeypatch, capsys):
+    config = type("Config", (), {"get_session_start_continuity": lambda self: "off"})()
+    with patch("synapt.recall.config.load_config", return_value=config):
+        out = start(monkeypatch, capsys, _chat_with_new_boundary(tmp_path))
+    rows, _ = _log_rows()
+    assert out == "" and len(rows) == 1
+    assert (rows[0]["status"], rows[0]["reason"]) == ("nothing", "off")
+
+
+def test_g5_a_row_that_cannot_be_written_does_not_stop_the_block(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(tmp_path / "no-such-root"))
+    out = start(monkeypatch, capsys, forty_row_chat(tmp_path))
+    assert "PERSONMID8 a short order" in out

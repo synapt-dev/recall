@@ -8,7 +8,8 @@ All notable changes to synapt are documented here.
 - **After a compaction the session start shows what was said just before it.** The start used to do
   nothing after a compaction, so the agent woke with the client's summary alone and the person's last
   words, often the order being worked on, were out of its view. It now reads the client's own chat file
-  from its end back to the compaction before, under a first line saying this is a record of what was
+  from its end, past the compactions before (the person's words from before them have been through
+  two summaries; an older summary or block is not the person's words), under a first line saying this is a record of what was
   said and not a new order, that some of it may already stand above or have been done, and that an old
   request is not to be carried out a second time. It is chosen by what the client loses: on
   Claude Code the person's own words first, newest first, each with its time (when they do not all fit,
@@ -18,7 +19,10 @@ All notable changes to synapt are documented here.
   the agent's answers. A long message is cut with a mark naming the chat file. It stays inside the
   client's limit (10,000 characters for Claude Code, 3,000 for Codex), and the last lines say how many of
   the person's messages and the agent's answers are left out, and where the chat file is. Secrets are
-  masked as in the transcript copies; nothing new is saved. The policy `off` silences it. The hook and
+  masked as in the transcript copies; nothing new is saved. The policy `off` silences it. Each such
+  start leaves one row in the run log: when, the chat id, the client, how many of the person's words and
+  of the agent's answers went in and were left out, and the characters; or the reason there was nothing
+  (`off` among them), or that it failed. Never the chat's text. The hook and
   both plugins now run on `compact`; an install made before says so in one line at the start until
   `synapt recall setup --install-hooks` is run again.
 - **The hook before a compaction works from where the session started.** It took its project from the

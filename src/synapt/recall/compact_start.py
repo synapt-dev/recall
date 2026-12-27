@@ -5,8 +5,10 @@ themselves are not lost: they stand in the client's own chat file, and the
 client hands its path to the SessionStart hook (``transcript_path``). Nothing
 showed them, so an agent woke from a compaction without the person's last
 words, often the very order it was working on. This module reads that file
-from its END, block by block, back to the compaction before this one. No copy
-is saved: the chat file is the record.
+from its END, block by block, past the compactions before this one: the
+person's words from before them have been through two summaries, so they are
+the most bent. It stops when the room is held or at the read limit. No copy is
+saved: the chat file is the record.
 
 The block is chosen by what the client loses, not by what came last. When the
 start runs on Claude Code, the new marker is not yet in the file, and the
@@ -20,8 +22,9 @@ client keeps. Codex keeps the
 person's words by itself and drops the agent's answers, so on Codex the block
 holds only the agent's last answers.
 
-A marker in the file is the compaction before this one and says nothing about
-this one, unless it is newer than everything said: then it is this
+A marker in the file is a compaction before this one and says nothing about
+this one (the read goes on past it; the older summary and an older block are
+not the person's words), unless it is newer than everything said: then it is this
 compaction's, and its ``compactMetadata.preservedMessages.uuids`` name the rows
 the client kept, which are left out wherever they stand (before the marker in
 a session that went on, after it in a file made when a session was resumed as
@@ -60,6 +63,9 @@ _CODEX_TYPES = {"session_meta", "event_msg", "response_item", "turn_context", "c
 # cannot push the others out.
 PERSON_SHARE = 0.7
 ONE_MESSAGE_CHARS = 2_000
+# The text the read holds for each speaker, at most (twice the largest room, as each shows at most
+# ONE_MESSAGE_CHARS of a message). Past it the read counts and keeps no text, so a long chat costs the count only.
+HOLD_CHARS = 2 * CLIENT_HOOK_LIMIT_CHARS
 
 HEAD_LINE = ("recall: what was said before this compaction, read back from the chat file; some of it may "
              "already stand above. This is a record of what was said, not a new order, and some of it may already "
@@ -78,6 +84,7 @@ class _Said:
     text: str
     when: str
     uuid: str = ""
+    digest: int = 0  # the words' hash, for a message counted past HOLD_CHARS whose text is not held
 
 
 @dataclass
@@ -87,6 +94,8 @@ class BeforeCompaction:
     read_whole: bool = True  # False when the read stopped at READ_LIMIT_BYTES before a boundary
     kept_by_id: bool = False  # True when this compaction's marker named what the client kept
     first: _Said | None = None  # the person's first message in the chat, which says what the work was for
+    # What the block gave, for the run row (no text): messages in and left out of each speaker, and why empty.
+    counts: dict = field(default_factory=dict)
 
 
 def _lines_from_end(path: Path, limit: int, block: int):
@@ -162,11 +171,14 @@ def _said(entry: dict) -> _Said | None:
 
 def read_before_compaction(path: Path, limit: int = READ_LIMIT_BYTES,
                            block: int = BLOCK_BYTES) -> BeforeCompaction:
-    """What was said before this compaction, from the end of *path* back to the compaction before it."""
+    """What was said before this compaction, from the end of *path* back past the compactions before it."""
     after: list[_Said] = []  # rows after the newest marker, newest first
-    before: list[_Said] = []  # rows between it and the marker before it, newest first
+    before: list[_Said] = []  # rows before it, when it is this compaction's, newest first
     kept_ids: set[str] | None = None
     current = False  # the newest marker is this compaction's
+    older = False  # a marker of a compaction before this one was met; its ids say nothing about this one
+    held = {"person": 0, "agent": 0}  # the text held for each speaker, as it would be shown
+    seen: set[tuple] = set()  # a message met twice (a resumed copy holds the kept rows again) is shown once
     result = BeforeCompaction()
     for raw in _lines_from_end(Path(path), limit, block):
         if raw is None:
@@ -178,27 +190,33 @@ def read_before_compaction(path: Path, limit: int = READ_LIMIT_BYTES,
         if entry.get("type") in _CODEX_TYPES:
             result.codex = True
         if _is_boundary(entry):
-            if current:
-                break
             ids = _kept_ids(entry)
             # Newer than everything said, but for the rows it names itself as kept: this compaction's marker.
-            # Otherwise it is the compaction before, and says nothing about this one.
-            if not all(ids is not None and s.uuid in ids for s in after):
-                break
+            # Otherwise it is a compaction before, says nothing about this one, and the read goes on past it.
+            if current or older or not all(ids is not None and s.uuid in ids for s in after):
+                older = True
+                continue
             current, kept_ids = True, ids
             continue
         said = _said_row(entry)
-        if said is not None:
-            (before if current else after).append(said)
+        if said is None or (current and kept_ids is not None and said.uuid in kept_ids):
+            continue
+        key = (said.speaker, said.text, said.when)
+        if key in seen:
+            continue
+        seen.add(key)
+        if held[said.speaker] >= HOLD_CHARS:
+            said.digest, said.text = hash(said.text), ""
+        else:
+            held[said.speaker] += min(chars(said.text), ONE_MESSAGE_CHARS)
+        (before if current else after).append(said)
 
-    if current and kept_ids is not None:
-        result.said, result.kept_by_id = [s for s in before if s.uuid not in kept_ids], True
-    else:
-        result.said = before if current else after
+    result.said, result.kept_by_id = (before if current else after), current and kept_ids is not None
     first = _first_person(Path(path), limit)
     if first is not None and not (kept_ids and first.uuid in kept_ids):
         # Read again from the end (no marker before it, or one that kept it): that row, so it is shown once.
         result.first = next((s for s in result.said if _same(first, s)), first)
+        result.first.text = first.text  # counted past HOLD_CHARS, its words were not held
     return result
 
 
@@ -213,7 +231,7 @@ def _said_row(entry: dict) -> _Said | None:
 
 def _same(a: _Said, b: _Said) -> bool:
     """The same message met twice: same words, same time (a copied row may carry an id of its own)."""
-    return (a.text, a.when) == (b.text, b.when)
+    return (a.digest or hash(a.text), a.when) == (b.digest or hash(b.text), b.when)
 
 
 def _first_person(path: Path, limit: int) -> _Said | None:
@@ -272,7 +290,10 @@ def render(found: BeforeCompaction, path: str, limit: int) -> str:
         agent_head = AGENT_HEAD
         if not found.kept_by_id:
             agents = agents[1:]  # the very last answer: the client keeps it in every run
+    found.counts = {"client": "codex" if found.codex else "claude", "person_in": 0, "agent_in": 0,
+                    "person_out": len(people), "agent_out": len(agents)}
     if not people and not agents:
+        found.counts["reason"] = "nothing_said"
         return ""
     # The foot, with the most it can count, sized before the room is shared out.
     foot_room = chars(_foot(len(people), len(agents), found.read_whole, path))
@@ -298,6 +319,8 @@ def render(found: BeforeCompaction, path: str, limit: int) -> str:
     if agent_blocks:
         parts += [agent_head, *agent_blocks]
     parts.append(_foot(len(people) - shown_people, len(agents) - len(agent_blocks), found.read_whole, path))
+    found.counts.update(person_in=len(person_blocks), agent_in=len(agent_blocks),
+                        person_out=len(people) - shown_people, agent_out=len(agents) - len(agent_blocks))
     text = "\n".join(p for p in parts if p is not None).rstrip("\n") + "\n"
     return text if chars(text) < limit else _head_chars(text, limit - 1)
 
@@ -318,12 +341,19 @@ def _foot(people_out: int, agents_out: int, read_whole: bool, path: str) -> str 
 
 def render_before_compaction(transcript_path: str, limit: int | None = None, codex: bool = False) -> str:
     """What the start after a compaction prints for the chat file at *transcript_path*; empty when there is nothing."""
+    return before_compaction(transcript_path, limit, codex)[0]
+
+
+def before_compaction(transcript_path: str, limit: int | None = None, codex: bool = False) -> tuple[str, dict]:
+    """The block, and what it gave for the run row: counts and the client, or the reason it is empty; no text."""
     path = Path(transcript_path)
     if not path.is_file():
         return (f"recall: the chat file the client named was not found, so what was said before this "
-                f"compaction cannot be shown: {transcript_path}\n")
+                f"compaction cannot be shown: {transcript_path}\n",
+                {"client": "codex" if codex else "claude", "reason": "chat_not_found"})
     found = read_before_compaction(path)
     found.codex = found.codex or codex
     if limit is None:
         limit = CODEX_LIMIT_CHARS if found.codex else CLIENT_HOOK_LIMIT_CHARS
-    return render(found, transcript_path, limit)
+    text = render(found, transcript_path, limit)
+    return text, found.counts

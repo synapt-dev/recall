@@ -5694,25 +5694,7 @@ def cmd_hook(args: argparse.Namespace) -> None:
     if event == "session-start":
         source = str(payload.get("source") or "startup").strip().lower()
         if source == "compact":
-            # The runtime carried its summary across the compaction, not the words. Show what was said
-            # before it, read back from the client's own chat file, and nothing else: no recall state,
-            # no wake, no run record, no maintenance. The policy "off" silences it.
-            transcript = str(payload.get("transcript_path") or "")
-            if not transcript:
-                return
-            from synapt.recall.config import load_config
-            if load_config().get_session_start_continuity() == "off":
-                return
-            from synapt.recall.compact_start import render_before_compaction
-            try:
-                text = render_before_compaction(
-                    transcript, codex=_detect_startup_tool({}) == "codex")
-            except Exception as exc:
-                print(f"[session-start] could not read the chat file: {exc.__class__.__name__}",
-                      file=sys.stderr)
-                return
-            sys.stdout.write(text)
-            sys.stdout.flush()
+            _compact_start_hook(payload)
             return
 
     include_continuity = True
@@ -5909,6 +5891,49 @@ def cmd_hook(args: argparse.Namespace) -> None:
                 print(output)
         except Exception:
             pass  # Never block a tool call for channel issues
+
+
+def _compact_start_hook(payload: dict) -> None:
+    """The start after a compaction: what was said before it, and one row in the run log.
+
+    The runtime carried its summary across the compaction, not the words. Show what was said before it,
+    read back from the client's own chat file, and nothing else: no recall state, no wake, no
+    maintenance. The policy "off" silences it. Each start leaves exactly one row (counts, or the reason
+    there was nothing, or that it failed; never the chat's text), because "did it run, and what did it
+    give" could not be answered from any file.
+    """
+    import time
+
+    from synapt.recall.session_start import _append_record, _now_iso, chars, hook_run_log_path
+
+    t0 = time.monotonic()
+    codex = _detect_startup_tool({}) == "codex"
+    row: dict = {"chat_id": str(payload.get("session_id") or ""), "client": "codex" if codex else "claude"}
+    text = ""
+    try:
+        transcript = str(payload.get("transcript_path") or "")
+        from synapt.recall.config import load_config
+        if load_config().get_session_start_continuity() == "off":
+            row["reason"] = "off"
+        elif not transcript:
+            row["reason"] = "no_chat_path"
+        else:
+            from synapt.recall.compact_start import before_compaction
+            text, counts = before_compaction(transcript, codex=codex)
+            row.update(counts)
+    except Exception as exc:
+        print(f"[session-start] could not read the chat file: {exc.__class__.__name__}", file=sys.stderr)
+        row.update(status="failed", error=exc.__class__.__name__)
+    sys.stdout.write(text)
+    sys.stdout.flush()
+    row.setdefault("status", "nothing" if row.get("reason") else "completed")
+    row.update(chars=chars(text), total_s=round(time.monotonic() - t0, 3))
+    try:
+        _append_record(hook_run_log_path(), {"event": "session-start", "source": "compact",
+                                             "status": row.pop("status"), "finished": _now_iso(),
+                                             "pid": os.getpid(), **row})
+    except Exception as exc:  # the block is out already; a log that refuses is said, and the start ends well
+        print(f"[session-start] no run row written: {exc.__class__.__name__}", file=sys.stderr)
 
 
 def _precompact_project(payload: dict) -> Path:
