@@ -811,6 +811,13 @@ def create_app(
         project: str | None = None,
     ):
         _check_channel_name(channel)
+        if since:
+            from synapt.recall.channel import SinceError, _since_or_refuse
+
+            try:
+                _since_or_refuse(since)
+            except SinceError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
         ch_dir = _channels_dir_for(org, project)
         msgs = channel_messages_json(
             channel=channel, limit=limit, since=since, channels_dir=ch_dir
