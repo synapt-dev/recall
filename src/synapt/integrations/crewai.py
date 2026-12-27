@@ -63,7 +63,7 @@ class SynaptStorage:
         return [MemoryRecord.model_validate(json.loads(line)) for line in self.path.read_text().splitlines() if line.strip()]
 
     def _write(self, records: list[MemoryRecord]) -> None:
-        text = "\n".join(json.dumps(r.model_dump(mode="json")) for r in records)
+        text = "\n".join(json.dumps({**r.model_dump(mode="json"), "embedding": r.embedding}) for r in records)
         self.path.write_text(f"{text}\n" if text else "")
 
     def _match(self, record: MemoryRecord, scope_prefix: str | None, categories: list[str] | None, metadata_filter: dict[str, Any] | None) -> bool:

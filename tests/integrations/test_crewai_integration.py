@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -180,3 +181,77 @@ def test_older_than_reads_naive_time_as_utc_hours_apart(tmp_path: Path, monkeypa
 
     assert storage.delete(older_than=datetime(2026, 6, 1, 13, tzinfo=timezone.utc)) == 1
     assert _left(path) == ["two"]
+
+
+def _save_alpha_beta(path: Path) -> tuple[object, MemoryRecord, MemoryRecord]:
+    storage = synapt_crewai.SynaptStorage(path=path)
+    alpha = MemoryRecord(content="alpha text", embedding=[1.0, 0.0])
+    beta = MemoryRecord(content="beta text", embedding=[0.0, 1.0])
+    storage.save([alpha, beta])
+    return storage, alpha, beta
+
+
+def _assert_beta_ranks_first(path: Path, beta: MemoryRecord) -> None:
+    results = synapt_crewai.SynaptStorage(path=path).search([0.0, 1.0])
+    assert [r.content for r, _ in results][0] == beta.content
+    assert results[0][1] > results[1][1]
+
+
+def test_search_ranks_by_saved_embedding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    _, _, beta = _save_alpha_beta(path)
+
+    _assert_beta_ranks_first(path, beta)
+
+
+def test_update_keeps_embeddings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    storage, alpha, beta = _save_alpha_beta(path)
+
+    storage.update(alpha.model_copy(update={"content": "alpha text v2"}))
+
+    _assert_beta_ranks_first(path, beta)
+
+
+def test_delete_of_another_record_keeps_embeddings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    storage, _, beta = _save_alpha_beta(path)
+    gamma = MemoryRecord(content="gamma text", embedding=[0.5, 0.5])
+    storage.save([gamma])
+
+    assert storage.delete(record_ids=[gamma.id]) == 1
+
+    _assert_beta_ranks_first(path, beta)
+
+
+def test_second_save_keeps_embeddings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    storage, _, beta = _save_alpha_beta(path)
+
+    storage.save([MemoryRecord(content="gamma text", embedding=[-1.0, 0.0])])
+
+    _assert_beta_ranks_first(path, beta)
+
+
+@pytest.mark.parametrize("call", ["update", "delete_other", "second_save"])
+def test_call_on_file_with_embeddings_keeps_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    alpha = MemoryRecord(content="alpha text", embedding=[1.0, 0.0])
+    beta = MemoryRecord(content="beta text", embedding=[0.0, 1.0])
+    gamma = MemoryRecord(content="gamma text", embedding=[0.5, 0.5])
+    path.write_text("".join(json.dumps({**r.model_dump(mode="json"), "embedding": r.embedding}) + "\n" for r in (alpha, beta, gamma)))
+    storage = synapt_crewai.SynaptStorage(path=path)
+
+    if call == "update":
+        storage.update(alpha.model_copy(update={"content": "alpha text v2"}))
+    elif call == "delete_other":
+        assert storage.delete(record_ids=[gamma.id]) == 1
+    else:
+        storage.save([MemoryRecord(content="delta text", embedding=[-1.0, 0.0])])
+
+    _assert_beta_ranks_first(path, beta)
