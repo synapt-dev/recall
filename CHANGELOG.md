@@ -48,6 +48,14 @@ All notable changes to synapt are documented here.
   ones, so long ones, never shown whole and never taken out, cannot keep a short one behind them from
   showing. A reminder of several lines is printed whole or counted as cut, never as its first line alone.
   `recall startup --compact` keeps its 24,000 budget.
+- **A search finds what was said a few minutes ago in a long running chat.** The search parsed the whole
+  running chat on every call and then threw the work away when the index held any part of it, so on a
+  large chat it took more than a minute and missed the newest words. It now asks the store up to which byte
+  it holds the chat and reads only the end after that byte, newest first, under a size and a time limit;
+  when a limit stops it, the block says how far back it looked. Lines added to a turn the index already
+  holds are shown on their own and marked as such. The refresh before a search now has one second instead
+  of five (the environment setting still overrides), takes at least one step, and no longer hashes the part
+  it already indexed again on each search.
 - **Consolidation chooses the journal entries it sends by a list of what runs took, not by time.** It
   used to send what was newer than the time of the last run, so an entry enriched or written later with
   an older time was passed over, and `import --merge` dropped that time, so the next run sent the whole
