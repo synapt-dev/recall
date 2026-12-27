@@ -441,6 +441,48 @@ def test_real_defaults_a_search_answers_and_a_session_list_refuses_with_no_store
                                "OperationalError: Could not decode to UTF-8 column 'session_id'"), sessions["out"]
 
 
+# ---------------------------------------------------------------- after the walk: an ended build, a fact saved again
+
+
+def _receipt_states(world: Path) -> list:
+    return [json.loads(p.read_text(encoding="utf-8")).get("state") for p in sorted(world.rglob("builds/build_*.json"))]
+
+
+def test_the_status_of_an_ended_build_holds_no_stored_word_also_in_a_later_session(template):
+    """The walk calls recall_build_status before the build has ended; this one reads the ended build's receipt, from
+    the server that ran it and from a new one, as a later session would."""
+    world, changed = fresh(template, "chunks.session_id")
+    assert changed > 0 and control(world, "chunks.session_id")
+
+    def build_then_status(_tools):
+        yield "recall_build", {}
+        end = time.monotonic() + CALL_TIMEOUT_S
+        while time.monotonic() < end and not (_receipt_states(world) and
+                                              all(s not in ("queued", "running") for s in _receipt_states(world))):
+            time.sleep(0.5)
+        yield "recall_build_status", {}
+
+    replies = server_calls(world, child_env(world), build_then_status)
+    (later,) = server_calls(world, child_env(world), lambda tools: [("recall_build_status", {})])
+    assert _receipt_states(world) == ["failed"], _receipt_states(world)
+    receipts = "".join(p.read_text(encoding="utf-8") for p in world.rglob("builds/build_*.json"))
+    leaked = MARK in replies[1]["out"] + later["out"] + receipts  # a bool, so a red row does not print the text
+    assert not leaked, "the stored text is in the build's receipt"
+    assert json.loads(later["out"])["error"] == "OperationalError: Could not decode to UTF-8 column 'session_id'", (
+        json.loads(later["out"])["error"])
+
+
+def test_a_save_of_a_fact_already_stored_holds_no_stored_word(template):
+    """The walk saves a new fact; saving one the store holds reads that fact's damaged row."""
+    world, changed = fresh(template, "knowledge.content")
+    assert changed > 0 and control(world, "knowledge.content")
+    (save,) = server_calls(world, child_env(world), lambda tools: [
+        ("recall_save", {"content": "Made-up fact: the owl roosts in the made-up barn", "category": "fact"})])
+    leaked = MARK in save["out"]  # a bool, so a red row does not print the text
+    assert not leaked, "the stored text is in the save's reply"
+    assert save["out"].startswith("Knowledge save failed: OperationalError"), save["out"][:300]
+
+
 # ---------------------------------------------------------------- the answer above the freshness line
 
 

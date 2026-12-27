@@ -74,6 +74,7 @@ from synapt._models._utils import (
     ShownValueError,
     error_kind_line,
     error_reason,
+    kind_and_line,
     setting_number,
     sqlite_error_text,
 )
@@ -2229,6 +2230,9 @@ _BUILD_RUNNING_PHASES = {
     "clustering",
     "finalizing",
 }
+# What a failed build's receipt says after the error's kind where its text is left out. Our own words.
+BUILD_HINT = ("its text is left out, as it can hold a network address or a stored text; run `synapt recall build` "
+              "in a terminal to see where it stopped")
 _BUILD_SERVER_INSTANCE = uuid.uuid4().hex
 _BUILD_THREADS: dict[str, threading.Thread] = {}
 _BUILD_SERVER_MARKERS: dict[str, tuple[str, int]] = {}
@@ -2454,9 +2458,9 @@ def _run_build_job(project: Path, receipt: dict, incremental: bool) -> None:
             project, use_embeddings=True, incremental=incremental, progress=report,
         )
         if receipt.get("phase") == "lock_timeout":
-            raise RuntimeError("timed out waiting for the build lock")
+            raise ShownRuntimeError("timed out waiting for the build lock")
         if receipt.get("phase") in BUILD_NOT_FINISHED:
-            raise RuntimeError(
+            raise ShownRuntimeError(
                 "the build was stopped because the computer ran short of memory. "
                 + BUILD_NOT_FINISHED[receipt["phase"]]
             )
@@ -2490,7 +2494,8 @@ def _run_build_job(project: Path, receipt: dict, incremental: bool) -> None:
         receipt["state"] = "failed"
         receipt["phase"] = "failed"
         receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
-        receipt["error"] = f"{type(exc).__name__}: {exc}"
+        # The receipt stays on disk and recall_build_status reads it out to any later session.
+        receipt["error"] = kind_and_line(exc, BUILD_HINT)
     finally:
         try:
             try:
@@ -2569,7 +2574,7 @@ def recall_build(incremental: bool = True) -> str:
                 receipt["state"] = "failed"
                 receipt["phase"] = "failed"
                 receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
-                receipt["error"] = f"worker did not start: {type(exc).__name__}: {exc}"
+                receipt["error"] = f"worker did not start: {kind_and_line(exc, BUILD_HINT)}"
                 _write_build_receipt(project, receipt)
                 return f"Build not started: {build_id}: {receipt['error']}"
         finally:
@@ -4842,6 +4847,9 @@ def _still_hidden_note(node_id: str, path: Path, status: str) -> str:
 
 # What recall_sync_memory says of a file it could not sync, in our words only: its failure is raised and shown whole.
 SAVE_FAILED_PREFIX = "Knowledge save failed: "
+# What a failed save says after the error's kind where its text is left out. Our own words.
+SAVE_HINT = ("its text is left out, as it can hold a network address or a stored text; check that the store's folder "
+             "can be read and written, then save again")
 SYNC_SAVE_FAILED_LINE = ("the save failed (its words are left out, as they can hold a network address or a stored "
                          "text); sync again in a moment.")
 SYNC_FILE_HINT = ("check that the file is UTF-8 text whose frontmatter between the --- lines is YAML (a value holding "
@@ -5218,7 +5226,7 @@ def _save_knowledge(
             + (f" {conflict_note}" if conflict_note else "")
         )
     except Exception as exc:
-        return SAVE_FAILED, f"{SAVE_FAILED_PREFIX}{exc}"
+        return SAVE_FAILED, f"{SAVE_FAILED_PREFIX}{kind_and_line(exc, SAVE_HINT)}"
 
 
 def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
@@ -6026,6 +6034,8 @@ def recall_reload() -> str:
 
 # What the tool door says of an error whose text it leaves out, after the error's kind. Our own words.
 DOOR_HINT = "its text is left out, as it can hold a network address or a stored text; call the tool again in a moment"
+# What the tool door says after a missing module's own text. Our own words.
+INSTALL_HINT = "install the package that provides it in the Python this server runs on, then start the server again"
 
 
 def _door_text(name: str, exc: Exception, arguments_title: str | None) -> str:
@@ -6036,7 +6046,8 @@ def _door_text(name: str, exc: Exception, arguments_title: str | None) -> str:
     pydantic's account of the caller's own arguments (an error of the model titled arguments_title, the title of
     the tool's published input schema; another model's error can quote a stored value), and a ToolError with no cause
     (FastMCP's own, such as an unknown tool). SQLite's words are kept as sqlite_error_text gives them, so a lock or a
-    full disk is still named. Any other error, a plugin tool's too, shows its kind and DOOR_HINT.
+    full disk is still named. A missing module keeps its name, which the import system writes, and says what to
+    install: calling again changes nothing. Any other error, a plugin tool's too, shows its kind and DOOR_HINT.
     """
     from pydantic import ValidationError
 
@@ -6047,6 +6058,8 @@ def _door_text(name: str, exc: Exception, arguments_title: str | None) -> str:
     head = f"Error executing tool {name}: {type(cause).__name__}"
     if isinstance(cause, sqlite3.Error):
         return f"{head}: {sqlite_error_text(cause)}"
+    if isinstance(cause, ModuleNotFoundError):
+        return f"{head}: {cause}; {INSTALL_HINT}"
     return f"{head} ({DOOR_HINT})"
 
 

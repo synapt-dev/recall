@@ -64,16 +64,24 @@ def error_kind_line(exc: BaseException, hint: str) -> str:
     return f"{type(exc).__name__}: {hint}"
 
 
+def kind_and_line(exc: BaseException, hint: str) -> str:
+    """error_kind_line with the error's kind always first, for a line that named the kind before the text."""
+    line = error_kind_line(exc, hint)
+    kind = type(exc).__name__
+    return line if line.startswith(f"{kind}: ") else f"{kind}: {line}"
+
+
 def sqlite_error_text(exc: sqlite3.Error) -> str:
     """What may be shown of a sqlite3 error: its text, cut before the stored text where it quotes one.
 
     SQLite's own words (a full disk, a lock, a damaged file) say what to do. The one error known to quote a stored
     text is Python's "Could not decode to UTF-8 column '...' with text '...'", which quotes the whole stored text, and
     that can hold anything a session held, a proxy address and its password too. Only the part before " with text "
-    is kept: the column's name says what is damaged.
+    is kept: the column's name says what is damaged. It is looked for anywhere in the text, not only at its start: a
+    wrapper's error can quote it in the middle.
     """
     text = str(exc)
-    if text.startswith("Could not decode to UTF-8"):
+    if "Could not decode to UTF-8" in text:
         return text.split(" with text ", 1)[0]
     return text
 
@@ -88,12 +96,13 @@ def error_reason(exc: BaseException, sep: str = ":") -> str:
 
     The line stands under a good answer, and an error's text can hold anything: a stored text SQLite quotes (a
     transcript path, a session's words) or a proxy address a library could not parse. SQLite's words are kept as
-    sqlite_error_text gives them, so a lock or a full disk is still named; anything else shows its kind alone.
+    sqlite_error_text gives them, so a lock or a full disk is still named; recall's own refusals (ShownError) and fixed
+    words are kept whole; anything else shows its kind alone.
     """
     kind = type(exc).__name__
     if isinstance(exc, sqlite3.Error):
         return f"{kind}{sep}{sqlite_error_text(exc)}"
-    if str(exc) in REFRESH_STOP_WORDS:
+    if isinstance(exc, ShownError) or str(exc) in REFRESH_STOP_WORDS:
         return f"{kind}{sep}{exc}"
     return kind
 

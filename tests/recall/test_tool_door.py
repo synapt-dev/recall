@@ -59,6 +59,14 @@ def _decode_error() -> sqlite3.OperationalError:
     raise AssertionError("SQLite read a text that is not UTF-8")
 
 
+def _wrapped_decode_error() -> sqlite3.OperationalError:
+    """A sqlite3 error that quotes the decode error in the middle of its text, as a wrapper's error would."""
+    return sqlite3.OperationalError(f"while reading a made-up shard: {_decode_error()}")
+
+
+WRAPPED_CUT = "while reading a made-up shard: Could not decode to UTF-8 column 'session_id'"
+
+
 class _Locked:
     """A store another connection holds locked; ``refuse()`` is the real error a second writer is given."""
 
@@ -170,6 +178,37 @@ def test_a_stored_text_sqlite_quotes_is_cut_at_the_door():
     assert FOREIGN not in str(err), "the stored text came through the door"
     assert str(err) == ("Error executing tool made_up_reader: "
                         "OperationalError: Could not decode to UTF-8 column 'session_id'"), str(err)
+    assert err.__cause__ is None and err.__context__ is None
+
+
+def test_a_stored_text_quoted_in_the_middle_of_a_sqlite_error_is_cut_at_the_door():
+    mcp = _server()
+    error = _wrapped_decode_error()
+
+    @mcp.tool(name="made_up_reader")
+    def made_up_reader() -> str:
+        raise error
+
+    err = _refused(mcp, "made_up_reader", {})
+    assert FOREIGN not in str(err), "the stored text came through the door"
+    assert str(err) == f"Error executing tool made_up_reader: OperationalError: {WRAPPED_CUT}", str(err)
+
+
+def test_a_missing_package_is_named_at_the_door_with_what_to_install():
+    """A missing module's text is written by the import system from a name; calling again changes nothing."""
+    from synapt.recall.server import DOOR_HINT
+
+    mcp = _server()
+
+    @mcp.tool(name="made_up_importer")
+    def made_up_importer() -> str:
+        import qz_made_up_module  # noqa: F401
+        return "imported"
+
+    err = _refused(mcp, "made_up_importer", {})
+    assert DOOR_HINT not in str(err) and "in a moment" not in str(err), str(err)
+    assert str(err).startswith("Error executing tool made_up_importer: ModuleNotFoundError: "
+                               "No module named 'qz_made_up_module'; install "), str(err)
     assert err.__cause__ is None and err.__context__ is None
 
 
@@ -320,6 +359,8 @@ def test_a_refusal_of_the_store_modules_is_marked_or_named_here():
     (RuntimeError(FOREIGN), "RuntimeError"),
     (_decode_error(), "OperationalError:Could not decode to UTF-8 column 'session_id'"),
     (OSError("source_shorter_than_cursor"), "OSError:source_shorter_than_cursor"),
+    (ShownRuntimeError("a made-up refusal in recall's words"), "ShownRuntimeError:a made-up refusal in recall's words"),
+    (_wrapped_decode_error(), f"OperationalError:{WRAPPED_CUT}"),
 ])
 def test_the_servers_freshness_reason_keeps_sqlites_words_and_ours_only(tmp_path, monkeypatch, error, reason):
     from synapt.recall import server
@@ -372,6 +413,8 @@ def _refresh_reason(tmp_path, monkeypatch, opener, which: str) -> str:
     (RuntimeError(FOREIGN), "RuntimeError"),
     (_decode_error(), "OperationalError:Could not decode to UTF-8 column 'session_id'"),
     (ValueError("malformed_complete_record"), "ValueError:malformed_complete_record"),
+    (ShownRuntimeError("a made-up refusal in recall's words"), "ShownRuntimeError:a made-up refusal in recall's words"),
+    (_wrapped_decode_error(), f"OperationalError:{WRAPPED_CUT}"),
 ])
 def test_each_tail_refresh_reason_keeps_sqlites_words_and_ours_only(tmp_path, monkeypatch, which, error, reason):
     def opener(*args, **kwargs):
@@ -421,6 +464,7 @@ def _catchup_says(tmp_path, monkeypatch, capsys, error) -> str:
 @pytest.mark.parametrize("error, said", [
     (RuntimeError(FOREIGN), "RuntimeError"),
     (_decode_error(), "OperationalError: Could not decode to UTF-8 column 'session_id'"),
+    (_wrapped_decode_error(), f"OperationalError: {WRAPPED_CUT}"),
 ])
 def test_the_catchup_line_keeps_sqlites_words_and_ours_only(tmp_path, monkeypatch, capsys, error, said):
     lines = _catchup_says(tmp_path, monkeypatch, capsys, error)

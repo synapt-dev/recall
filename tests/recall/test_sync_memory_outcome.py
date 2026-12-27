@@ -154,7 +154,11 @@ def test_a_file_the_save_refuses_is_not_counted_as_synced(place, monkeypatch, ro
 
 
 def test_the_catch_all_with_saved_in_a_path_is_not_counted_as_synced(place, monkeypatch):
-    """The store's folder is a file, so the save fails in its catch-all; the error names the path, saved-work and all."""
+    """The store's folder is a file, so the save fails in its catch-all; the error names the path, saved-work and all.
+
+    The save's reply now leaves the error's text out, so the path no longer reaches it; the sync must still not count
+    the failed save.
+    """
     root = _store(place, "saved-work", "proj")
     with open(root / ".synapt", "w", encoding="utf-8", newline="\n") as fh:
         fh.write("a file where the store's folder goes\n")
@@ -165,7 +169,9 @@ def test_the_catch_all_with_saved_in_a_path_is_not_counted_as_synced(place, monk
     with patch("synapt.recall.server.recall_save", side_effect=_replies_spy(replies)):
         message = _failed_sync(root, notes, None, monkeypatch)
 
-    assert replies[0].startswith("Knowledge save failed: ") and "saved" in replies[0], replies
+    # The kind is the platform's (NotADirectoryError on POSIX); the hint is ours.
+    assert len(replies) == 1 and replies[0].startswith("Knowledge save failed: "), replies
+    assert replies[0].endswith(f"Error: {server.SAVE_HINT}") and "saved" not in replies[0], replies
     assert message.startswith("Memory sync FAILED: 0 synced, 0 skipped, 1 error."), message
     assert f"{path}: {server.SYNC_SAVE_FAILED_LINE}" in message, message
 
