@@ -622,6 +622,18 @@
 </div>
 
 <script>
+// ── Escaping: every value from the server goes through one of these ──
+// esc() for HTML text and attributes (both quotes), jsStr() for a value put
+// into a script string (JSON with '<' escaped), seg() for one URL path part.
+function esc(v) {
+  return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function jsStr(v) {
+  return JSON.stringify(String(v == null ? '' : v)).replace(/</g, '\\u003c');
+}
+function seg(v) { return encodeURIComponent(String(v == null ? '' : v)); }
+
 // ── Display name ─────────────────────────────────────────
 let dashName = localStorage.getItem('synapt-dashboard-name');
 if (!dashName) {
@@ -642,7 +654,7 @@ fetch('/api/org').then(r => r.json()).then(data => {
   document.getElementById('post-org').value = activeOrg;
   document.getElementById('post-project').value = activeProject;
   const lbl = document.getElementById('org-label');
-  lbl.innerHTML = '<span>' + data.org + '</span> / ' + data.project;
+  lbl.innerHTML = '<span>' + esc(data.org) + '</span> / ' + esc(data.project);
 }).catch(() => {
   document.getElementById('org-label').textContent = '';
 });
@@ -664,7 +676,7 @@ function switchChannel(ch, org, project) {
 
   // Update post form target + hidden org/project fields
   const form = document.getElementById('post-form');
-  form.setAttribute('hx-post', '/api/post/' + ch);
+  form.setAttribute('hx-post', '/api/post/' + seg(ch));
   document.getElementById('post-org').value = activeOrg;
   document.getElementById('post-project').value = activeProject;
   htmx.process(form);
@@ -696,12 +708,12 @@ function renderChannelList(nav) {
     if (projects.length > 1) {
       const label = (p.org !== nav.org) ? p.org + '/' + p.project : p.project;
       const activeClass = p.active ? ' active-project' : '';
-      html += '<div class="ch-project-header' + activeClass + '">' + label + '</div>';
+      html += '<div class="ch-project-header' + activeClass + '">' + esc(label) + '</div>';
     }
     p.channels.forEach(c => {
       const isActive = (c === activeChannel && p.org === activeOrg && p.project === activeProject);
       html += '<div class="ch-item' + (isActive ? ' active' : '') +
-              '" data-ch="' + c + '" data-org="' + p.org + '" data-proj="' + p.project + '">' + c + '</div>';
+              '" data-ch="' + esc(c) + '" data-org="' + esc(p.org) + '" data-proj="' + esc(p.project) + '">' + esc(c) + '</div>';
     });
   });
   if (!html) html = '<div style="padding:8px 10px; font-size:12px; color:var(--text-dim);">No channels</div>';
@@ -725,8 +737,8 @@ function _populateNewChTargets(nav) {
   const projects = (nav && nav.projects) ? nav.projects : [];
   if (!projects.length) { sel.innerHTML = '<option value="">No projects</option>'; return; }
   sel.innerHTML = projects.map(p =>
-    '<option value="' + p.org + '/' + p.project + '"' +
-    (p.active ? ' selected' : '') + '>' + p.org + '/' + p.project + '</option>'
+    '<option value="' + esc(p.org + '/' + p.project) + '"' +
+    (p.active ? ' selected' : '') + '>' + esc(p.org + '/' + p.project) + '</option>'
   ).join('');
 }
 
@@ -769,7 +781,7 @@ document.getElementById('new-ch-name').addEventListener('keydown', function(e) {
 
 // ── Join ──────────────────────────────────────────────────
 function ensureDashboardJoin(channel) {
-  return fetch('/api/join/' + channel, {
+  return fetch('/api/join/' + seg(channel), {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ name: dashName }),
@@ -796,7 +808,7 @@ async function loadMessages(full) {
   if (activeOrg) q.set('org', activeOrg);
   if (activeProject) q.set('project', activeProject);
   try {
-    const res = await fetch('/api/messages/' + activeChannel + '?' + q.toString());
+    const res = await fetch('/api/messages/' + seg(activeChannel) + '?' + q.toString());
     if (!res.ok) return;
     const html = await res.text();
     if (!html.trim()) return;
@@ -822,15 +834,15 @@ function renderAgents(agents) {
   container.innerHTML = agents.map(a => {
     const name = a.display_name || a.griptree || a.agent_id || '?';
     const color = _statusColors[a.status] || '#6b7280';
-    const role = (a.role && a.role !== 'agent') ? '<div class="tile-role">' + a.role + '</div>' : '';
-    const project = a.griptree ? '<div class="tile-project">' + a.griptree + '</div>' : '';
-    const channels = (a.channels && a.channels.length) ? a.channels.map(c => '#' + c).join(', ') : 'no channels';
+    const role = (a.role && a.role !== 'agent') ? '<div class="tile-role">' + esc(a.role) + '</div>' : '';
+    const project = a.griptree ? '<div class="tile-project">' + esc(a.griptree) + '</div>' : '';
+    const channels = esc((a.channels && a.channels.length) ? a.channels.map(c => '#' + c).join(', ') : 'no channels');
     const seen = (a.last_seen && a.last_seen.length > 16) ? a.last_seen.substring(11, 16) : '';
     const isSel = (selectedAgent === name) ? ' selected' : '';
-    return '<div class="tile clickable' + isSel + '" data-agent="' + name + '" style="border-left:4px solid ' + color + '">' +
-           '<div class="tile-name">' + name + '</div>' + project + role +
-           '<div class="tile-meta"><span style="color:' + color + '">' + a.status + '</span>' +
-           ' &middot; ' + channels + (seen ? ' &middot; ' + seen : '') + '</div></div>';
+    return '<div class="tile clickable' + isSel + '" data-agent="' + esc(name) + '" style="border-left:4px solid ' + esc(color) + '">' +
+           '<div class="tile-name">' + esc(name) + '</div>' + project + role +
+           '<div class="tile-meta"><span style="color:' + esc(color) + '">' + esc(a.status) + '</span>' +
+           ' &middot; ' + channels + (seen ? ' &middot; ' + esc(seen) : '') + '</div></div>';
   }).join('');
 }
 
@@ -928,7 +940,7 @@ function handleInputKeydown(inputEl, e) {
     // Enter on empty field = bare Enter (confirm selection)
     if (e.key === 'Enter') {
       e.preventDefault();
-      fetch('/api/agent/' + selectedAgent + '/input', {
+      fetch('/api/agent/' + seg(selectedAgent) + '/input', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ text: '' }),
@@ -945,7 +957,7 @@ function handleInputKeydown(inputEl, e) {
 
 function sendAgentInput() {
   if (!selectedAgent || !agentInput.value.trim()) return;
-  fetch('/api/agent/' + selectedAgent + '/input', {
+  fetch('/api/agent/' + seg(selectedAgent) + '/input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ text: agentInput.value }),
@@ -1087,7 +1099,7 @@ function positionCursor(cx, cy, paneHeight) {
 // Immediate snapshot refresh after interaction
 function refreshOutputNow() {
   if (!selectedAgent) return;
-  fetch('/api/agent/' + selectedAgent + '/snapshot?lines=80&ansi=true')
+  fetch('/api/agent/' + seg(selectedAgent) + '/snapshot?lines=80&ansi=true')
     .then(function(r) { return r.json(); })
     .then(function(data) {
       if (data.content) {
@@ -1100,7 +1112,7 @@ function refreshOutputNow() {
 // Key palette — send raw tmux key names
 function sendKey(keyName) {
   if (!selectedAgent) return;
-  fetch('/api/agent/' + selectedAgent + '/key', {
+  fetch('/api/agent/' + seg(selectedAgent) + '/key', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ key: keyName }),
@@ -1121,7 +1133,7 @@ const inlineSendBtn = document.getElementById('output-inline-send');
 
 function sendInlineInput() {
   if (!selectedAgent || !inlineInput.value.trim()) return;
-  fetch('/api/agent/' + selectedAgent + '/input', {
+  fetch('/api/agent/' + seg(selectedAgent) + '/input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ text: inlineInput.value }),
@@ -1162,7 +1174,7 @@ document.getElementById('output-popout-btn').addEventListener('click', function(
   const win = window.open('', 'agent-output-' + selectedAgent, 'width=900,height=700');
   if (!win) return;
   const popHtml = [
-    '<!DOCTYPE html><html><head><title>Terminal: ' + selectedAgent + '</title>',
+    '<!DOCTYPE html><html><head><title>Terminal: ' + esc(selectedAgent) + '</title>',
     '<style>',
     '*{box-sizing:border-box;margin:0;padding:0;}',
     'body{background:#141420;color:#e4e4e7;font-family:"SF Mono","Fira Code",monospace;',
@@ -1191,11 +1203,11 @@ document.getElementById('output-popout-btn').addEventListener('click', function(
     '<button data-key="C-c">^C</button><button data-key="C-d">^D</button><button data-key="q">q</button>',
     '</div>',
     '<div class="input-bar">',
-    '<input type="text" id="inp" placeholder="Send to ' + selectedAgent + '..." autocomplete="off" autofocus>',
+    '<input type="text" id="inp" placeholder="Send to ' + esc(selectedAgent) + '..." autocomplete="off" autofocus>',
     '<button id="btn">Send</button>',
     '</div>',
     '<script>',
-    'var name="' + selectedAgent + '",origin="' + location.origin + '";',
+    'var name=' + jsStr(seg(selectedAgent)) + ',origin=' + jsStr(location.origin) + ';',
     'var AC=["#000","#c00","#0a0","#aa0","#55f","#a0a","#0aa","#aaa","#555","#f55","#5f5","#ff5","#55f","#f5f","#5ff","#fff"];',
     'function a256(n){if(n<8)return AC[n];if(n<16)return AC[n-8+8];if(n<232){n-=16;var b=n%6,g=((n-b)/6)%6,r=((n-b-g*6)/36);return"rgb("+(r&&r*40+55)+","+(g&&g*40+55)+","+(b&&b*40+55)+")";}var v=(n-232)*10+8;return"rgb("+v+","+v+","+v+")";}',
     'function eH(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}',
@@ -1281,7 +1293,7 @@ outputPanel.addEventListener('drop', function(e) {
   formData.append('file', file);
   dropOverlay.querySelector('.drop-overlay-text').textContent = 'Uploading ' + file.name + '...';
   dropOverlay.classList.add('active');
-  fetch('/api/agent/' + selectedAgent + '/upload', {
+  fetch('/api/agent/' + seg(selectedAgent) + '/upload', {
     method: 'POST',
     body: formData,
   })
@@ -1310,7 +1322,7 @@ function showAgentOutput(name) {
   scrollIndicator.style.display = 'none';
   if (outputInterval) clearInterval(outputInterval);
   function fetchSnapshot() {
-    fetch('/api/agent/' + name + '/snapshot?lines=80&ansi=true')
+    fetch('/api/agent/' + seg(name) + '/snapshot?lines=80&ansi=true')
       .then(r => r.json())
       .then(data => {
         if (data.content) {

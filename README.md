@@ -621,6 +621,21 @@ recall_channel(action="claim", channel="dev", message="m_abc123")
 
 Expose the same shared operational memory in a browser-facing mission-control surface.
 
+The dashboard has no login, so it answers only its own page: a request
+addressed to a host name other than an IP address or `localhost`, or sent from
+a page on another site or another port, is refused. A request the browser
+marks as sent by another site is refused too, except opening its pages from a
+link; over plain http to a LAN address or a machine name a browser may not send
+that mark. No other site can show the dashboard inside a frame. With `--host`
+set to another address than this machine, anyone on that network can still use
+the dashboard, since it has no login; do not do that on a network you do not
+trust. If you open it by a machine name or through a proxy, name that host when
+you start it:
+
+```bash
+synapt dashboard --allow-host mybox.local
+```
+
 ### 4. Spawn / orchestration
 
 Use synapt as the memory and coordination substrate beneath higher-level agent orchestration.

@@ -92,7 +92,7 @@ def _enumeration_then_capture(calls: list[list[str]], capture_stdout: str):
 def test_missing_scope_refuses_console_surfaces_before_tmux(monkeypatch, method, path):
     calls: list[list[str]] = []
     monkeypatch.setattr(dashboard.subprocess, "run", _must_not_run(calls))
-    client = TestClient(dashboard.create_app())
+    client = TestClient(dashboard.create_app(), base_url="http://127.0.0.1:8420")
 
     response = getattr(client, method)(path)
 
@@ -106,7 +106,7 @@ def test_missing_scope_refuses_console_surfaces_before_tmux(monkeypatch, method,
 def test_panes_lists_only_the_bound_session(monkeypatch):
     calls: list[list[str]] = []
     monkeypatch.setattr(dashboard.subprocess, "run", _enumeration_only(calls))
-    client = TestClient(dashboard.create_app(tmux_session=SESSION))
+    client = TestClient(dashboard.create_app(tmux_session=SESSION), base_url="http://127.0.0.1:8420")
 
     response = client.get("/console/panes")
 
@@ -139,7 +139,7 @@ def test_panes_reports_unreachable_when_tmux_fails(monkeypatch):
         return SimpleNamespace(returncode=1, stdout="", stderr="no server")
 
     monkeypatch.setattr(dashboard.subprocess, "run", fail)
-    client = TestClient(dashboard.create_app(tmux_session=SESSION))
+    client = TestClient(dashboard.create_app(tmux_session=SESSION), base_url="http://127.0.0.1:8420")
 
     response = client.get("/console/panes")
 
@@ -168,7 +168,7 @@ def test_panes_reports_unreachable_when_tmux_fails(monkeypatch):
 def test_capture_rejects_malformed_pane_ids_before_tmux(monkeypatch, bad_id):
     calls: list[list[str]] = []
     monkeypatch.setattr(dashboard.subprocess, "run", _must_not_run(calls))
-    client = TestClient(dashboard.create_app(tmux_session=SESSION))
+    client = TestClient(dashboard.create_app(tmux_session=SESSION), base_url="http://127.0.0.1:8420")
 
     response = client.get(f"/console/pane/{bad_id}")
 
@@ -179,7 +179,7 @@ def test_capture_rejects_malformed_pane_ids_before_tmux(monkeypatch, bad_id):
 def test_capture_refuses_a_pane_outside_the_enumeration(monkeypatch):
     calls: list[list[str]] = []
     monkeypatch.setattr(dashboard.subprocess, "run", _enumeration_only(calls))
-    client = TestClient(dashboard.create_app(tmux_session=SESSION))
+    client = TestClient(dashboard.create_app(tmux_session=SESSION), base_url="http://127.0.0.1:8420")
 
     response = client.get("/console/pane/9.9")
 
@@ -197,7 +197,7 @@ def test_capture_happy_path_targets_the_bound_session_by_rebuilt_coordinates(
         "run",
         _enumeration_then_capture(calls, "plain line\n\x1b[31mred line\x1b[0m\n"),
     )
-    client = TestClient(dashboard.create_app(tmux_session=SESSION))
+    client = TestClient(dashboard.create_app(tmux_session=SESSION), base_url="http://127.0.0.1:8420")
 
     response = client.get("/console/pane/5.2?lines=120")
 
@@ -229,7 +229,7 @@ def test_capture_reports_unreachable_when_tmux_fails(monkeypatch):
         return SimpleNamespace(returncode=1, stdout="", stderr="gone")
 
     monkeypatch.setattr(dashboard.subprocess, "run", enumerate_then_fail)
-    client = TestClient(dashboard.create_app(tmux_session=SESSION))
+    client = TestClient(dashboard.create_app(tmux_session=SESSION), base_url="http://127.0.0.1:8420")
 
     response = client.get("/console/pane/1.0")
 
@@ -243,7 +243,7 @@ def test_capture_reports_unreachable_when_tmux_fails(monkeypatch):
 
 
 def test_console_page_carries_the_switcher_strip():
-    client = TestClient(dashboard.create_app(tmux_session=SESSION))
+    client = TestClient(dashboard.create_app(tmux_session=SESSION), base_url="http://127.0.0.1:8420")
 
     response = client.get("/console")
 
