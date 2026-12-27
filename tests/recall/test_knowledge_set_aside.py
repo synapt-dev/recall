@@ -806,6 +806,7 @@ def test_the_command_on_a_fresh_store_with_nothing_set(tmp_path, monkeypatch):
     env = {k: v for k, v in os.environ.items()
            if k not in ("SYNAPT_RECALL_ROOT", "GRIPSPACE_ROOT", "HF_TOKEN", "PYTHONPATH")}
     env["PYTHONPATH"] = SRC
+    env["PYTHONIOENCODING"] = "utf-8"  # the pipe is read as UTF-8 below; Windows would write its own code page
     if os.name == "nt":
         env.setdefault("SYSTEMROOT", os.environ.get("SYSTEMROOT", r"C:\Windows"))
 
