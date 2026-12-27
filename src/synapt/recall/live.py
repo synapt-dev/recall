@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
 import logging
 
+from synapt._models._utils import error_reason
 from synapt.recall.bm25 import _search_tokens, _tokenize
 from synapt.recall.journal import extract_session_id, latest_transcript_path
 
@@ -564,12 +565,13 @@ def search_live_transcript(
                 floor = 0
                 known = {c.timestamp for c in index.chunks if c.session_id == session_id and c.timestamp}
         scan = _scan_tail(path, floor, size, query, session_id)
-    except Exception:
+    except Exception as exc:
         # Live search must never surface as an MCP tool error — degrade gracefully.
         # WARNING (not DEBUG) so silent failures are visible in server logs without
         # being exposed to the Claude UI as a tool error.
-        logger.warning("Live transcript scan failed — live search disabled for this query",
-                        exc_info=True)
+        # No traceback: an error's text can quote a stored value, and a command prints this warning.
+        logger.warning("Live transcript scan failed — live search disabled for this query: %s",
+                       error_reason(exc))
         return ""
 
     # The caller's dates hold for these turns as for the index's: a turn with no time is outside any bound.
