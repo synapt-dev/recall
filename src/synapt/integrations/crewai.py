@@ -88,7 +88,8 @@ class SynaptStorage:
         # The scope itself or one below it: "/a" takes "/a/b", never "/ab".
         if scope_prefix and record.scope != scope_prefix and not record.scope.startswith(scope_prefix + "/"):
             return False
-        if categories and not set(categories).issubset(set(record.categories)):
+        # CrewAI's own store takes a record with any of the categories given.
+        if categories and not set(categories) & set(record.categories):
             return False
         if metadata_filter and any(record.metadata.get(k) != v for k, v in metadata_filter.items()):
             return False

@@ -466,3 +466,42 @@ def test_count_and_categories_go_past_one_page(tmp_path: Path) -> None:
     assert storage.list_categories() == {"c": 201}
     assert storage.list_categories("/a") == {"c": 201}
     assert len(storage.list_records()) == 200
+
+
+def _in_categories(path: Path) -> object:
+    return _seed(
+        path,
+        MemoryRecord(content="x", categories=["x"], embedding=[1.0, 0.0]),
+        MemoryRecord(content="y", categories=["y", "z"], embedding=[1.0, 0.0]),
+        MemoryRecord(content="z", categories=["z"], embedding=[1.0, 0.0]),
+        MemoryRecord(content="none", embedding=[1.0, 0.0]),
+    )
+
+
+def test_delete_takes_a_record_with_any_of_the_categories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
+    path = tmp_path / "crewai.jsonl"
+
+    assert _in_categories(path).delete(categories=["x", "y"]) == 2
+    assert _left(path) == ["none", "z"]
+
+
+def test_search_finds_a_record_with_any_of_the_categories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
+
+    results = _in_categories(tmp_path / "crewai.jsonl").search([1.0, 0.0], categories=["x", "y"])
+    assert sorted(r.content for r, _ in results) == ["x", "y"]
+
+
+def test_delete_by_category_and_age_needs_both(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
+    path = tmp_path / "crewai.jsonl"
+    storage = _seed(
+        path,
+        MemoryRecord(content="old x", categories=["x"], created_at=OLD),
+        MemoryRecord(content="new x", categories=["x"], created_at=NEW),
+        MemoryRecord(content="old z", categories=["z"], created_at=OLD),
+    )
+
+    assert storage.delete(categories=["x", "y"], older_than=CUTOFF) == 1
+    assert _left(path) == ["new x", "old z"]
