@@ -267,6 +267,23 @@ All notable changes to synapt are documented here.
   already has this fault now heals at the first question, with no build: the cached overviews are kept
   under a new version number, and an entry written before this change is not read again. What stays is
   an unused row in index.db until its generation is collected.
+- **A search with `after=`, `before=`, `agent_id=` or `depth="summary"` finds what they allow, and shows
+  nothing they leave out, at full depth and in `depth="concise"`.** With enough nearer lines outside the
+  dates, of another agent, or of raw turns before one journal line, the line you asked for was lost and the
+  answer could be empty although it was there; a topic was found and shown by the words of all its turns,
+  so old topics filled a concise answer under `after=` and a new topic showed its old turns; and on a
+  store split into shards a search asked for every row lost its last one. The filters now make one set of allowed lines before the best are taken, by
+  words, by meaning, by a name in the question, by a word at the end of a sentence, with or without the
+  database and with `max_sessions`; a stored link follows only lines in that set. A topic is found and
+  ranked by its lines in the set only and is left out when it has none; when some of its lines are outside,
+  its stored heading and summary are not shown, since they were written from those lines too, and its
+  dates, count and words come from the lines inside. In concise, a line in no topic shows as its turn, cut
+  short. Saved facts keep their date rule: with dates, a fact from chats outside them is left out, and
+  one with no known date is kept; `max_sessions` leaves no fact out. A fact's old source turn is no longer
+  shown as a result. An empty answer says in one line what the search was limited to: the dates, the agent,
+  journal entries only, the newest sessions of how many. With no dates it adds that saved facts are always
+  searched; with dates, that saved facts from outside them were left out, when some were. Searches without
+  these filters give the same answer as before.
 - **`synapt recall stats` names each store file with lines recall cannot read.** A line
   the reader of its file passes over was skipped without a word. Stats now says, per
   file, how many lines and which: `journal.jsonl: 1 line can't be read (line 2); it is

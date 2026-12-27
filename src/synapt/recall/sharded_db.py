@@ -64,6 +64,11 @@ def _wal_checkpoint_complete(conn: sqlite3.Connection, attempts: int = 3, wait_m
         conn.execute(f"PRAGMA busy_timeout={int(prior_timeout)}")
 
 
+def _up_to(rows: list, limit: int) -> list:
+    """The first *limit* rows; every row when *limit* is negative, as SQLite reads ``LIMIT -1``."""
+    return rows if limit < 0 else rows[:limit]
+
+
 def _timestamp_activity(value: str) -> tuple[int, str]:
     """Normalize an overlay timestamp to the ordering shape used by RecallDB."""
     try:
@@ -81,7 +86,7 @@ def _timestamp_activity(value: str) -> tuple[int, str]:
 # wrong file (tests/recall/test_sharded_getattr_refusal.py holds the list to that rule).
 INDEX_ONLY_FALLTHROUGH = frozenset({
     "access_log_count", "access_summary", "archive_cold_clusters", "chunk_link_count", "classify_all_clusters",
-    "clear_query_tail", "clear_query_tail_session", "cluster_count", "cluster_fts_search", "clusters_for_chunk",
+    "clear_query_tail", "clear_query_tail_session", "cluster_count", "cluster_fts_search", "clusters_for_chunk", "clusters_for_chunk_ids",
     "compact_access_log", "decay_distribution", "delete_metadata", "find_summary_by_content_hash", "get_access_stats",
     "get_cached_shard_overview", "get_chunk_cluster_id", "get_chunk_cluster_map", "get_cluster",
     "get_cluster_chunks", "get_cluster_summary", "get_cross_links_batch", "get_knowledge_embeddings",
@@ -1068,11 +1073,11 @@ class ShardedRecallDB:
                 )
             # Sort by score descending (score is element [1])
             all_results.sort(key=lambda r: r[1], reverse=True)
-            return all_results[:limit]
+            return _up_to(all_results, limit)
         base = self._visible_base_hits(self._index, self._index.fts_search(query, limit=limit, **kwargs), suppressed)
         merged = base + overlay_results
         merged.sort(key=lambda row: row[1], reverse=True)
-        return merged[:limit]
+        return _up_to(merged, limit)
 
     def fts_search_raw(self, fts_query: str, limit: int = 100) -> list[tuple[int, float]]:
         """Execute a pre-built FTS query across all shards."""
@@ -1092,11 +1097,11 @@ class ShardedRecallDB:
                     for rowid, score in self._visible_base_hits(db, shard_hits, suppressed)
                 )
             all_results.sort(key=lambda r: r[1], reverse=True)
-            return all_results[:limit]
+            return _up_to(all_results, limit)
         base = self._visible_base_hits(self._index, self._index.fts_search_raw(fts_query, limit=limit), suppressed)
         merged = base + overlay
         merged.sort(key=lambda row: row[1], reverse=True)
-        return merged[:limit]
+        return _up_to(merged, limit)
 
     def fts_search_by_session(
         self,
@@ -1121,13 +1126,13 @@ class ShardedRecallDB:
                     for rowid, score in self._visible_base_hits(db, shard_hits, suppressed)
                 )
             all_results.sort(key=lambda r: r[1], reverse=True)
-            return all_results[:limit]
+            return _up_to(all_results, limit)
         base = self._visible_base_hits(self._index, self._index.fts_search_by_session(
             query, session_ids, limit=limit
         ), suppressed)
         merged = base + overlay
         merged.sort(key=lambda row: row[1], reverse=True)
-        return merged[:limit]
+        return _up_to(merged, limit)
 
     def get_embeddings(self, rowids: list[int]) -> dict[int, list[float]]:
         """Fetch chunk embeddings keyed by global sharded rowids."""
