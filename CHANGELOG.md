@@ -9,9 +9,11 @@ All notable changes to synapt are documented here.
   nothing after a compaction, so the agent woke with the client's summary alone and the person's last
   words, often the order being worked on, were out of its view. It now reads the client's own chat file
   from its end, past the compactions before (the person's words from before them have been through
-  two summaries; an older summary or block is not the person's words), under a first line saying this is a record of what was
-  said and not a new order, that some of it may already stand above or have been done, and that an old
-  request is not to be carried out a second time. It is chosen by what the client loses: on
+  two summaries; an older summary or block is not the person's words), under a first line that says whose
+  words these are, names the chat file, and says they are a record of what was said and not a new order
+  ("word for word" only when no message of the person shown is cut or had a secret removed). A short
+  message of the person, under 80 characters, comes with the agent's last sentence before it, marked as
+  the agent's, so that "yes, the second one" keeps its question. It is chosen by what the client loses: on
   Claude Code the person's own words first, newest first, each with its time (when they do not all fit,
   the chat's first message, which says what the work was for, comes right after the newest), then the
   agent's answers

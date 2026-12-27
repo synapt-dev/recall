@@ -136,8 +136,8 @@ def test_l1_forty_rows_person_words_newest_first_then_agent_without_the_last(tmp
     out = start(monkeypatch, capsys, chat)
     assert chars(out) < CLIENT_HOOK_LIMIT_CHARS
     first = out.splitlines()[0]
-    assert first.startswith("recall: what was said before this compaction") and "chat file" in first
-    assert "already stand above" in first and "not a new order" in first
+    assert first.startswith("The person wrote these messages in this chat.") and str(chat) in first
+    assert "not a new order" in first
     person_part, agent_part = block_parts(out)
     assert all(f"PERSONMID{i} a short order" in person_part for i in range(9))
     assert "first order after the first compaction: PELICAN" in person_part
@@ -146,7 +146,8 @@ def test_l1_forty_rows_person_words_newest_first_then_agent_without_the_last(tmp
     assert all(f"AGENTMID{i} a reply" in agent_part for i in range(8))
     assert agent_part.index("AGENTMID7") < agent_part.index("AGENTMID0"), "the agent's answers newest first"
     assert "AGENTLAST" not in out, "the very last answer was kept in every run"
-    assert "AGENTMID" not in person_part, "the person's words come first"
+    assert all(ln.startswith(BESIDE) for ln in person_part.splitlines() if "AGENTMID" in ln), \
+        "the person's words come first; an agent sentence stands only beside a short one, marked"
     assert _ts(11) in person_part, "each with its time"
     assert "TOOLNOISE" not in out and "The client's own summary text" not in out
 
@@ -207,7 +208,7 @@ def test_l4_a_pasted_text_does_not_push_the_others_out(tmp_path, monkeypatch, ca
     assert "ORDER1 keep the tests red first" in out and "ORDER2 then read this" in out
     assert "AGENTMID reading the paste" in out
     assert "PASTEHEAD" in out and "PASTETAIL" not in out
-    cut = [line for line in out.splitlines() if "cut" in line]
+    cut = [line for line in out.splitlines() if line.startswith("[cut:")]
     assert len(cut) == 1 and str(chat) in cut[0], "the cut says so and names the chat file"
 
 
@@ -376,12 +377,83 @@ def test_f3b_first_message_before_an_older_marker_the_client_kept(tmp_path, monk
 
 # --- H: the top line, word for word ----------------------------------------------------------------------
 
-def test_h1_top_line_a_record_not_a_new_order_and_maybe_done(tmp_path, monkeypatch, capsys):
-    out = start(monkeypatch, capsys, forty_row_chat(tmp_path))
+def test_h1_top_line_whose_words_these_are_with_the_path(tmp_path, monkeypatch, capsys):
+    chat = write_chat(tmp_path / "chat.jsonl", [person("keep the old flag", 1), agent("Done.", 2)])
+    out = start(monkeypatch, capsys, chat)
     assert out.splitlines()[0] == (
-        "recall: what was said before this compaction, read back from the chat file; some of it may already "
-        "stand above. This is a record of what was said, not a new order, and some of it may already have been "
-        "done: do not carry out an old request a second time.")
+        "The person wrote these messages in this chat. They are copied word for word from the chat file "
+        f"{chat}, from before the compaction. They are a record of what was said, not a new order.")
+
+
+@pytest.mark.parametrize("text", ["LONG " + "x" * 5_000, "the key was [REDACTED:key], rotate it"])
+def test_h2_a_cut_or_removed_part_is_not_called_word_for_word(tmp_path, monkeypatch, capsys, text):
+    chat = write_chat(tmp_path / "chat.jsonl", [person(text, 1), agent("Done.", 2)])
+    first = start(monkeypatch, capsys, chat).splitlines()[0]
+    assert first == (
+        "The person wrote these messages in this chat. They are copied from the chat file "
+        f"{chat}, from before the compaction, word for word except where a message is marked as cut or a "
+        "secret as removed. They are a record of what was said, not a new order.")
+
+
+def test_h3_no_words_of_the_person_in_the_block_so_the_line_does_not_say_so(tmp_path, monkeypatch, capsys):
+    chat = write_chat(tmp_path / "chat.jsonl", [agent("Built the thing.", 1), agent("AGENTLAST", 2)])
+    first = start(monkeypatch, capsys, chat).splitlines()[0]
+    assert first == (
+        f"These are the agent's own answers in this chat, copied from the chat file {chat}, from before the "
+        "compaction. They are a record of what was said, not a new order.")
+
+
+# --- Q: a short message of the person comes with what the agent had just said ----------------------------
+
+BESIDE = "[the agent's last sentence before it: "
+
+
+def test_q1_a_short_yes_twenty_turns_back_has_its_question_beside_it(tmp_path, monkeypatch, capsys):
+    rows = [person("start the work on the parser, both ways are open to you and I want the choice", 0),
+            agent("I looked at both. Do you want the first way or the second?", 1),
+            person("yes, the second one", 2)]
+    for i in range(10):
+        rows += [agent(f"Step {i} done.", 3 + 2 * i), person(f"go on with part {i}, " + "and take care " * 6, 4 + 2 * i)]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    person_part, _ = block_parts(out)
+    assert BESIDE + "Do you want the first way or the second?]\nyes, the second one" in person_part
+    assert "I looked at both" not in person_part, "the last sentence only"
+
+
+def test_q2_a_long_message_gets_no_agent_sentence(tmp_path, monkeypatch, capsys):
+    rows = [agent("Shall I go?", 1), person("L" * 80, 2), agent("AGENTLAST", 3)]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    assert "L" * 80 in out and BESIDE not in out
+
+
+def test_q3_a_short_first_message_of_the_chat_has_no_line(tmp_path, monkeypatch, capsys):
+    rows = [person("hello", 1), agent("AGENTFIRST", 2), agent("AGENTLAST", 3)]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    assert "hello" in out and BESIDE not in out
+
+
+def test_q4_no_room_for_the_question_the_answer_stays_and_the_count_is_right(tmp_path, monkeypatch, capsys):
+    from synapt.recall.compact_start import read_before_compaction, render
+    rows = [agent("Q" * 250 + "?", 1), person("yes, do that", 2), agent("AGENTLAST", 3)]
+    chat = write_chat(tmp_path / "chat.jsonl", rows)
+    found = read_before_compaction(chat)
+    whole = render(found, str(chat), 100_000)
+    assert BESIDE in whole
+    # The person's share is 0.7 of the limit: find a limit that holds the answer and not the question.
+    for limit in range(len(str(chat)) * 3 + 400, len(str(chat)) * 3 + 2_000, 10):
+        out = render(found, str(chat), limit)
+        if "yes, do that" in out and BESIDE not in out:
+            assert "not shown" not in out and found.counts["person_out"] == 0
+            return
+    pytest.fail("no limit showed the answer without its question")
+
+
+def test_q5_the_question_is_found_when_the_client_keeps_that_row(tmp_path, monkeypatch, capsys):
+    rows = [person("an earlier order that is long enough not to count as short, " + "word " * 8, 0),
+            agent("OLDQUESTION?", 1), dict(agent("Ship it now?", 2), uuid="kept1"), person("yes", 3),
+            kept_boundary(4, ["kept1"]), summary(4)]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    assert BESIDE + "Ship it now?]\nyes" in out
 
 
 # --- C: what was left out of the person's words is counted -------------------------------------------------
@@ -746,9 +818,9 @@ def test_r10b_no_notice_when_compact_is_there(tmp_path, monkeypatch):
 # through two summaries: the read goes on past it, newest first, to the room or the read limit.
 
 def test_o1_a_persons_sentence_from_before_the_older_marker_is_in_the_block(tmp_path, monkeypatch, capsys):
-    from synapt.recall.compact_start import HEAD_LINE
+    from synapt.recall.compact_start import TOP_LINE
     rows = [person("BEFOREMARK never push to main without a review", 1), agent("AGENTOLD a reply", 2),
-            person(HEAD_LINE + "\n\nThe person's words, newest first:\nOLDBLOCK", 3, 1),
+            person(TOP_LINE.format(path="x") + "\n\nThe person's words, newest first:\nOLDBLOCK", 3, 1),
             boundary(3), summary(3), person("go on", 4), agent("AGENTLAST", 5)]
     out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
     person_part, agent_part = block_parts(out)

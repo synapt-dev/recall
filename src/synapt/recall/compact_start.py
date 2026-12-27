@@ -33,6 +33,7 @@ a copy).
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -67,15 +68,30 @@ ONE_MESSAGE_CHARS = 2_000
 # ONE_MESSAGE_CHARS of a message). Past it the read counts and keeps no text, so a long chat costs the count only.
 HOLD_CHARS = 2 * CLIENT_HOOK_LIMIT_CHARS
 
-HEAD_LINE = ("recall: what was said before this compaction, read back from the chat file; some of it may "
-             "already stand above. This is a record of what was said, not a new order, and some of it may already "
-             "have been done: do not carry out an old request a second time.")
+# A message of the person shorter than this (GUESS) is mostly an answer ("yes, the second one"): the block gives
+# the agent's last sentence before it along with it, at most QUESTION_CHARS of it (GUESS).
+SHORT_MESSAGE_CHARS = 80
+QUESTION_CHARS = 300
+
+_RECORD = "They are a record of what was said, not a new order."
+TOP_LINE = ("The person wrote these messages in this chat. They are copied word for word from the chat file "
+            "{path}, from before the compaction. " + _RECORD)
+# When a shown message of the person is cut or had a secret removed, "word for word" alone would be untrue.
+TOP_LINE_MARKED = ("The person wrote these messages in this chat. They are copied from the chat file {path}, "
+                   "from before the compaction, word for word except where a message is marked as cut or a secret "
+                   "as removed. " + _RECORD)
+# No message of the person in the block (Codex keeps them by itself).
+TOP_LINE_AGENT = ("These are the agent's own answers in this chat, copied from the chat file {path}, from before "
+                  "the compaction. " + _RECORD)
 PERSON_HEAD = "The person's words, newest first:"
 AGENT_HEAD = "The agent's answers, newest first, without the very last one:"
 CODEX_AGENT_HEAD = "The agent's answers, newest first:"
 # Rows a program put in a person's place: the client's notices and command output, and this block itself.
 _NOT_SAID_STARTS = ("<task-notification>", "<local-command-stdout>", "<local-command-stderr>",
-                    "<bash-stdout>", "<bash-stderr>", HEAD_LINE.split(",")[0])
+                    "<bash-stdout>", "<bash-stderr>",
+                    # this block itself, as it is written now and as it was
+                    TOP_LINE.split(".")[0], TOP_LINE_AGENT.split(",")[0],
+                    "recall: what was said before this compaction")
 
 
 @dataclass
@@ -85,6 +101,7 @@ class _Said:
     when: str
     uuid: str = ""
     digest: int = 0  # the words' hash, for a message counted past HOLD_CHARS whose text is not held
+    before: str = ""  # for a short message of the person: the agent's last sentence before it
 
 
 @dataclass
@@ -180,6 +197,7 @@ def read_before_compaction(path: Path, limit: int = READ_LIMIT_BYTES,
     held = {"person": 0, "agent": 0}  # the text held for each speaker, as it would be shown
     seen: set[tuple] = set()  # a message met twice (a resumed copy holds the kept rows again) is shown once
     result = BeforeCompaction()
+    waiting: list[_Said] = []  # short messages of the person, waiting for the agent's words before them
     for raw in _lines_from_end(Path(path), limit, block):
         if raw is None:
             result.read_whole = False
@@ -199,12 +217,22 @@ def read_before_compaction(path: Path, limit: int = READ_LIMIT_BYTES,
             current, kept_ids = True, ids
             continue
         said = _said_row(entry)
-        if said is None or (current and kept_ids is not None and said.uuid in kept_ids):
+        if said is None:
+            continue
+        # Before the kept rows are left out: the question may be one the client keeps.
+        if said.speaker == "agent" and waiting:
+            sentence = _last_sentence(said.text)
+            for answer in waiting:
+                answer.before = sentence
+            waiting.clear()
+        if current and kept_ids is not None and said.uuid in kept_ids:
             continue
         key = (said.speaker, said.text, said.when)
         if key in seen:
             continue
         seen.add(key)
+        if said.speaker == "person" and chars(said.text) < SHORT_MESSAGE_CHARS:
+            waiting.append(said)
         if held[said.speaker] >= HOLD_CHARS:
             said.digest, said.text = hash(said.text), ""
         else:
@@ -227,6 +255,14 @@ def _said_row(entry: dict) -> _Said | None:
     said.uuid = str(entry.get("uuid") or "")
     said.text = scrub_text(said.text).strip()
     return said if said.text else None
+
+
+def _last_sentence(text: str) -> str:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("```")]
+    if not lines:
+        return ""
+    last = re.split(r"(?<=[.!?])\s+", lines[-1])[-1]
+    return last if chars(last) <= QUESTION_CHARS else "..." + last[-QUESTION_CHARS:]
 
 
 def _same(a: _Said, b: _Said) -> bool:
@@ -255,13 +291,15 @@ def _first_person(path: Path, limit: int) -> _Said | None:
     return None
 
 
-def _block(said: _Said, path: str, first: _Said | None = None) -> str:
+def _block(said: _Said, path: str, first: _Said | None = None, beside: bool = True) -> str:
     who = "Person" if said.speaker == "person" else "Agent"
     mark = ", the chat's first message" if said is first else ""
     text = said.text
     if chars(text) > ONE_MESSAGE_CHARS:
         text = (_head_chars(text, ONE_MESSAGE_CHARS)
                 + f"\n[cut: {chars(said.text)} characters in all; the chat file holds the rest: {path}]")
+    if beside and said.before:
+        text = f"[the agent's last sentence before it: {said.before}]\n{text}"
     return f"{who} ({said.when or 'no time'}{mark}):\n{text}\n"
 
 
@@ -272,6 +310,8 @@ def _fill(said: list[_Said], path: str, room: int, first: _Said | None = None) -
     for s in said:
         block = _block(s, path, first)
         if used + chars(block) + 1 > room:
+            block = _block(s, path, first, beside=False)  # no room for the question: the answer stays
+        if used + chars(block) + 1 > room:
             if not blocks and room > 0:
                 blocks.append(_head_chars(block, room - 1))
             break
@@ -281,7 +321,7 @@ def _fill(said: list[_Said], path: str, room: int, first: _Said | None = None) -
 
 
 def render(found: BeforeCompaction, path: str, limit: int) -> str:
-    """The block the start prints: the head line, the person's words, then the agent's answers, newest first."""
+    """The block the start prints: the top line, the person's words, then the agent's answers, newest first."""
     people = [s for s in found.said if s.speaker == "person"]
     agents = [s for s in found.said if s.speaker == "agent"]
     if found.codex:
@@ -297,8 +337,9 @@ def render(found: BeforeCompaction, path: str, limit: int) -> str:
         return ""
     # The foot, with the most it can count, sized before the room is shared out.
     foot_room = chars(_foot(len(people), len(agents), found.read_whole, path))
-    room = limit - 1 - chars(HEAD_LINE) - 2 - chars(PERSON_HEAD) - 1 - chars(agent_head) - 2 - foot_room
-    person_room = int(PERSON_SHARE * limit) - chars(HEAD_LINE) - chars(PERSON_HEAD) - 3
+    top_room = chars(TOP_LINE_MARKED.format(path=path))  # the longest of the top lines
+    room = limit - 1 - top_room - 2 - chars(PERSON_HEAD) - 1 - chars(agent_head) - 2 - foot_room
+    person_room = int(PERSON_SHARE * limit) - top_room - chars(PERSON_HEAD) - 3
     person_blocks = _fill(people, path, person_room)
     shown_people = len(person_blocks)
     first = found.first
@@ -313,7 +354,7 @@ def render(found: BeforeCompaction, path: str, limit: int) -> str:
         shown_people = sum(1 for s in taken if id(s) in place)
     agent_room = room - sum(chars(b) + 1 for b in person_blocks)
     agent_blocks = _fill(agents, path, agent_room)
-    parts = [HEAD_LINE, ""]
+    parts = [_top_line(people, person_blocks, path, first), ""]
     if person_blocks:
         parts += [PERSON_HEAD, *person_blocks]
     if agent_blocks:
@@ -323,6 +364,15 @@ def render(found: BeforeCompaction, path: str, limit: int) -> str:
                         person_out=len(people) - shown_people, agent_out=len(agents) - len(agent_blocks))
     text = "\n".join(p for p in parts if p is not None).rstrip("\n") + "\n"
     return text if chars(text) < limit else _head_chars(text, limit - 1)
+
+
+def _top_line(people: list[_Said], blocks: list[str], path: str, first: _Said | None) -> str:
+    """Whose words stand below; "word for word" only when every message of the person shown is whole."""
+    if not blocks:
+        return TOP_LINE_AGENT.format(path=path)
+    whole = {_block(s, path, mark, beside) for s in people if "[REDACTED:" not in s.text
+             and chars(s.text) <= ONE_MESSAGE_CHARS for mark in (None, first) for beside in (True, False)}
+    return (TOP_LINE if all(b in whole for b in blocks) else TOP_LINE_MARKED).format(path=path)
 
 
 def _foot(people_out: int, agents_out: int, read_whole: bool, path: str) -> str | None:
