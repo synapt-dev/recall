@@ -103,6 +103,10 @@ All notable changes to synapt are documented here.
   out. Nothing in the store changes: a forgotten fact is still kept as forgotten, and a name it was
   listed under can be used for a new file.
 - **`synapt orient` prints the newest journal entry's decisions under DECIDED, not RULED OUT.** The JSON key `ruled_out` is unchanged.
+- **The open pull request line at session start no longer has `gh` send a usage event.** On a branch,
+  recall runs `gh pr list` to show the open pull request, and `gh` sends a usage event of its own
+  unless it is turned off (`GH_TELEMETRY=false`, `DO_NOT_TRACK`, or `gh config set telemetry disabled`).
+  recall now sets `GH_TELEMETRY=false` for that one call and hands on the rest of your environment as it is. If you set `GH_TELEMETRY` yourself, your value is used.
 - **A journal entry you write by hand is found in a project with no chats.** `recall build` stopped with
   "no transcripts found" when the project had no chat transcripts and no saved facts, so an entry written
   with `recall journal --write` was never indexed and search said there was no index; the build now runs

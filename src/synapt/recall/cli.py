@@ -5073,10 +5073,14 @@ def generate_startup_context(
         branch = _get_branch(str(project))
         if branch and branch not in ("main", "master"):
             import subprocess as _sp
+            # gh sends a usage event of its own unless it is turned off; the
+            # person did not ask for one here. A value they set themselves stays.
+            gh_env = dict(os.environ)
+            gh_env.setdefault("GH_TELEMETRY", "false")
             pr_result = _sp.run(
                 ["gh", "pr", "list", "--head", branch, "--state", "open",
                  "--json", "number,title,reviews,url", "--limit", "1"],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, timeout=10, env=gh_env,
             )
             if pr_result.returncode == 0 and pr_result.stdout.strip() not in ("", "[]"):
                 import json as _json
