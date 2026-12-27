@@ -4,6 +4,8 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+## [0.31.2] - 2026-12-27
+
 ### Security
 - **The dashboard answers only its own page.** It has no login and listens on your machine, so
   until now a page on any other site, open in the same browser, could post to it (a channel line,
