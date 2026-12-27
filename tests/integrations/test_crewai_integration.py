@@ -17,7 +17,7 @@ def test_synapt_storage_saves_and_searches(tmp_path: Path, monkeypatch: pytest.M
 
     def fake_recall_save(**kwargs) -> str:
         saved.append((kwargs.get("node_id", ""), kwargs.get("content", ""), kwargs.get("retract", False)))
-        return "ok"
+        return "Knowledge node ok"
 
     monkeypatch.setattr(synapt_crewai, "_recall_save", fake_recall_save)
     storage = synapt_crewai.SynaptStorage(path=tmp_path / "crewai.jsonl")
@@ -37,7 +37,7 @@ def test_synapt_storage_delete_retracts(tmp_path: Path, monkeypatch: pytest.Monk
     def fake_recall_save(**kwargs) -> str:
         if kwargs.get("retract") and kwargs.get("node_id"):
             retracted.append(kwargs["node_id"])
-        return "ok"
+        return "Knowledge node ok"
 
     monkeypatch.setattr(synapt_crewai, "_recall_save", fake_recall_save)
     storage = synapt_crewai.SynaptStorage(path=tmp_path / "crewai.jsonl")
@@ -50,7 +50,7 @@ def test_synapt_storage_delete_retracts(tmp_path: Path, monkeypatch: pytest.Monk
 
 
 def test_list_scopes_returns_immediate_children(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     storage = synapt_crewai.SynaptStorage(path=tmp_path / "crewai.jsonl")
     storage.save(
         [
@@ -79,7 +79,7 @@ def _left(path: Path) -> list[str]:
 
 
 def test_older_than_alone_keeps_new_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     storage = _seed(path, MemoryRecord(content="old", created_at=OLD), MemoryRecord(content="new", created_at=NEW))
 
@@ -88,7 +88,7 @@ def test_older_than_alone_keeps_new_records(tmp_path: Path, monkeypatch: pytest.
 
 
 def test_older_than_with_scope_keeps_old_record_of_another_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     storage = _seed(
         path,
@@ -102,7 +102,7 @@ def test_older_than_with_scope_keeps_old_record_of_another_scope(tmp_path: Path,
 
 
 def test_older_than_with_record_ids_takes_only_old_named_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     old_one = MemoryRecord(content="old one", created_at=OLD)
     new_one = MemoryRecord(content="new one", created_at=NEW)
@@ -113,7 +113,7 @@ def test_older_than_with_record_ids_takes_only_old_named_records(tmp_path: Path,
 
 
 def test_delete_with_no_condition_takes_all(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     storage = _seed(path, MemoryRecord(content="old", created_at=OLD), MemoryRecord(content="new", scope="/a", created_at=NEW))
 
@@ -122,7 +122,7 @@ def test_delete_with_no_condition_takes_all(tmp_path: Path, monkeypatch: pytest.
 
 
 def test_delete_with_empty_record_ids_takes_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     storage = _seed(path, MemoryRecord(content="old", created_at=OLD), MemoryRecord(content="new", created_at=NEW))
 
@@ -131,7 +131,7 @@ def test_delete_with_empty_record_ids_takes_none(tmp_path: Path, monkeypatch: py
 
 
 def test_reset_with_scope_takes_that_scope_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     storage = _seed(path, MemoryRecord(content="in a", scope="/a/x"), MemoryRecord(content="in b", scope="/b"))
 
@@ -145,7 +145,7 @@ def test_reset_with_scope_takes_that_scope_only(tmp_path: Path, monkeypatch: pyt
     [(None, timezone.utc), (timezone.utc, None), (timezone(timedelta(hours=5)), timezone.utc)],
 )
 def test_older_than_compares_naive_and_aware_times(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, created_tz, cutoff_tz) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     storage = _seed(path, MemoryRecord(content="old", created_at=OLD.replace(tzinfo=created_tz)), MemoryRecord(content="new", created_at=NEW.replace(tzinfo=created_tz)))
 
@@ -154,7 +154,7 @@ def test_older_than_compares_naive_and_aware_times(tmp_path: Path, monkeypatch: 
 
 
 def test_memory_forget_older_than_keeps_new_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     _seed(path, MemoryRecord(content="old", created_at=OLD), MemoryRecord(content="new", created_at=NEW))
     memory = synapt_crewai.SynaptMemory(path=path)
@@ -165,7 +165,7 @@ def test_memory_forget_older_than_keeps_new_records(tmp_path: Path, monkeypatch:
 
 @pytest.mark.parametrize("scope", ["crew/x", "/crew/x/", "/crew/x"])
 def test_delete_with_record_ids_reads_scope_as_crewai_stores_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     named = MemoryRecord(content="named", scope="/crew/x")
     storage = _seed(path, named, MemoryRecord(content="other", scope="/crew/x"))
@@ -175,7 +175,7 @@ def test_delete_with_record_ids_reads_scope_as_crewai_stores_it(tmp_path: Path, 
 
 
 def test_older_than_reads_naive_time_as_utc_hours_apart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     storage = _seed(path, MemoryRecord(content="noon", created_at=datetime(2026, 6, 1, 12)), MemoryRecord(content="two", created_at=datetime(2026, 6, 1, 14)))
 
@@ -198,7 +198,7 @@ def _assert_beta_ranks_first(path: Path, beta: MemoryRecord) -> None:
 
 
 def test_search_ranks_by_saved_embedding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     _, _, beta = _save_alpha_beta(path)
 
@@ -206,7 +206,7 @@ def test_search_ranks_by_saved_embedding(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 def test_update_keeps_embeddings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     storage, alpha, beta = _save_alpha_beta(path)
 
@@ -216,7 +216,7 @@ def test_update_keeps_embeddings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 
 def test_delete_of_another_record_keeps_embeddings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     storage, _, beta = _save_alpha_beta(path)
     gamma = MemoryRecord(content="gamma text", embedding=[0.5, 0.5])
@@ -228,7 +228,7 @@ def test_delete_of_another_record_keeps_embeddings(tmp_path: Path, monkeypatch: 
 
 
 def test_second_save_keeps_embeddings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     storage, _, beta = _save_alpha_beta(path)
 
@@ -239,7 +239,7 @@ def test_second_save_keeps_embeddings(tmp_path: Path, monkeypatch: pytest.Monkey
 
 @pytest.mark.parametrize("call", ["update", "delete_other", "second_save"])
 def test_call_on_file_with_embeddings_keeps_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     alpha = MemoryRecord(content="alpha text", embedding=[1.0, 0.0])
     beta = MemoryRecord(content="beta text", embedding=[0.0, 1.0])
@@ -258,7 +258,7 @@ def test_call_on_file_with_embeddings_keeps_them(tmp_path: Path, monkeypatch: py
 
 
 def test_save_aware_record_beside_naive_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
     path = tmp_path / "crewai.jsonl"
     naive = MemoryRecord(content="naive", scope="/a", created_at=datetime(2026, 6, 1, 12))
     aware = MemoryRecord(content="aware", scope="/a", created_at=datetime(2026, 6, 1, 20, tzinfo=timezone(timedelta(hours=9))))
@@ -267,3 +267,124 @@ def test_save_aware_record_beside_naive_one(tmp_path: Path, monkeypatch: pytest.
     assert [r.content for r in storage.list_records()] == ["naive", "aware"]
     info = storage.get_scope_info("/a")
     assert (info.oldest_record, info.newest_record) == (aware.created_at, naive.created_at)
+
+
+def test_save_refused_by_recall_raises_and_leaves_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "recall").mkdir()
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(tmp_path / "recall"))
+    path = tmp_path / "crewai.jsonl"
+    storage = _seed(path, MemoryRecord(content="kept"))
+    before = path.read_text()
+
+    with pytest.raises(RuntimeError, match="recall did not save node") as refused:
+        storage.save([MemoryRecord(content="x" * 4001)])
+
+    assert "4000" in str(refused.value)
+    assert path.read_text() == before
+
+
+def _real_recall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "recall").mkdir()
+    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(tmp_path / "recall"))
+
+
+def test_delete_of_record_recall_never_held_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "crewai.jsonl"
+    with monkeypatch.context() as m:
+        m.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
+        storage = _seed(path, MemoryRecord(content="ghost"), MemoryRecord(content="kept"))
+    _real_recall(tmp_path, monkeypatch)
+    ghost = next(r for r in storage.list_records() if r.content == "ghost")
+
+    assert storage.delete(record_ids=[ghost.id]) == 1
+    assert _left(path) == ["kept"]
+
+
+def test_delete_of_record_already_retracted_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _real_recall(tmp_path, monkeypatch)
+    path = tmp_path / "crewai.jsonl"
+    storage = _seed(path, MemoryRecord(content="gone before"), MemoryRecord(content="kept"))
+    gone = next(r for r in storage.list_records() if r.content == "gone before")
+    first = synapt_crewai._recall_save(node_id=gone.id, retract=True)
+    assert first.startswith("Knowledge node retracted")
+
+    assert storage.delete(record_ids=[gone.id]) == 1
+    assert _left(path) == ["kept"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Error: node_id is required for retract.",
+        "Error: node other-id not found.",
+        "Error: node {id} not found. Try again.",
+    ],
+)
+def test_delete_raises_on_any_other_refusal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str) -> None:
+    path = tmp_path / "crewai.jsonl"
+    storage = _seed_ok(path, monkeypatch)
+    before = path.read_text()
+    gone = storage.list_records()[0]
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: answer.replace("{id}", gone.id))
+
+    with pytest.raises(RuntimeError, match="recall did not save node"):
+        storage.delete(record_ids=[gone.id])
+    assert path.read_text() == before
+
+
+def test_save_answer_not_found_still_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "crewai.jsonl"
+    storage = _seed_ok(path, monkeypatch)
+    before = path.read_text()
+    record = MemoryRecord(content="new")
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: f"Error: node {record.id} not found.")
+
+    with pytest.raises(RuntimeError, match="not found"):
+        storage.save([record])
+    assert path.read_text() == before
+
+
+def _seed_ok(path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
+    with monkeypatch.context() as m:
+        m.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
+        return _seed(path, MemoryRecord(content="gone"), MemoryRecord(content="kept"))
+
+
+def test_retract_that_fails_raises_and_leaves_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    from synapt.recall.storage import RecallDB
+
+    _real_recall(tmp_path, monkeypatch)
+    path = tmp_path / "crewai.jsonl"
+    storage = _seed(path, MemoryRecord(content="gone"), MemoryRecord(content="kept"))
+    before = path.read_text()
+    gone = next(r for r in storage.list_records() if r.content == "gone")
+
+    def locked(self, node):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as stop:
+        stop.setattr(RecallDB, "upsert_knowledge_node", locked)
+        with pytest.raises(RuntimeError, match="did not finish the delete .*database is locked"):
+            storage.delete(record_ids=[gone.id])
+    assert path.read_text() == before
+
+    # The same delete again finishes it.
+    assert storage.delete(record_ids=[gone.id]) == 1
+    assert _left(path) == ["kept"]
+
+
+def test_save_of_deleted_record_raises_and_leaves_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _real_recall(tmp_path, monkeypatch)
+    path = tmp_path / "crewai.jsonl"
+    storage = _seed(path, MemoryRecord(content="gone"), MemoryRecord(content="kept"))
+    gone = next(r for r in storage.list_records() if r.content == "gone")
+    storage.delete(record_ids=[gone.id])
+    before = path.read_text()
+
+    with pytest.raises(RuntimeError, match="is retracted"):
+        storage.save([gone])
+    assert path.read_text() == before

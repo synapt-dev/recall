@@ -51,6 +51,21 @@ def _recall_save(**kwargs: Any) -> str:
     return recall_save(**kwargs)
 
 
+def _recall_write(**kwargs: Any) -> None:
+    # recall_save answers its failures as text; anything but "Knowledge node ..." did not write.
+    from synapt.recall.server import SAVE_RETRACTED_FILE_ONLY
+
+    answer = _recall_save(**kwargs)
+    if kwargs.get("retract") and answer == f"Error: node {kwargs.get('node_id')} not found.":
+        # recall never held this node (or no longer does): it is gone, as a delete wants.
+        return
+    # A retract that reached recall's file and not its index: search can still show the fact.
+    half = getattr(answer, "outcome", None) == SAVE_RETRACTED_FILE_ONLY
+    if half or not answer.startswith("Knowledge node "):
+        done = "finish the delete of" if half else "save"
+        raise RuntimeError(f"recall did not {done} node {kwargs.get('node_id')}: {answer}")
+
+
 class SynaptStorage:
     """CrewAI storage backend backed by local recall persistence."""
 
@@ -107,7 +122,7 @@ class SynaptStorage:
             # CrewAI category value fail the save outright.
             crewai_category = record.categories[0] if record.categories else None
             category = crewai_category if crewai_category in VALID_CATEGORIES else "workflow"
-            _recall_save(
+            _recall_write(
                 content=record.content,
                 category=category,
                 confidence=record.importance,
@@ -131,7 +146,7 @@ class SynaptStorage:
         for record in self._load():
             if self._doomed(record, scope_prefix, categories, record_ids, older_than, metadata_filter):
                 removed += 1
-                _recall_save(node_id=record.id, retract=True)
+                _recall_write(node_id=record.id, retract=True)
             else:
                 keep.append(record)
         self._write(keep)
