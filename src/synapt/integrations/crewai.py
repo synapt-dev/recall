@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +15,9 @@ except ImportError as exc:  # pragma: no cover
     _IMPORT_ERROR = exc
 else:
     _IMPORT_ERROR = None
+
+
+logger = logging.getLogger(__name__)
 
 
 def _require_crewai() -> None:
@@ -51,9 +55,13 @@ def _recall_save(**kwargs: Any) -> str:
     return recall_save(**kwargs)
 
 
+class _RecallRefused(RuntimeError):
+    """recall answered, and did not write; the text is recall's own reason."""
+
+
 def _recall_write(**kwargs: Any) -> None:
     # recall_save answers its failures as text; anything but "Knowledge node ..." did not write.
-    from synapt.recall.server import SAVE_RETRACTED_FILE_ONLY
+    from synapt.recall.server import SAVE_FAILED, SAVE_RETRACTED_FILE_ONLY
 
     answer = _recall_save(**kwargs)
     if kwargs.get("retract") and answer == f"Error: node {kwargs.get('node_id')} not found.":
@@ -61,9 +69,24 @@ def _recall_write(**kwargs: Any) -> None:
         return
     # A retract that reached recall's file and not its index: search can still show the fact.
     half = getattr(answer, "outcome", None) == SAVE_RETRACTED_FILE_ONLY
+    if getattr(answer, "outcome", None) == SAVE_FAILED and not kwargs.get("retract"):
+        # This answer ends in a library's error, which can quote a stored text; a save's reason goes to a log.
+        answer = "the save failed inside recall."
     if half or not answer.startswith("Knowledge node "):
         done = "finish the delete of" if half else "save"
-        raise RuntimeError(f"recall did not {done} node {kwargs.get('node_id')}: {answer}")
+        raise _RecallRefused(f"recall did not {done} node {kwargs.get('node_id')}: {answer}")
+
+
+def _recall_save_or_warn(record_id: str, **kwargs: Any) -> None:
+    # The record is in the CrewAI file by now. An error here would lose what CrewAI writes next in the same batch.
+    try:
+        _recall_write(node_id=record_id, **kwargs)
+        return
+    except _RecallRefused as exc:
+        reason = str(exc)
+    except Exception as exc:
+        reason = f"recall did not save node {record_id}: {type(exc).__name__}."
+    logger.warning("%s The record is kept in the CrewAI file; recall's own search will not show this version.", reason)
 
 
 class SynaptStorage:
@@ -114,8 +137,9 @@ class SynaptStorage:
         from synapt.recall.knowledge import VALID_CATEGORIES
 
         saved = {r.id: r for r in self._load()}
+        saved.update((r.id, r) for r in records)
+        self._write(sorted(saved.values(), key=lambda r: _utc(r.created_at)))
         for record in records:
-            saved[record.id] = record
             # A CrewAI record's own categories are that framework's
             # vocabulary, not synapt's -- recall_save now refuses an
             # unrecognized category (a sibling fix) rather than silently
@@ -124,14 +148,13 @@ class SynaptStorage:
             # CrewAI category value fail the save outright.
             crewai_category = record.categories[0] if record.categories else None
             category = crewai_category if crewai_category in VALID_CATEGORIES else "workflow"
-            _recall_write(
+            _recall_save_or_warn(
+                record.id,
                 content=record.content,
                 category=category,
                 confidence=record.importance,
                 tags=record.categories or None,
-                node_id=record.id,
             )
-        self._write(sorted(saved.values(), key=lambda r: _utc(r.created_at)))
 
     def search(self, query_embedding: list[float], scope_prefix: str | None = None, categories: list[str] | None = None, metadata_filter: dict[str, Any] | None = None, limit: int = 10, min_score: float = 0.0) -> list[tuple[MemoryRecord, float]]:
         matches = []

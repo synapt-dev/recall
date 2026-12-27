@@ -234,11 +234,12 @@ All notable changes to synapt are documented here.
 - CrewAI: records whose times carried a time zone beside records whose times did not made a save,
   a forget by date or a scope summary fail. A time without a zone is now read as UTC and the two
   compare.
-- CrewAI: when recall refused a save or a delete, for example a text over its length limit, the
-  storage file still changed as if it had worked. It now raises with recall's reason and the file
-  stays as it was. A delete of a record recall no longer holds still succeeds. A delete that
-  recall could write to its file but not to its index, so that search could still show the fact,
-  raises too; the same delete again finishes it.
+- CrewAI: when recall refused a save or a delete, nothing said so. A save now keeps every record
+  in the CrewAI file, as before, and logs a warning that names each record recall did not take and
+  why, for example a text over its 4000 characters. A delete that recall refuses raises with
+  recall's reason and the file stays as it was. A delete of a record recall no longer holds still
+  succeeds. A delete that recall could write to its file but not to its index, so that search
+  could still show the fact, raises too; the same delete again finishes it.
 - CrewAI: a scope took its neighbour, so a delete or search of `/a` also took `/ab`. A scope now
   takes itself and the scopes below it (`/a/b`) only, which narrows search the same way.
 - CrewAI: the extra asked for crewai 1.4.0 or later, but 1.4.0 has no storage backend and the

@@ -283,19 +283,65 @@ def test_save_aware_record_beside_naive_one(tmp_path: Path, monkeypatch: pytest.
     assert (info.oldest_record, info.newest_record) == (aware.created_at, naive.created_at)
 
 
-def test_save_refused_by_recall_raises_and_leaves_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    (tmp_path / "recall").mkdir()
-    monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(tmp_path / "recall"))
+@pytest.mark.parametrize("place", [0, 1, 2])
+def test_batch_with_a_record_recall_refuses_is_kept_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, place: int) -> None:
+    _real_recall(tmp_path, monkeypatch)
     path = tmp_path / "crewai.jsonl"
     storage = _seed(path, MemoryRecord(content="kept"))
-    before = path.read_text()
+    batch = [MemoryRecord(content="one"), MemoryRecord(content="two")]
+    batch.insert(place, MemoryRecord(content="x" * 4001))
 
-    with pytest.raises(RuntimeError, match="recall did not save node") as refused:
-        storage.save([MemoryRecord(content="x" * 4001)])
+    storage.save(batch)
 
-    assert "4000" in str(refused.value)
-    assert path.read_text() == before
+    assert _left(path) == sorted(["kept", "one", "two", "x" * 4001])
+    assert [storage.get_record(r.id).content for r in batch] == [r.content for r in batch]
+    # Recall took the other two, and the log names the one it did not take, with the limit.
+    (told,) = [r.getMessage() for r in caplog.records if r.name == synapt_crewai.logger.name]
+    assert f"recall did not save node {batch[place].id}: " in told and "4000" in told
+    for record in batch:
+        answer = synapt_crewai._recall_save(node_id=record.id, retract=True)
+        assert answer.startswith("Knowledge node retracted") == (record is not batch[place]), answer
+
+
+@pytest.mark.parametrize("merged_text, new_text", [("y" * 4001, "new"), ("merged", "z" * 4001)], ids=["update-refused", "new-refused"])
+def test_background_save_keeps_all_when_recall_refuses_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, merged_text: str, new_text: str
+) -> None:
+    """CrewAI's own background save updates a merged record, then saves the new one, with no catch between."""
+    import crewai.memory.encoding_flow as encoding_flow
+    from crewai.memory.analyze import ConsolidationAction, ConsolidationPlan
+
+    _real_recall(tmp_path, monkeypatch)
+    path = tmp_path / "crewai.jsonl"
+    old = MemoryRecord(content="old", categories=["c"], embedding=[1.0, 0.0])
+    _seed(path, old)
+    # Only the model's answer and the vectors are made up.
+    merge = ConsolidationAction(action="update", record_id=old.id, new_content=merged_text, reason="merged")
+    plan = ConsolidationPlan(actions=[merge], insert_new=True)
+    monkeypatch.setattr(encoding_flow, "analyze_for_consolidation", lambda *args, **kwargs: plan)
+    memory = synapt_crewai.SynaptMemory(path=path, embedder=lambda texts: [[1.0, 0.0] for _ in texts])
+
+    monkeypatch.setattr(memory, "_on_save_done", lambda future: None)  # keeps the finished save in the list
+    memory.remember_many([new_text], scope="/", categories=["c"], metadata={}, importance=0.5)
+    memory.drain_writes()
+
+    (save,) = memory._pending_saves
+    assert save.exception() is None
+    assert _left(path) == sorted([merged_text, new_text])
+    assert caplog.text.count("the limit is 4000") == 1
+
+
+@pytest.mark.parametrize("kind", [OSError, RuntimeError])
+def test_save_keeps_the_records_when_recall_itself_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: type) -> None:
+    def broken(**kwargs):
+        raise kind("a text of the library")
+
+    monkeypatch.setattr(synapt_crewai, "_recall_save", broken)
+    path = tmp_path / "crewai.jsonl"
+    _seed(path, MemoryRecord(content="one"), MemoryRecord(content="two"))
+
+    assert _left(path) == ["one", "two"]
+    assert caplog.text.count(f": {kind.__name__}. ") == 2 and "a text of the library" not in caplog.text
 
 
 def _real_recall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -348,16 +394,32 @@ def test_delete_raises_on_any_other_refusal(tmp_path: Path, monkeypatch: pytest.
     assert path.read_text() == before
 
 
-def test_save_answer_not_found_still_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_warning_of_a_save_that_failed_inside_recall_quotes_no_library_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    import sqlite3
+
+    from synapt.recall.storage import RecallDB
+
+    def broken(self, *args, **kwargs):
+        raise sqlite3.OperationalError("Could not decode to UTF-8 column with text 'a stored text'")
+
+    _real_recall(tmp_path, monkeypatch)
+    monkeypatch.setattr(RecallDB, "upsert_knowledge_node", broken)
+    path = tmp_path / "crewai.jsonl"
+    _seed(path, MemoryRecord(content="one"))
+
+    assert _left(path) == ["one"]
+    assert "the save failed inside recall." in caplog.text and "a stored text" not in caplog.text
+
+
+def test_save_answer_not_found_is_told(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     path = tmp_path / "crewai.jsonl"
     storage = _seed_ok(path, monkeypatch)
-    before = path.read_text()
     record = MemoryRecord(content="new")
     monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: f"Error: node {record.id} not found.")
 
-    with pytest.raises(RuntimeError, match="not found"):
-        storage.save([record])
-    assert path.read_text() == before
+    storage.save([record])
+    assert _left(path) == ["gone", "kept", "new"]
+    assert f"recall did not save node {record.id}: " in caplog.text
 
 
 def _seed_ok(path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
@@ -416,17 +478,16 @@ def test_search_of_scope_skips_scope_that_only_shares_its_letters(tmp_path: Path
     assert sorted(r.content for r, _ in found) == ["a", "a/b"]
 
 
-def test_save_of_deleted_record_raises_and_leaves_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_save_of_deleted_record_is_kept_and_told(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     _real_recall(tmp_path, monkeypatch)
     path = tmp_path / "crewai.jsonl"
     storage = _seed(path, MemoryRecord(content="gone"), MemoryRecord(content="kept"))
     gone = next(r for r in storage.list_records() if r.content == "gone")
     storage.delete(record_ids=[gone.id])
-    before = path.read_text()
 
-    with pytest.raises(RuntimeError, match="is retracted"):
-        storage.save([gone])
-    assert path.read_text() == before
+    storage.save([gone])
+    assert _left(path) == ["gone", "kept"]
+    assert "is retracted" in caplog.text
 
 
 def _scoped_categories(path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
