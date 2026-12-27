@@ -377,6 +377,31 @@ def test_retract_that_fails_raises_and_leaves_file(tmp_path: Path, monkeypatch: 
     assert _left(path) == ["kept"]
 
 
+def _scoped(path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
+    return _seed(
+        path,
+        MemoryRecord(content="a", scope="/a", embedding=[1.0, 0.0]),
+        MemoryRecord(content="ab", scope="/ab", embedding=[1.0, 0.0]),
+        MemoryRecord(content="a/b", scope="/a/b", embedding=[1.0, 0.0]),
+    )
+
+
+def test_delete_of_scope_keeps_scope_that_only_shares_its_letters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "crewai.jsonl"
+    storage = _scoped(path, monkeypatch)
+
+    assert storage.delete(scope_prefix="/a") == 2
+    assert _left(path) == ["ab"]
+
+
+def test_search_of_scope_skips_scope_that_only_shares_its_letters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    storage = _scoped(tmp_path / "crewai.jsonl", monkeypatch)
+
+    found = storage.search([1.0, 0.0], scope_prefix="/a")
+    assert sorted(r.content for r, _ in found) == ["a", "a/b"]
+
+
 def test_save_of_deleted_record_raises_and_leaves_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _real_recall(tmp_path, monkeypatch)
     path = tmp_path / "crewai.jsonl"
@@ -388,3 +413,31 @@ def test_save_of_deleted_record_raises_and_leaves_file(tmp_path: Path, monkeypat
     with pytest.raises(RuntimeError, match="is retracted"):
         storage.save([gone])
     assert path.read_text() == before
+
+
+def _scoped_categories(path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "Knowledge node ok")
+    return _seed(
+        path,
+        MemoryRecord(content="a", scope="/a", categories=["in-a"], embedding=[1.0, 0.0]),
+        MemoryRecord(content="ab", scope="/ab", categories=["in-ab"], embedding=[1.0, 0.0]),
+        MemoryRecord(content="a/b", scope="/a/b", categories=["in-a-b"], embedding=[1.0, 0.0]),
+    )
+
+
+@pytest.mark.parametrize(
+    ("scope", "count", "categories", "children"),
+    [
+        ("/a", 2, ["in-a", "in-a-b"], ["/a/b"]),
+        ("/ab", 1, ["in-ab"], []),
+        ("/a/b", 1, ["in-a-b"], []),
+        ("/", 3, ["in-a", "in-a-b", "in-ab"], ["/a", "/ab"]),
+    ],
+)
+def test_scope_info_skips_scope_that_only_shares_its_letters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, count: int, categories: list[str], children: list[str]) -> None:
+    storage = _scoped_categories(tmp_path / "crewai.jsonl", monkeypatch)
+
+    info = storage.get_scope_info(scope)
+    assert info.record_count == count
+    assert info.categories == categories
+    assert storage.list_scopes(scope) == children

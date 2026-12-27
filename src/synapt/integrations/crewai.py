@@ -85,7 +85,8 @@ class SynaptStorage:
 
     def _match(self, record: MemoryRecord, scope_prefix: str | None, categories: list[str] | None, metadata_filter: dict[str, Any] | None) -> bool:
         scope_prefix = _scope(scope_prefix)
-        if scope_prefix and not record.scope.startswith(scope_prefix):
+        # The scope itself or one below it: "/a" takes "/a/b", never "/ab".
+        if scope_prefix and record.scope != scope_prefix and not record.scope.startswith(scope_prefix + "/"):
             return False
         if categories and not set(categories).issubset(set(record.categories)):
             return False
@@ -164,7 +165,7 @@ class SynaptStorage:
         return records[offset : offset + limit]
 
     def get_scope_info(self, scope: str) -> ScopeInfo:
-        records = [r for r in self._load() if r.scope.startswith(scope)]
+        records = [r for r in self._load() if self._match(r, scope, None, None)]
         depth = 0 if scope == "/" else len([part for part in scope.strip("/").split("/") if part])
         child_scopes = sorted(
             {
