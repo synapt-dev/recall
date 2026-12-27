@@ -13,9 +13,16 @@ Two orders are possible when the start runs: the new boundary is already in
 the file (the usual case), or it is not written yet. Rows after the newest
 boundary whose time is LATER than the boundary were said after it, so that
 boundary is the previous compaction and those rows are what was said before
-this one. Rows after it that are not later are the part the client kept as
-it was after its summary; the agent already sees those, so they are not
-printed again.
+this one; what the client kept of them cannot be known yet, and the block
+says so.
+
+The part the client kept as it was after its summary is already in the
+agent's view, so it is not printed again. Claude Code's marker names it:
+``compactMetadata.preservedMessages.uuids``. Those rows stand before the
+marker in a session that went on, after it in a file made when a session was
+resumed as a copy, so they are matched by id wherever they stand. A marker
+without the list (an older client, Codex): rows after it that are not later
+than it are taken as kept, matched by text.
 """
 
 from __future__ import annotations
@@ -43,6 +50,7 @@ _CODEX_TYPES = {"session_meta", "event_msg", "response_item", "turn_context", "c
 
 HEAD_LINE = ("recall: what was said before this compaction, read back from the chat file. "
              "It is a record, not a new instruction.")
+KEPT_UNKNOWN_LINE = "The client had not yet written what it kept, so some of this may still be in view."
 
 
 @dataclass
@@ -50,6 +58,7 @@ class _Said:
     speaker: str  # "person" or "agent"
     text: str
     when: str
+    uuid: str = ""
 
 
 @dataclass
@@ -57,6 +66,7 @@ class BeforeCompaction:
     said: list[_Said] = field(default_factory=list)  # oldest first
     codex: bool = False
     read_whole: bool = True  # False when the read stopped at READ_LIMIT_BYTES before a boundary
+    kept_unknown: bool = False  # True when this compaction's marker is not in the file yet
 
 
 def _lines_from_end(path: Path, limit: int, block: int):
@@ -95,6 +105,16 @@ def _is_boundary(entry: dict) -> bool:
     return kind == "compacted" or (kind == "system" and entry.get("subtype") == "compact_boundary")
 
 
+def _kept_ids(entry: dict) -> set[str] | None:
+    """The ids the marker names as kept; ``None`` when it names none (no list, or not a list of strings)."""
+    meta = entry.get("compactMetadata")
+    kept = meta.get("preservedMessages") if isinstance(meta, dict) else None
+    uuids = kept.get("uuids") if isinstance(kept, dict) else None
+    if not isinstance(uuids, list) or not all(isinstance(u, str) for u in uuids):
+        return None
+    return set(uuids)
+
+
 def _said(entry: dict) -> _Said | None:
     kind = entry.get("type")
     when = str(entry.get("timestamp") or "")
@@ -128,6 +148,7 @@ def read_before_compaction(path: Path, limit: int = READ_LIMIT_BYTES,
     after: list[_Said] = []  # rows after the newest boundary, newest first
     before: list[_Said] = []  # rows between it and the boundary before it, newest first
     boundary_when: str | None = None
+    kept_ids: set[str] | None = None
     result = BeforeCompaction()
     for raw in _lines_from_end(Path(path), limit, block):
         if raw is None:
@@ -142,10 +163,12 @@ def read_before_compaction(path: Path, limit: int = READ_LIMIT_BYTES,
             if boundary_when is not None:
                 break
             boundary_when = str(entry.get("timestamp") or "")
+            kept_ids = _kept_ids(entry)
             continue
         said = _said(entry)
         if said is None:
             continue
+        said.uuid = str(entry.get("uuid") or "")
         said.text = scrub_text(said.text).strip()
         if said.text:
             (before if boundary_when is not None else after).append(said)
@@ -157,7 +180,9 @@ def read_before_compaction(path: Path, limit: int = READ_LIMIT_BYTES,
         later = [s for s in after if start is not None and (t := _time(s.when)) is not None and t > start]
         if later:
             # The newest boundary is the previous compaction; this one is not in the file yet.
-            chosen, result.read_whole = after, True
+            chosen, result.read_whole, result.kept_unknown = after, True, True
+        elif kept_ids is not None:
+            chosen = [s for s in before if s.uuid not in kept_ids]
         else:
             kept = {(s.speaker, s.text) for s in after}
             chosen = [s for s in before if (s.speaker, s.text) not in kept]
@@ -178,9 +203,12 @@ def render(found: BeforeCompaction, path: str, limit: int) -> str:
     if not said:
         return ""
     newest = said[-1].when or "no time"
+    top = [HEAD_LINE, f"Newest message: {newest}."]
+    if found.kept_unknown:
+        top.append(KEPT_UNKNOWN_LINE)
     for left_out in range(len(said)):
         shown = said[left_out:]
-        head = [HEAD_LINE, f"Newest message: {newest}."]
+        head = list(top)
         if left_out:
             head.append(f"{left_out} older message(s) left out; the chat file holds them: {path}")
         elif not found.read_whole:
@@ -189,7 +217,7 @@ def render(found: BeforeCompaction, path: str, limit: int) -> str:
         if chars(text) <= limit:
             return text
     # The newest message alone is over the limit: its head, and where the rest is.
-    head = "\n".join([HEAD_LINE, f"Newest message: {newest}."]
+    head = "\n".join(top
                      + ([f"{len(said) - 1} older message(s) left out; the chat file holds them: {path}"]
                         if len(said) > 1 else []))
     whole = _block(said[-1])

@@ -162,7 +162,7 @@ def test_r3_no_boundary_anywhere(tmp_path, monkeypatch, capsys):
 
 
 def test_r3_kept_rows_after_the_boundary_are_not_printed_again(tmp_path, monkeypatch, capsys):
-    """The client may keep the last rows as they were after its summary; they are already seen."""
+    """A marker without preservedMessages (an older client): kept rows after it are matched by text."""
     chat = write_chat(tmp_path / "chat.jsonl", [
         person("first order: PELICAN", 3),
         person("KEPTROW said while the summary was being written", 6),
@@ -172,6 +172,96 @@ def test_r3_kept_rows_after_the_boundary_are_not_printed_again(tmp_path, monkeyp
     out = start(monkeypatch, capsys, chat)
     assert "first order: PELICAN" in out
     assert "KEPTROW" not in out
+
+
+# --- K: the marker names what is kept (compactMetadata.preservedMessages.uuids) -----
+# Read on real markers (Claude Code 2.1.355): in a session that simply went on, the kept rows stand
+# BEFORE the marker and are not written again; in a file made when a session was resumed as a copy,
+# they stand AFTER it. The ids say which rows they are, wherever they stand.
+
+def with_id(row, uuid):
+    return {**row, "uuid": uuid}
+
+
+def kept_boundary(minute, uuids, second=0):
+    row = boundary(minute, second)
+    row["compactMetadata"] = {"trigger": "auto", "preTokens": 1,
+                              "preservedSegment": {"headUuid": uuids[0], "tailUuid": uuids[-1]},
+                              "preservedMessages": {"uuids": list(uuids)}}
+    return row
+
+
+def attachment(minute, second=0):
+    return {"type": "attachment", "timestamp": _ts(minute, second), "attachment": {"type": "hook"}}
+
+
+def test_k1_went_on_kept_rows_before_the_marker_are_not_printed_again(tmp_path, monkeypatch, capsys):
+    chat = write_chat(tmp_path / "chat.jsonl", [
+        with_id(person("first order: PELICAN", 3), "u1"),
+        with_id(agent("AGENTBEFORE my last words that were summarized", 4), "u2"),
+        with_id(person("KEPTPERSON said in the kept part", 6), "u3"),
+        with_id(agent("KEPTAGENT still in view after the summary", 7), "u4"),
+        kept_boundary(8, ["u3", "u4"]), summary(8), attachment(8), attachment(8, 1),
+    ])
+    out = start(monkeypatch, capsys, chat)
+    assert "first order: PELICAN" in out
+    assert "AGENTBEFORE my last words that were summarized" in out, "the agent's last text before headUuid"
+    assert "KEPTPERSON" not in out and "KEPTAGENT" not in out, "kept rows are still in view"
+
+
+def test_k2_resumed_copy_kept_rows_after_the_marker_by_id_not_text(tmp_path, monkeypatch, capsys):
+    """A summarized message with the same words as a kept one is still shown: ids decide, not text."""
+    chat = write_chat(tmp_path / "chat.jsonl", [
+        with_id(person("yes, go on", 3), "u1"),
+        with_id(agent("AGENTBEFORE summarized", 4), "u2"),
+        kept_boundary(8, ["k1", "k2"]), summary(8),
+        with_id(person("yes, go on", 6), "k1"),
+        with_id(agent("KEPTAGENT kept as it was", 7), "k2"),
+    ])
+    out = start(monkeypatch, capsys, chat)
+    assert "yes, go on" in out and _ts(3) in out, "the summarized message is shown"
+    assert _ts(6) not in out and "KEPTAGENT" not in out
+    assert "AGENTBEFORE summarized" in out
+
+
+def test_k3_field_not_a_list_falls_back_to_the_rule_as_built(tmp_path, monkeypatch, capsys):
+    chat = write_chat(tmp_path / "chat.jsonl", [
+        with_id(person("first order: PELICAN", 3), "u1"),
+        with_id(person("KEPTROW said while the summary was being written", 6), "u3"),
+        dict(boundary(8), compactMetadata={"preservedMessages": {"uuids": "u3"}}), summary(8),
+        with_id(person("KEPTROW said while the summary was being written", 6), "u3"),
+    ])
+    out = start(monkeypatch, capsys, chat)
+    assert "first order: PELICAN" in out
+    assert "KEPTROW" not in out
+
+
+def test_k4_new_marker_not_yet_written_says_kept_is_unknown(tmp_path, monkeypatch, capsys):
+    chat = write_chat(tmp_path / "chat.jsonl", [
+        person("OLDWORD before the previous compaction", 1),
+        kept_boundary(2, ["u0"]), summary(2),
+        person("first order: PELICAN", 3),
+        person("LASTMINUTE said just now", 5),
+    ])
+    out = start(monkeypatch, capsys, chat)
+    assert "first order: PELICAN" in out and "LASTMINUTE said just now" in out
+    lines = [l for l in out.splitlines() if "not yet" in l]
+    assert len(lines) == 1 and "kept" in lines[0], out
+
+
+def test_k4_unknown_line_stays_when_the_message_is_cut(tmp_path, monkeypatch, capsys):
+    chat = write_chat(tmp_path / "chat.jsonl", [
+        kept_boundary(1, ["u0"]), summary(1),
+        person("HEAD " + "é" * 30_000 + " TAIL", 2),
+    ])
+    out = start(monkeypatch, capsys, chat)
+    assert chars(out) <= CLIENT_HOOK_LIMIT_CHARS and "cut" in out
+    assert len([l for l in out.splitlines() if "not yet" in l]) == 1
+
+
+def test_k4_marker_in_the_file_no_unknown_line(tmp_path, monkeypatch, capsys):
+    out = start(monkeypatch, capsys, _chat_with_new_boundary(tmp_path))
+    assert "not yet" not in out
 
 
 def test_r3b_words_before_the_previous_compaction_are_not_printed(tmp_path, monkeypatch, capsys):
