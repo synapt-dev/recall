@@ -104,80 +104,188 @@ def start(monkeypatch, capsys, chat: Path | str | None, source="compact"):
     return capsys.readouterr().out
 
 
-def _chat_with_new_boundary(tmp_path):
-    return write_chat(tmp_path / "chat.jsonl", [
-        person("OLDWORD before the previous compaction", 1),
-        boundary(2), summary(2),
-        person("first order after the first compaction: PELICAN", 3),
-        tool_use(4), tool_result("TOOLNOISE output of ls", 4),
-        agent("an agent reply in the middle", 5),
-        person("second order: HERON, and keep the tests red first", 6),
-        agent("AGENTLAST my last words before the compaction", 7),
-        person("LASTMINUTE: one more thing, said seconds before", 7, 50),
-        boundary(8), summary(8),
-    ])
+def forty_row_chat(tmp_path):
+    """The shape a real compaction left: forty rows since the compaction before, and the new marker not in the file."""
+    rows = [person("OLDWORD before the previous compaction", 0), boundary(1), summary(1),
+            person("first order after the first compaction: PELICAN", 2)]
+    for i in range(9):
+        answer = "AGENTLAST my very last words before the compaction" if i == 8 else f"AGENTMID{i} a reply"
+        rows += [person(f"PERSONMID{i} a short order", 3 + i), tool_use(3 + i),
+                 tool_result(f"TOOLNOISE output {i}", 3 + i), agent(answer, 3 + i, 30)]
+    return write_chat(tmp_path / "chat.jsonl", rows)
 
 
-# --- R3: the start after a compaction shows what was said before it ---------
+def block_parts(out):
+    """The person's part and the agent's part of the block."""
+    person_part, _, agent_part = out.partition("The agent's answers")
+    return person_part, agent_part
 
-def test_r3_compact_start_prints_the_words_before_the_boundary(tmp_path, monkeypatch, capsys):
-    chat = _chat_with_new_boundary(tmp_path)
+
+# --- L: Claude Code, the block is chosen by what gets lost -------------------
+# A real compaction showed it: the new marker is NOT in the file when the start runs, and the
+# client keeps the summary and some of its last rows (a few or a great many; nothing says which then).
+
+def test_l1_forty_rows_person_words_newest_first_then_agent_without_the_last(tmp_path, monkeypatch, capsys):
+    chat = forty_row_chat(tmp_path)
+    assert sum(1 for _ in open(chat)) == 40
     out = start(monkeypatch, capsys, chat)
-    assert out.splitlines()[0].startswith("recall: what was said before this compaction")
-    assert "not a new instruction" in out.splitlines()[0]
-    assert "first order after the first compaction: PELICAN" in out
-    assert "second order: HERON, and keep the tests red first" in out
-    assert "AGENTLAST my last words before the compaction" in out
-    assert "an agent reply in the middle" not in out, "only the agent's last text is shown"
+    assert chars(out) < CLIENT_HOOK_LIMIT_CHARS
+    first = out.splitlines()[0]
+    assert first.startswith("recall: what was said before this compaction") and "chat file" in first
+    assert "already stand above" in first and "not a new instruction" in first
+    person_part, agent_part = block_parts(out)
+    assert all(f"PERSONMID{i} a short order" in person_part for i in range(9))
+    assert "first order after the first compaction: PELICAN" in person_part
+    assert person_part.index("PERSONMID8") < person_part.index("PERSONMID0") < person_part.index("PELICAN"), \
+        "the person's words newest first"
+    assert all(f"AGENTMID{i} a reply" in agent_part for i in range(8))
+    assert agent_part.index("AGENTMID7") < agent_part.index("AGENTMID0"), "the agent's answers newest first"
+    assert "AGENTLAST" not in out, "the very last answer was kept in every run"
+    assert "AGENTMID" not in person_part, "the person's words come first"
+    assert _ts(11) in person_part, "each with its time"
     assert "TOOLNOISE" not in out and "The client's own summary text" not in out
-    assert _ts(7, 50) in out, "the block names the time of the newest message"
-    assert chars(out) <= CLIENT_HOOK_LIMIT_CHARS
 
 
-def test_r3_last_minute_words_before_the_boundary_are_there(tmp_path, monkeypatch, capsys):
-    out = start(monkeypatch, capsys, _chat_with_new_boundary(tmp_path))
-    assert "LASTMINUTE: one more thing, said seconds before" in out
-    assert out.index("HERON") < out.index("LASTMINUTE"), "oldest first, newest last"
-
-
-def test_r3_boundary_not_yet_written(tmp_path, monkeypatch, capsys):
-    """The other order: the start runs before the new boundary reaches the file."""
+def test_l2_older_marker_says_nothing_about_this_compaction(tmp_path, monkeypatch, capsys):
+    """Rows after an older marker are this compaction's rows, even the ones that marker named as kept."""
     chat = write_chat(tmp_path / "chat.jsonl", [
-        person("OLDWORD before the previous compaction", 1),
-        boundary(2), summary(2),
-        person("first order: PELICAN", 3),
-        agent("AGENTLAST still working", 4),
-        person("LASTMINUTE said just now", 5),
+        with_id(person("OLDWORD summarized at the compaction before", 1), "o1"),
+        with_id(person("KEPTLASTTIME kept at the compaction before", 2), "o2"),
+        kept_boundary(3, ["o2"]), summary(3),
+        with_id(person("KEPTLASTTIME kept at the compaction before", 2), "o2"),
+        with_id(person("first order: PELICAN", 4), "u1"),
+        with_id(agent("AGENTMID a reply", 5), "u2"),
+        with_id(agent("AGENTLAST still in view", 6), "u3"),
     ])
     out = start(monkeypatch, capsys, chat)
-    assert "first order: PELICAN" in out and "LASTMINUTE said just now" in out
-    assert "AGENTLAST still working" in out
+    assert "OLDWORD" not in out, "the read stops at the older marker"
+    assert "KEPTLASTTIME" in out and "first order: PELICAN" in out
+    assert "AGENTMID a reply" in out and "AGENTLAST" not in out
+
+
+def test_l2b_rows_after_a_marker_with_earlier_times_are_shown(tmp_path, monkeypatch, capsys):
+    """The rule by time is gone: a row after the marker is this compaction's, whatever its time."""
+    chat = write_chat(tmp_path / "chat.jsonl", [
+        person("OLDWORD before the marker", 1),
+        boundary(8), summary(8),
+        person("EARLYTIME order with a time before the marker", 6),
+    ])
+    out = start(monkeypatch, capsys, chat)
+    assert "EARLYTIME order with a time before the marker" in out
     assert "OLDWORD" not in out
 
 
-def test_r3_no_boundary_anywhere(tmp_path, monkeypatch, capsys):
-    chat = write_chat(tmp_path / "chat.jsonl", [person("only order: PELICAN", 1), agent("AGENTLAST", 2)])
-    out = start(monkeypatch, capsys, chat)
-    assert "only order: PELICAN" in out and "AGENTLAST" in out
+def test_l3_a_sentence_twenty_turns_back_is_in_the_block(tmp_path, monkeypatch, capsys):
+    rows = [boundary(0), summary(0), person("OLDSENTENCE: never push to main, say it twenty turns on", 1)]
+    for i in range(20):
+        rows += [person(f"turn {i}: go on", 2 + i), tool_use(2 + i), tool_result("x" * 3000, 2 + i),
+                 agent(f"ANSWER{i:02d} " + "a" * 800, 2 + i, 30)]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    assert chars(out) < CLIENT_HOOK_LIMIT_CHARS
+    assert "OLDSENTENCE: never push to main, say it twenty turns on" in out
+    assert "ANSWER18" in out, "the agent's newest answers fill what room is left"
+    assert "ANSWER19" not in out
 
 
-def test_r3_kept_rows_after_the_boundary_are_not_printed_again(tmp_path, monkeypatch, capsys):
-    """A marker without preservedMessages (an older client): kept rows after it are matched by text."""
+def test_l4_a_pasted_text_does_not_push_the_others_out(tmp_path, monkeypatch, capsys):
     chat = write_chat(tmp_path / "chat.jsonl", [
-        person("first order: PELICAN", 3),
-        person("KEPTROW said while the summary was being written", 6),
-        boundary(8), summary(8),
-        person("KEPTROW said while the summary was being written", 6),
+        boundary(0), summary(0),
+        person("ORDER1 keep the tests red first", 1),
+        agent("AGENTMID reading the paste", 2),
+        person("ORDER2 then read this", 3),
+        person("PASTEHEAD " + "p" * 40_000 + " PASTETAIL", 4),
+        agent("AGENTLAST", 5),
     ])
     out = start(monkeypatch, capsys, chat)
-    assert "first order: PELICAN" in out
-    assert "KEPTROW" not in out
+    assert chars(out) < CLIENT_HOOK_LIMIT_CHARS
+    assert "ORDER1 keep the tests red first" in out and "ORDER2 then read this" in out
+    assert "AGENTMID reading the paste" in out
+    assert "PASTEHEAD" in out and "PASTETAIL" not in out
+    cut = [line for line in out.splitlines() if "cut" in line]
+    assert len(cut) == 1 and str(chat) in cut[0], "the cut says so and names the chat file"
 
 
-# --- K: the marker names what is kept (compactMetadata.preservedMessages.uuids) -----
-# Read on real markers (Claude Code 2.1.355): in a session that simply went on, the kept rows stand
-# BEFORE the marker and are not written again; in a file made when a session was resumed as a copy,
-# they stand AFTER it. The ids say which rows they are, wherever they stand.
+def test_l5_room_seven_in_ten_for_the_person(tmp_path, monkeypatch, capsys):
+    """Many person words do not take the agent's part; the client's limit holds."""
+    from synapt.recall import compact_start
+    rows = [boundary(0), summary(0)]
+    for i in range(40):
+        rows += [person(f"P{i:02d} " + "w" * 900, 1 + i), agent(f"A{i:02d} " + "r" * 400, 1 + i, 30)]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    assert chars(out) < CLIENT_HOOK_LIMIT_CHARS
+    person_part, agent_part = block_parts(out)
+    assert "P39 " in person_part and "P00 " not in out
+    assert "A38 " in agent_part and "A39 " not in out
+    assert chars(person_part) <= compact_start.PERSON_SHARE * CLIENT_HOOK_LIMIT_CHARS
+    assert chars(person_part) > (compact_start.PERSON_SHARE - 0.15) * CLIENT_HOOK_LIMIT_CHARS
+    shown_p = sum(f"P{i:02d} " in out for i in range(40))
+    shown_a = sum(f"A{i:02d} " in out for i in range(39))
+    assert f"{40 - shown_p} of the person's words" in out and f"{39 - shown_a} of the agent's answers" in out
+    assert str(tmp_path / "chat.jsonl") in out.splitlines()[-1]
+
+
+def test_l5b_person_room_unused_is_the_agents(tmp_path, monkeypatch, capsys):
+    rows = [boundary(0), summary(0), person("ONLYORDER go", 1)]
+    rows += [agent(f"A{i:02d} " + "r" * 400, 2 + i) for i in range(30)]
+    out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", rows))
+    assert chars(out) < CLIENT_HOOK_LIMIT_CHARS
+    shown = sum(f"A{i:02d} " in out for i in range(29))
+    assert shown * 410 > 0.5 * CLIENT_HOOK_LIMIT_CHARS, f"only {shown} answers shown"
+
+
+def test_l6_not_a_persons_words(tmp_path, monkeypatch, capsys):
+    """Tool results, rows a program put in and the block of an earlier compaction are left out."""
+    meta = dict(person("METAROW skill text the client put in", 2), isMeta=True)
+    chat = write_chat(tmp_path / "chat.jsonl", [
+        boundary(0), summary(0),
+        person("REALORDER from the person", 1),
+        meta,
+        person("<task-notification>TASKROW background job done</task-notification>", 3),
+        person("<local-command-stdout>LOCALOUT</local-command-stdout>", 4),
+        person("recall: what was said before this compaction, read back from the chat file. EARLIERBLOCK", 5),
+        tool_result("TOOLNOISE", 6),
+        agent("AGENTLAST", 7),
+    ])
+    out = start(monkeypatch, capsys, chat)
+    assert "REALORDER from the person" in out
+    for word in ("METAROW", "TASKROW", "LOCALOUT", "EARLIERBLOCK", "TOOLNOISE"):
+        assert word not in out, word
+
+
+def test_l7_a_queued_order_is_a_persons_words(tmp_path, monkeypatch, capsys):
+    queued = {"type": "attachment", "timestamp": _ts(2), "attachment": {
+        "type": "queued_command", "prompt": "QUEUED typed while the turn ran", "origin": {"kind": "human"}}}
+    chat = write_chat(tmp_path / "chat.jsonl", [
+        boundary(0), summary(0), person("first order", 1), queued, agent("AGENTLAST", 3)])
+    out = start(monkeypatch, capsys, chat)
+    person_part, _ = block_parts(out)
+    assert "QUEUED typed while the turn ran" in person_part
+
+
+def test_l8_agent_answer_long_is_cut_with_a_mark(tmp_path, monkeypatch, capsys):
+    chat = write_chat(tmp_path / "chat.jsonl", [
+        boundary(0), summary(0), person("go", 1),
+        agent("LONGHEAD " + "q" * 20_000 + " LONGTAIL", 2), agent("AGENTLAST", 3)])
+    out = start(monkeypatch, capsys, chat)
+    assert "LONGHEAD" in out and "LONGTAIL" not in out
+    assert any("cut" in line and str(chat) in line for line in out.splitlines())
+
+
+def test_l9_only_the_last_answer_prints_nothing(tmp_path, monkeypatch, capsys):
+    chat = write_chat(tmp_path / "chat.jsonl", [boundary(0), summary(0), agent("AGENTLAST", 1)])
+    assert start(monkeypatch, capsys, chat) == ""
+
+
+def test_l10_single_paste_newest_alone(tmp_path, monkeypatch, capsys):
+    chat = write_chat(tmp_path / "chat.jsonl", [person("HEAD " + "é" * 30_000 + " TAIL", 1)])
+    out = start(monkeypatch, capsys, chat)
+    assert chars(out) < CLIENT_HOOK_LIMIT_CHARS
+    assert "HEAD " in out and "TAIL" not in out and "cut" in out and str(chat) in out
+
+
+# --- K: a marker newer than every other row, should one be there after all -----
+# Its ids (compactMetadata.preservedMessages.uuids) say what the client kept: those rows stand BEFORE the
+# marker in a session that went on, AFTER it in a file made when a session was resumed as a copy.
 
 def with_id(row, uuid):
     return {**row, "uuid": uuid}
@@ -195,18 +303,25 @@ def attachment(minute, second=0):
     return {"type": "attachment", "timestamp": _ts(minute, second), "attachment": {"type": "hook"}}
 
 
-def test_k1_went_on_kept_rows_before_the_marker_are_not_printed_again(tmp_path, monkeypatch, capsys):
-    chat = write_chat(tmp_path / "chat.jsonl", [
-        with_id(person("first order: PELICAN", 3), "u1"),
-        with_id(agent("AGENTBEFORE my last words that were summarized", 4), "u2"),
+def _chat_with_new_boundary(tmp_path):
+    return write_chat(tmp_path / "chat.jsonl", [
+        person("OLDWORD before the previous compaction", 1),
+        boundary(2), summary(2),
+        with_id(person("first order after the first compaction: PELICAN", 3), "u1"),
+        tool_use(4), tool_result("TOOLNOISE output of ls", 4),
+        with_id(agent("AGENTBEFORE summarized", 5), "u2"),
         with_id(person("KEPTPERSON said in the kept part", 6), "u3"),
         with_id(agent("KEPTAGENT still in view after the summary", 7), "u4"),
         kept_boundary(8, ["u3", "u4"]), summary(8), attachment(8), attachment(8, 1),
     ])
-    out = start(monkeypatch, capsys, chat)
-    assert "first order: PELICAN" in out
-    assert "AGENTBEFORE my last words that were summarized" in out, "the agent's last text before headUuid"
+
+
+def test_k1_went_on_kept_rows_before_the_marker_are_not_printed_again(tmp_path, monkeypatch, capsys):
+    out = start(monkeypatch, capsys, _chat_with_new_boundary(tmp_path))
+    assert "first order after the first compaction: PELICAN" in out
+    assert "AGENTBEFORE summarized" in out, "the ids say what was kept; the last answer before them is shown"
     assert "KEPTPERSON" not in out and "KEPTAGENT" not in out, "kept rows are still in view"
+    assert "OLDWORD" not in out and "TOOLNOISE" not in out
 
 
 def test_k2_resumed_copy_kept_rows_after_the_marker_by_id_not_text(tmp_path, monkeypatch, capsys):
@@ -224,48 +339,30 @@ def test_k2_resumed_copy_kept_rows_after_the_marker_by_id_not_text(tmp_path, mon
     assert "AGENTBEFORE summarized" in out
 
 
-def test_k3_field_not_a_list_falls_back_to_the_rule_as_built(tmp_path, monkeypatch, capsys):
-    chat = write_chat(tmp_path / "chat.jsonl", [
-        with_id(person("first order: PELICAN", 3), "u1"),
-        with_id(person("KEPTROW said while the summary was being written", 6), "u3"),
-        dict(boundary(8), compactMetadata={"preservedMessages": {"uuids": "u3"}}), summary(8),
-        with_id(person("KEPTROW said while the summary was being written", 6), "u3"),
-    ])
-    out = start(monkeypatch, capsys, chat)
-    assert "first order: PELICAN" in out
-    assert "KEPTROW" not in out
-
-
-def test_k4_new_marker_not_yet_written_says_kept_is_unknown(tmp_path, monkeypatch, capsys):
+def test_k3_newest_marker_without_ids_drops_the_last_answer(tmp_path, monkeypatch, capsys):
+    """A newest marker that names no ids (an older client): the start knows no more than with no marker."""
     chat = write_chat(tmp_path / "chat.jsonl", [
         person("OLDWORD before the previous compaction", 1),
-        kept_boundary(2, ["u0"]), summary(2),
+        boundary(2), summary(2),
         person("first order: PELICAN", 3),
-        person("LASTMINUTE said just now", 5),
+        agent("AGENTMID a reply", 4),
+        agent("AGENTLAST kept in view", 5),
+        dict(boundary(8), compactMetadata={"preservedMessages": {"uuids": "u3"}}), summary(8),
+    ])
+    out = start(monkeypatch, capsys, chat)
+    assert "first order: PELICAN" in out and "AGENTMID a reply" in out
+    assert "AGENTLAST" not in out and "OLDWORD" not in out
+
+
+def test_k4_said_row_after_the_newest_marker_not_in_its_ids_makes_it_older(tmp_path, monkeypatch, capsys):
+    chat = write_chat(tmp_path / "chat.jsonl", [
+        with_id(person("OLDWORD before the marker", 1), "u0"),
+        kept_boundary(2, ["u0"]), summary(2),
+        with_id(person("first order: PELICAN", 3), "u1"),
+        with_id(person("LASTMINUTE said just now", 5), "u2"),
     ])
     out = start(monkeypatch, capsys, chat)
     assert "first order: PELICAN" in out and "LASTMINUTE said just now" in out
-    lines = [l for l in out.splitlines() if "not yet" in l]
-    assert len(lines) == 1 and "kept" in lines[0], out
-
-
-def test_k4_unknown_line_stays_when_the_message_is_cut(tmp_path, monkeypatch, capsys):
-    chat = write_chat(tmp_path / "chat.jsonl", [
-        kept_boundary(1, ["u0"]), summary(1),
-        person("HEAD " + "é" * 30_000 + " TAIL", 2),
-    ])
-    out = start(monkeypatch, capsys, chat)
-    assert chars(out) <= CLIENT_HOOK_LIMIT_CHARS and "cut" in out
-    assert len([l for l in out.splitlines() if "not yet" in l]) == 1
-
-
-def test_k4_marker_in_the_file_no_unknown_line(tmp_path, monkeypatch, capsys):
-    out = start(monkeypatch, capsys, _chat_with_new_boundary(tmp_path))
-    assert "not yet" not in out
-
-
-def test_r3b_words_before_the_previous_compaction_are_not_printed(tmp_path, monkeypatch, capsys):
-    out = start(monkeypatch, capsys, _chat_with_new_boundary(tmp_path))
     assert "OLDWORD" not in out
 
 
@@ -301,26 +398,6 @@ def test_r5_secret_is_masked(tmp_path, monkeypatch, capsys):
     out = start(monkeypatch, capsys, chat)
     assert "use this key" in out
     assert key not in out and "[REDACTED" in out
-
-
-# --- R8: inside the client's limit, oldest left out first -------------------
-
-def test_r8_many_messages_oldest_left_out_with_count_and_path(tmp_path, monkeypatch, capsys):
-    rows = [person(f"MSG{i:03d} " + "w" * 400, 10 + i // 60, i % 60) for i in range(60)]
-    chat = write_chat(tmp_path / "chat.jsonl", rows + [boundary(30)])
-    out = start(monkeypatch, capsys, chat)
-    assert chars(out) <= CLIENT_HOOK_LIMIT_CHARS
-    assert "MSG059" in out and "MSG000" not in out
-    kept = sum(f"MSG{i:03d}" in out for i in range(60))
-    assert f"{60 - kept} older message(s) left out" in out
-    assert str(chat) in out
-
-
-def test_r8_one_long_message_is_cut_inside_the_limit(tmp_path, monkeypatch, capsys):
-    chat = write_chat(tmp_path / "chat.jsonl", [person("HEAD " + "é" * 30_000 + " TAIL", 1), boundary(2)])
-    out = start(monkeypatch, capsys, chat)
-    assert chars(out) <= CLIENT_HOOK_LIMIT_CHARS
-    assert "HEAD " in out and "cut" in out and str(chat) in out
 
 
 # --- R7: a big chat file is read from its end, in bounded memory ------------
@@ -383,24 +460,39 @@ def test_r11_crlf_lines_and_unicode_separators(tmp_path, monkeypatch, capsys):
     assert "still the same message: PELICAN" in out
 
 
-# --- R13: Codex, its own file, its smaller limit -----------------------------
+# --- R13: Codex keeps the person's words itself, so only the agent's answers -----
 
 def _codex(kind, msg, minute):
     return {"timestamp": _ts(minute), "type": "event_msg", "payload": {"type": kind, "message": msg}}
 
 
-def test_r13_codex_rollout_inside_its_limit(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("new_marker", [False, True])
+def test_r13_codex_only_the_agents_last_answers_inside_its_limit(tmp_path, monkeypatch, capsys, new_marker):
     rows = [{"timestamp": _ts(0), "type": "session_meta", "payload": {"id": "c-made-up"}},
             _codex("user_message", "OLDWORD", 1),
             {"timestamp": _ts(2), "type": "compacted", "payload": {"message": ""}}]
-    rows += [_codex("user_message", f"CMSG{i:02d} " + "v" * 300, 3 + i) for i in range(20)]
-    rows += [_codex("agent_message", "AGENTLAST codex reply", 30),
-             {"timestamp": _ts(31), "type": "compacted", "payload": {"message": ""}}]
+    for i in range(12):
+        rows += [_codex("user_message", f"CMSG{i:02d} an order", 3 + i),
+                 _codex("agent_message", f"CAGENT{i:02d} " + "v" * 300, 3 + i)]
+    rows += [_codex("agent_message", "AGENTLAST codex reply", 30)]
+    if new_marker:
+        rows += [{"timestamp": _ts(31), "type": "compacted", "payload": {"message": ""}}]
     chat = write_chat(tmp_path / "rollout-made-up.jsonl", rows)
     out = start(monkeypatch, capsys, chat)
     assert chars(out) <= 3000
-    assert "CMSG19" in out and "AGENTLAST codex reply" in out
-    assert "OLDWORD" not in out and "older message(s) left out" in out
+    assert "AGENTLAST codex reply" in out, "Codex drops the agent's answers, the last one too"
+    assert "CAGENT11" in out and out.index("AGENTLAST") < out.index("CAGENT11"), "newest first"
+    assert "CMSG" not in out and "OLDWORD" not in out, "the person's words are there already"
+    shown = sum(f"CAGENT{i:02d}" in out for i in range(12))
+    assert f"{12 - shown} of the agent's answers" in out
+
+
+def test_r13b_codex_named_by_the_client_counts_for_any_file(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CODEX_THREAD_ID", "c-made-up")
+    chat = write_chat(tmp_path / "chat.jsonl", [
+        boundary(0), summary(0), person("CMSG an order", 1), agent("AGENTMID", 2), agent("AGENTLAST", 3)])
+    out = start(monkeypatch, capsys, chat)
+    assert "AGENTLAST" in out and "AGENTMID" in out and "CMSG" not in out
 
 
 # --- R4, R9: the hook before a compaction ------------------------------------

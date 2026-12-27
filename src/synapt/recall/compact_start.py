@@ -5,35 +5,40 @@ themselves are not lost: they stand in the client's own chat file, and the
 client hands its path to the SessionStart hook (``transcript_path``). Nothing
 showed them, so an agent woke from a compaction without the person's last
 words, often the very order it was working on. This module reads that file
-from its END, block by block, back to the compaction before this one, and
-renders the person's messages whole and the agent's last text inside the
-client's limit. No copy is saved: the chat file is the record.
+from its END, block by block, back to the compaction before this one. No copy
+is saved: the chat file is the record.
 
-Two orders are possible when the start runs: the new boundary is already in
-the file (the usual case), or it is not written yet. Rows after the newest
-boundary whose time is LATER than the boundary were said after it, so that
-boundary is the previous compaction and those rows are what was said before
-this one; what the client kept of them cannot be known yet, and the block
-says so.
+The block is chosen by what the client loses, not by what came last. When the
+start runs on Claude Code, the new marker is not yet in the file, and the
+client has kept its summary and some of the last rows (a few or a great many;
+nothing in the file says which at that moment). So the person's own words come
+first, newest first, as far back as their share of the room allows: they are
+short, and they are what a summary bends. Then the agent's answers, newest
+first, without the very last one, which the client keeps. Codex keeps the
+person's words by itself and drops the agent's answers, so on Codex the block
+holds only the agent's last answers.
 
-The part the client kept as it was after its summary is already in the
-agent's view, so it is not printed again. Claude Code's marker names it:
-``compactMetadata.preservedMessages.uuids``. Those rows stand before the
-marker in a session that went on, after it in a file made when a session was
-resumed as a copy, so they are matched by id wherever they stand. A marker
-without the list (an older client, Codex): rows after it that are not later
-than it are taken as kept, matched by text.
+A marker in the file is the compaction before this one and says nothing about
+this one, unless it is newer than everything said: then it is this
+compaction's, and its ``compactMetadata.preservedMessages.uuids`` name the rows
+the client kept, which are left out wherever they stand (before the marker in
+a session that went on, after it in a file made when a session was resumed as
+a copy).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 
 from synapt.recall._transcript_line import read_entry
 from synapt.recall.compaction import is_claude_compaction_summary
-from synapt.recall.core import _extract_assistant_content, _extract_user_text, _is_real_user_message
+from synapt.recall.core import (
+    _extract_assistant_content,
+    _extract_user_text,
+    _is_real_user_message,
+    _queued_human_prompt,
+)
 from synapt.recall.scrub import scrub_text
 from synapt.recall.session_start import CLIENT_HOOK_LIMIT_CHARS, _head_chars, chars
 
@@ -48,9 +53,20 @@ LINE_LIMIT_BYTES = 8 * 1024 * 1024
 CODEX_LIMIT_CHARS = 3_000
 _CODEX_TYPES = {"session_meta", "event_msg", "response_item", "turn_context", "compacted"}
 
-HEAD_LINE = ("recall: what was said before this compaction, read back from the chat file. "
-             "It is a record, not a new instruction.")
-KEPT_UNKNOWN_LINE = "The client had not yet written what it kept, so some of this may still be in view."
+# The person's share of the room on Claude Code (GUESS, a choice: their words are what a summary bends). What
+# they leave unused is the agent's. One message longer than ONE_MESSAGE_CHARS is cut (GUESS), so a pasted text
+# cannot push the others out.
+PERSON_SHARE = 0.7
+ONE_MESSAGE_CHARS = 2_000
+
+HEAD_LINE = ("recall: what was said before this compaction, read back from the chat file; some of it may "
+             "already stand above. It is a record, not a new instruction.")
+PERSON_HEAD = "The person's words, newest first:"
+AGENT_HEAD = "The agent's answers, newest first, without the very last one:"
+CODEX_AGENT_HEAD = "The agent's answers, newest first:"
+# Rows a program put in a person's place: the client's notices and command output, and this block itself.
+_NOT_SAID_STARTS = ("<task-notification>", "<local-command-stdout>", "<local-command-stderr>",
+                    "<bash-stdout>", "<bash-stderr>", HEAD_LINE.split(",")[0])
 
 
 @dataclass
@@ -63,10 +79,10 @@ class _Said:
 
 @dataclass
 class BeforeCompaction:
-    said: list[_Said] = field(default_factory=list)  # oldest first
+    said: list[_Said] = field(default_factory=list)  # newest first
     codex: bool = False
     read_whole: bool = True  # False when the read stopped at READ_LIMIT_BYTES before a boundary
-    kept_unknown: bool = False  # True when this compaction's marker is not in the file yet
+    kept_by_id: bool = False  # True when this compaction's marker named what the client kept
 
 
 def _lines_from_end(path: Path, limit: int, block: int):
@@ -118,11 +134,16 @@ def _kept_ids(entry: dict) -> set[str] | None:
 def _said(entry: dict) -> _Said | None:
     kind = entry.get("type")
     when = str(entry.get("timestamp") or "")
+    queued = _queued_human_prompt(entry)
+    if queued is not None:
+        return _Said("person", queued, when)
     if kind == "user":
-        if entry.get("isCompactSummary") or not _is_real_user_message(entry):
+        if entry.get("isCompactSummary") or entry.get("isMeta") or not _is_real_user_message(entry):
             return None
         text = _extract_user_text(entry)
-        return None if is_claude_compaction_summary(text) else _Said("person", text, when)
+        if is_claude_compaction_summary(text) or text.lstrip().startswith(_NOT_SAID_STARTS):
+            return None
+        return _Said("person", text, when)
     if kind == "assistant":
         text = _extract_assistant_content(entry)[0]
         return _Said("agent", text, when) if text else None
@@ -135,20 +156,13 @@ def _said(entry: dict) -> _Said | None:
     return None
 
 
-def _time(when: str) -> datetime | None:
-    try:
-        return datetime.fromisoformat(when.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-
 def read_before_compaction(path: Path, limit: int = READ_LIMIT_BYTES,
                            block: int = BLOCK_BYTES) -> BeforeCompaction:
     """What was said before this compaction, from the end of *path* back to the compaction before it."""
-    after: list[_Said] = []  # rows after the newest boundary, newest first
-    before: list[_Said] = []  # rows between it and the boundary before it, newest first
-    boundary_when: str | None = None
+    after: list[_Said] = []  # rows after the newest marker, newest first
+    before: list[_Said] = []  # rows between it and the marker before it, newest first
     kept_ids: set[str] | None = None
+    current = False  # the newest marker is this compaction's
     result = BeforeCompaction()
     for raw in _lines_from_end(Path(path), limit, block):
         if raw is None:
@@ -160,10 +174,14 @@ def read_before_compaction(path: Path, limit: int = READ_LIMIT_BYTES,
         if entry.get("type") in _CODEX_TYPES:
             result.codex = True
         if _is_boundary(entry):
-            if boundary_when is not None:
+            if current:
                 break
-            boundary_when = str(entry.get("timestamp") or "")
-            kept_ids = _kept_ids(entry)
+            ids = _kept_ids(entry)
+            # Newer than everything said, but for the rows it names itself as kept: this compaction's marker.
+            # Otherwise it is the compaction before, and says nothing about this one.
+            if not all(ids is not None and s.uuid in ids for s in after):
+                break
+            current, kept_ids = True, ids
             continue
         said = _said(entry)
         if said is None:
@@ -171,59 +189,75 @@ def read_before_compaction(path: Path, limit: int = READ_LIMIT_BYTES,
         said.uuid = str(entry.get("uuid") or "")
         said.text = scrub_text(said.text).strip()
         if said.text:
-            (before if boundary_when is not None else after).append(said)
+            (before if current else after).append(said)
 
-    if boundary_when is None:
-        chosen = after
+    if current and kept_ids is not None:
+        result.said, result.kept_by_id = [s for s in before if s.uuid not in kept_ids], True
     else:
-        start = _time(boundary_when)
-        later = [s for s in after if start is not None and (t := _time(s.when)) is not None and t > start]
-        if later:
-            # The newest boundary is the previous compaction; this one is not in the file yet.
-            chosen, result.read_whole, result.kept_unknown = after, True, True
-        elif kept_ids is not None:
-            chosen = [s for s in before if s.uuid not in kept_ids]
-        else:
-            kept = {(s.speaker, s.text) for s in after}
-            chosen = [s for s in before if (s.speaker, s.text) not in kept]
-
-    last_agent = next((s for s in chosen if s.speaker == "agent"), None)
-    result.said = [s for s in reversed(chosen) if s.speaker == "person" or s is last_agent]
+        result.said = before if current else after
     return result
 
 
-def _block(said: _Said) -> str:
-    who = "Person" if said.speaker == "person" else "Agent, its last text"
-    return f"{who} ({said.when or 'no time'}):\n{said.text}\n"
+def _block(said: _Said, path: str) -> str:
+    who = "Person" if said.speaker == "person" else "Agent"
+    text = said.text
+    if chars(text) > ONE_MESSAGE_CHARS:
+        text = (_head_chars(text, ONE_MESSAGE_CHARS)
+                + f"\n[cut: {chars(said.text)} characters in all; the chat file holds the rest: {path}]")
+    return f"{who} ({said.when or 'no time'}):\n{text}\n"
+
+
+def _fill(said: list[_Said], path: str, room: int) -> list[str]:
+    """The blocks of *said*, newest first, as many as fit in *room*; the newest always, cut to fit if need be."""
+    blocks: list[str] = []
+    used = 0
+    for s in said:
+        block = _block(s, path)
+        if used + chars(block) + 1 > room:
+            if not blocks and room > 0:
+                blocks.append(_head_chars(block, room - 1))
+            break
+        blocks.append(block)
+        used += chars(block) + 1
+    return blocks
 
 
 def render(found: BeforeCompaction, path: str, limit: int) -> str:
-    """The block the start prints: the head line, then the newest messages whole, oldest left out first."""
-    said = found.said
-    if not said:
+    """The block the start prints: the head line, the person's words, then the agent's answers, newest first."""
+    people = [s for s in found.said if s.speaker == "person"]
+    agents = [s for s in found.said if s.speaker == "agent"]
+    if found.codex:
+        people, agent_head = [], CODEX_AGENT_HEAD
+    else:
+        agent_head = AGENT_HEAD
+        if not found.kept_by_id:
+            agents = agents[1:]  # the very last answer: the client keeps it in every run
+    if not people and not agents:
         return ""
-    newest = said[-1].when or "no time"
-    top = [HEAD_LINE, f"Newest message: {newest}."]
-    if found.kept_unknown:
-        top.append(KEPT_UNKNOWN_LINE)
-    for left_out in range(len(said)):
-        shown = said[left_out:]
-        head = list(top)
-        if left_out:
-            head.append(f"{left_out} older message(s) left out; the chat file holds them: {path}")
-        elif not found.read_whole:
-            head.append(f"Older messages were not read; the chat file holds them: {path}")
-        text = "\n".join(head) + "\n\n" + "\n".join(_block(s) for s in shown)
-        if chars(text) <= limit:
-            return text
-    # The newest message alone is over the limit: its head, and where the rest is.
-    head = "\n".join(top
-                     + ([f"{len(said) - 1} older message(s) left out; the chat file holds them: {path}"]
-                        if len(said) > 1 else []))
-    whole = _block(said[-1])
-    tail = f"\n[cut: {chars(whole)} characters in all; the chat file holds the rest: {path}]\n"
-    room = limit - chars(head) - 2 - chars(tail)
-    return head + "\n\n" + _head_chars(whole, room) + tail
+    # The foot, with the most it can count, sized before the room is shared out.
+    foot_room = chars(_foot(len(people), len(agents), found.read_whole, path))
+    room = limit - 1 - chars(HEAD_LINE) - 2 - chars(PERSON_HEAD) - 1 - chars(agent_head) - 2 - foot_room
+    person_blocks = _fill(people, path, int(PERSON_SHARE * limit) - chars(HEAD_LINE) - chars(PERSON_HEAD) - 3)
+    agent_room = room - sum(chars(b) + 1 for b in person_blocks)
+    agent_blocks = _fill(agents, path, agent_room)
+    parts = [HEAD_LINE, ""]
+    if person_blocks:
+        parts += [PERSON_HEAD, *person_blocks]
+    if agent_blocks:
+        parts += [agent_head, *agent_blocks]
+    parts.append(_foot(len(people) - len(person_blocks), len(agents) - len(agent_blocks), found.read_whole, path))
+    text = "\n".join(p for p in parts if p is not None).rstrip("\n") + "\n"
+    return text if chars(text) < limit else _head_chars(text, limit - 1)
+
+
+def _foot(people_out: int, agents_out: int, read_whole: bool, path: str) -> str | None:
+    counts = [f"{n} of {whose}"
+              for n, whose in ((people_out, "the person's words"), (agents_out, "the agent's answers")) if n]
+    if counts:
+        return f"Older ones left out: {', '.join(counts)}; the chat file holds them: {path}"
+    if not read_whole:
+        return f"Older messages were not read; the chat file holds them: {path}"
+    return None
 
 
 def render_before_compaction(transcript_path: str, limit: int | None = None, codex: bool = False) -> str:
@@ -233,6 +267,7 @@ def render_before_compaction(transcript_path: str, limit: int | None = None, cod
         return (f"recall: the chat file the client named was not found, so what was said before this "
                 f"compaction cannot be shown: {transcript_path}\n")
     found = read_before_compaction(path)
+    found.codex = found.codex or codex
     if limit is None:
-        limit = CODEX_LIMIT_CHARS if (codex or found.codex) else CLIENT_HOOK_LIMIT_CHARS
+        limit = CODEX_LIMIT_CHARS if found.codex else CLIENT_HOOK_LIMIT_CHARS
     return render(found, transcript_path, limit)

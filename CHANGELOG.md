@@ -8,10 +8,13 @@ All notable changes to synapt are documented here.
 - **After a compaction the session start shows what was said just before it.** The start used to do
   nothing after a compaction, so the agent woke with the client's summary alone and the person's last
   words, often the order being worked on, were out of its view. It now reads the client's own chat file
-  from its end back to the compaction before, and prints the person's messages whole and the agent's last
-  text, under a first line saying this is a record and not a new instruction, with the time of the newest
-  message. It stays inside the client's limit (10,000 characters for Claude Code, 3,000 for Codex): the
-  oldest messages are left out first and the line says how many and where the chat file is. Secrets are
+  from its end back to the compaction before, under a first line saying this is a record and not a new
+  instruction and that some of it may already stand above. It is chosen by what the client loses: on
+  Claude Code the person's own words first, newest first, each with its time, then the agent's answers
+  without the very last one, which the client keeps; on Codex, which keeps the person's words itself, only
+  the agent's answers. A long message is cut with a mark naming the chat file. It stays inside the
+  client's limit (10,000 characters for Claude Code, 3,000 for Codex), and a last line says how many older
+  ones are left out and where the chat file is. Secrets are
   masked as in the transcript copies; nothing new is saved. The policy `off` silences it. The hook and
   both plugins now run on `compact`; an install made before says so in one line at the start until
   `synapt recall setup --install-hooks` is run again.
