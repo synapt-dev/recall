@@ -1068,6 +1068,74 @@ BUILD_NOT_FINISHED = {
     ),
 }
 
+#: Written beside the build lock when a build takes it, and removed only when that build's save stands
+#: or it found nothing to save. A build killed from outside removes nothing, and one that fails or is
+#: stopped before its save leaves it, so the file outlives them: that is how a later search or init
+#: knows the last build did not finish, when no line of the build could say so.
+BUILD_RUNNING_FILENAME = "build.running"
+
+
+def _mark_build_running(data_dir: Path) -> None:
+    """Leave the marker for the build that holds the lock. Never raises: the build does not depend on it."""
+    try:
+        (data_dir / BUILD_RUNNING_FILENAME).write_text(f"pid {os.getpid()}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _clear_build_running(data_dir: Path) -> None:
+    """Remove the marker, before the lock is released, so the next build's own marker is never removed."""
+    try:
+        (data_dir / BUILD_RUNNING_FILENAME).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _build_lock_held(data_dir: Path) -> bool:
+    """Whether a process holds the build lock now. Asks without writing the holder's stamp."""
+    from synapt.recall._filelock import lock_exclusive_nb, unlock
+
+    try:
+        fd = os.open(str(data_dir / "build.lock"), os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        lock_exclusive_nb(fd)
+    except OSError:
+        return True
+    else:
+        unlock(fd)
+        return False
+    finally:
+        os.close(fd)
+
+
+def unfinished_build_line(index_dir: Path) -> str:
+    """One sentence when the last build of this index did not finish, else "". Never raises.
+
+    A marker with the lock held is a build still running. A marker with the lock free is a build
+    that died holding it: the kernel releases a lock, but nothing removes the marker.
+    """
+    try:
+        data_dir = Path(index_dir).parent
+        if not (data_dir / BUILD_RUNNING_FILENAME).exists():
+            return ""
+        saved = _has_saved_chunks(Path(index_dir))
+        if _build_lock_held(data_dir):
+            # Said only over an empty index: over a saved one, the search answers from what is saved.
+            return "" if saved else "A build of this index is running now; search again when it has finished."
+        if saved:
+            return (
+                "The last index build did not finish, so this index may be missing recent chats or "
+                "topic groups. Run `synapt init` again to finish it."
+            )
+        return (
+            "The last index build did not finish, so nothing was saved to search yet. Run `synapt init` "
+            "again to finish it."
+        )
+    except Exception:  # noqa: BLE001 -- a notice must never break the search it is attached to
+        return ""
+
 
 def _archive_and_build(
     project_dir: Path,
@@ -1119,6 +1187,9 @@ def _archive_and_build(
         print(f"  Warning: another build is in progress (timed out waiting for lock; {_build_lock_busy_message(data_dir)})")
         return None
 
+    _mark_build_running(data_dir)
+    # Set only when a save stands or there was nothing to save; an error or a stop before the save leaves the marker.
+    finished = False
     saved: list[bool] = []
     watchdog: "_PressureWatchdog | None" = None
     try:
@@ -1155,6 +1226,7 @@ def _archive_and_build(
             # every build/rebuild/setup/precompact/catchup/MCP build passes through here
             from synapt.recall.build_deferrals import record_build
             record_build(data_dir)
+        finished = True
         return built
     except BuildStoppedByPressure:
         # NOT a completed build: `record_build` is deliberately not called, because a
@@ -1171,6 +1243,7 @@ def _archive_and_build(
                 kept = read_current_generation(index_dir) != live_before
             except OSError:
                 unsure = True
+        finished = kept and not unsure
         if unsure:
             phase_name = "stopped_unsure_save"
         elif kept:
@@ -1188,6 +1261,8 @@ def _archive_and_build(
             progress(phase_name)
         return None
     finally:
+        if finished:
+            _clear_build_running(data_dir)
         _release_build_lock(lock_fd)
 
 
@@ -1416,7 +1491,8 @@ def _archive_and_build_locked(
         print("  Up to date: no transcript, channel or journal input changed")
         print("  Skipped: parse, enrich, index (archive scanned; nothing new)")
         _index_saved_facts(db, project_dir)
-        return TranscriptIndex.load(index_dir)
+        # Loaded with the caller's word on embeddings, so a store with none starts them here as a full build does.
+        return TranscriptIndex.load(index_dir, use_embeddings=use_embeddings)
 
     # Step 4: Load existing data for incremental builds
     incremental_manifest = None
@@ -2409,10 +2485,13 @@ def cmd_search(args: argparse.Namespace) -> None:
     if getattr(index, "_vectors_unread", False) and no_provider_because() == "absent":
         print(VECTORS_UNREAD_LINE, file=sys.stderr)
 
+    unfinished = unfinished_build_line(index_dir)
     if result:
         print(result)
+        if unfinished:
+            print(f"Note: {unfinished}", file=sys.stderr)
     else:
-        print("No results found.")
+        print(f"No results found. {unfinished}" if unfinished else "No results found.")
 
     if profile:
         t_total = t_search - t0
@@ -6044,10 +6123,15 @@ def cmd_setup(args: argparse.Namespace) -> None:
         elif use_emb:
             print("  Computing embeddings ...")
 
+        data_dir = project_data_dir(project)
+        if (data_dir / BUILD_RUNNING_FILENAME).exists() and not _build_lock_held(data_dir):
+            print("  The last build here did not finish; this one builds on what it left.")
         phases: list[str] = []
+        # Incremental, so a second init reads only what changed and keeps what the last build saved.
         final_index = _archive_and_build(
             project,
             use_embeddings=use_emb,
+            incremental=True,
             progress=phases.append,
         )
 

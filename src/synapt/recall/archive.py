@@ -963,7 +963,7 @@ def _rebuild_merged_index(
 
 
 def store_holds_data(store: Path) -> bool:
-    """True when *store* has any file besides locks, logs, settings and sync state. A linked folder counts as data."""
+    """True when *store* has any file besides locks, a build's running marker, logs, settings and sync state. A linked folder counts as data."""
     if not store.is_dir():
         return False
     for path in store.rglob("*"):
@@ -972,7 +972,9 @@ def store_holds_data(store: Path) -> bool:
             continue
         if rel.parts[0].endswith(".lock.waiting") or path.name.endswith((".lock", ".log")):
             continue
-        if rel.as_posix() not in _LOCAL_FILES + ("hook-runs.jsonl", "build-deferrals.jsonl", "spawn_state.json"):
+        if rel.as_posix() not in _LOCAL_FILES + (
+            "hook-runs.jsonl", "build-deferrals.jsonl", "spawn_state.json", "build.running",
+        ):
             return True
     return False
 
