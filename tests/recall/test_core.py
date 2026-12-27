@@ -1062,7 +1062,7 @@ def test_status_threshold_uses_preboost_scores_for_filtering():
     index._bm25.score = lambda _tokens: [10.0, 6.0]
     index._apply_recency_decay = lambda scores, half_life=0.0, now=None: [10.0, 0.5]
     index._rerank_candidates = lambda _query, ranked: ranked
-    index._expand_cross_session = lambda ranked, _max_chunks: ranked
+    index._expand_cross_session = lambda ranked, _max_chunks, *_scope: ranked
     captured = {}
 
     def _capture_format(ranked, *_args, **_kwargs):
