@@ -149,6 +149,26 @@ All notable changes to synapt are documented here.
   before, and two sessions starting at the same moment can still show one reminder in both
   or lose one that was added between them, until that is mended on its own. A start that is
   stopped between its print and its mark shows those reminders once more next time.
+- **Confirming a queued contradiction after its fact was corrected no longer leaves two current
+  facts.** The confirm superseded the old fact again, so the correction and the queued words both
+  stood; after a retract or a forget it brought the taken-back fact back as replaced. A confirm now
+  first reads where the old fact's line ends, in `knowledge.jsonl` and the index, and writes nothing
+  when that fact no longer stands: the entry stays pending and the answer names the fact that
+  stands now and the one call that replaces it, `recall_contradict(action="resolve",
+  contradiction_id=..., resolution="confirmed", old_node_id=...)`. With `resolve`, `old_node_id` is
+  taken only when it names the active fact at the end of the old fact's line, and the confirm then
+  supersedes that fact; an empty `old_node_id` counts as left out, as it does in a dismiss. When
+  the fact that stands already says the queued words, the entry closes as confirmed with nothing
+  written, if `old_node_id` is left out or names that fact; any other
+  `old_node_id` writes nothing, the entry stays pending, and the answer says a confirm without it
+  closes the entry. A taken-back, contested or lost line is refused with the way
+  to close the entry, unless a confirm that stopped had already written the queued words; then
+  the confirm without `old_node_id` settles it (a contested fact once its pair is settled). If
+  confirm and dismiss each sent you to the other for such an entry, the same confirm now gets you
+  out. Dismiss and `list` say what became of the old fact, and neither prints the
+  words of a fact that no longer stands. A store that already has two current facts from this
+  keeps both until you settle them: `recall_contradict(action="correct", old_node_id=<the one to
+  drop>, successor_node_id=<the one to keep>)`.
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is
   concerned; a store in one file has no `CURRENT` and was never affected. In a split store, recall keeps

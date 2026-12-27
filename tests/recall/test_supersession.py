@@ -627,7 +627,10 @@ class TestRecallContradict:
             result = recall_contradict(action="list")
         assert "No pending contradictions" in result
 
-    def test_list_shows_pending(self, tmp_path):
+    def test_list_shows_pending(self, tmp_path, monkeypatch):
+        # list asks knowledge.jsonl too whether the old fact still stands, so the
+        # store is declared, as for the confirm below.
+        monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(tmp_path))
         from synapt.recall.server import recall_contradict
         db = _make_db(tmp_path)
         # Add a knowledge node and a contradiction

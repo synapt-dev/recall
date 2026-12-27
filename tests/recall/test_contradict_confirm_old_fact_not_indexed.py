@@ -211,23 +211,38 @@ def test_confirm_when_no_store_holds_the_old_fact_changes_nothing(project):
     assert state["queue"] == "pending" and state["index_new_active"] == [], state
 
 
+def _not_written(cid, old_state, reply, before):
+    """A retracted or replaced old fact is not superseded again: nothing written, the entry pending."""
+    assert reply.startswith("Nothing was changed.") and "stays pending" in reply, reply
+    if old_state == "retracted":
+        _no_words(reply)
+        assert "taken back (retracted)" in reply and "recall_save(content=<queued words>)" in reply, reply
+    else:
+        # The fact that stands may be quoted; neither the old words nor the queued ones.
+        assert not [w for w in WORDS if w in reply and w != "mkdocs"], reply
+        assert (
+            f"old_node_id='x9'" in reply and "the fact that stands now is x9" in reply
+        ), reply
+    assert _file_bytes() == before
+    state = _read(cid)
+    assert state["queue"] == "pending" and state["file_new_active"] == [], state
+    assert state["file_old"] == [(old_state.replace("replaced", "contradicted"), "x9" if old_state == "replaced" else "")], state
+
+
 @pytest.mark.parametrize("old_state", ["retracted", "replaced"])
 def test_old_fact_already_retracted_or_replaced_in_the_file(project, old_state):
     """A fact in the file alone goes the way the same fact goes when the index holds it too."""
     cid = _queue("file", old_state)
-    reply = _resolve(cid)
-    _no_words(reply)
-    _changed(_read(cid))
-    assert reply == f"Contradiction #{cid} confirmed — old node superseded."
+    before = _file_bytes()
+    _not_written(cid, old_state, _resolve(cid), before)
 
 
 @pytest.mark.parametrize("old_state", ["retracted", "replaced"])
 def test_old_fact_already_retracted_or_replaced_with_the_index_holding_it(project, old_state):
     cid = _queue("both", old_state)
-    reply = _resolve(cid)
-    _no_words(reply)
-    _changed(_read(cid))
-    assert reply == f"Contradiction #{cid} confirmed — old node superseded."
+    before = _file_bytes()
+    _not_written(cid, old_state, _resolve(cid), before)
+    assert _read(cid)["index_new_active"] == []
 
 
 def test_a_line_that_cannot_be_read_stays_and_the_change_is_made(project):
