@@ -41,6 +41,16 @@ All notable changes to synapt are documented here.
   `recall_code`'s `repo_root`) is used as before. `import --path` into a subfolder of a checkout
   is now refused, and the refusal prints the two commands that work. A journal write that makes a
   store now keeps it out of git.
+- **A keyword miss on a store with saved facts says so, and lists them when they fit.** `recall_quick`
+  and `recall_search` used to answer "0 sessions across 0 chunks" over a store with fifty saved facts,
+  and `recall_quick` added "Proceeding fresh is reasonable" and a hint to save the fact again. When
+  the search matched by words alone and missed, both now say how many saved facts exist and that the
+  answer may be saved in other words, then list every fact that stands or is in question, newest
+  first, one line each, when the lines come to 2000 characters or fewer; above that they give the
+  count and ask for other words. `recall_quick` drops the two lines. A store whose only facts are in
+  question, which said the index was empty, now lists them. A store with no saved fact, or only facts
+  that were put down, answers as before, and so does a miss after a search by meaning. The
+  grep hook's fast path lists nothing.
 
 ### Fixed
 - **A fact you had recall forget is no longer listed by the Anthropic memory tool.** A later session

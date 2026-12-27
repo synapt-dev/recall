@@ -415,8 +415,20 @@ class SearchDiagnostics:
     date_filter_dropped: tuple[str | None, str | None] | None = None
     oldest_indexed_at: str | None = None
 
-    def format_message(self) -> str:
-        """Format diagnostic information as a user-facing message."""
+    def format_message(self, facts_note: str = "") -> str:
+        """Format diagnostic information as a user-facing message.
+
+        ``facts_note`` is saved_facts_note()'s text; a store with facts and no
+        chunks is not empty, so it takes the no-match text with the note.
+        """
+        if facts_note and self.reason in ("empty_index", "no_matches"):
+            lines = ["No results found — no chunks matched your query terms."]
+            lines.append(f"  Index: {self.total_chunks} chunks across {self.total_sessions} sessions")
+            if self.date_filter_active:
+                lines.append("  Note: date filter was active — try widening the date range")
+            lines.append(facts_note)
+            return "\n".join(lines)
+
         if self.reason == "empty_index":
             return "No results found — index is empty. Run `recall_setup` or `recall_build` first."
 
@@ -435,6 +447,45 @@ class SearchDiagnostics:
             return "\n".join(lines)
 
         return "No results found."
+
+
+# Facts that stand, or are in question, are the ones a miss may list; every
+# other status (retracted, superseded, contradicted, stale, archived, any later
+# one) was put down and stays out.
+_LISTED_FACT_STATUSES = ("active", "contested")
+SAVED_FACTS_LIMIT = 2000  # characters of fact lines, newlines included
+
+
+def saved_facts_note(db, limit: int = SAVED_FACTS_LIMIT) -> str:
+    """The note a keyword miss adds when saved facts exist: how many there are,
+    and all of them, newest first, when their lines fit in ``limit`` characters.
+
+    A keyword search misses a fact saved in other words, and "no match" alone
+    reads as "nothing saved". Returns "" when no listable fact exists, so a
+    store with none says what it said before.
+    """
+    if db is None:
+        return ""
+    nodes = []
+    for status in _LISTED_FACT_STATUSES:
+        nodes.extend(db.load_knowledge_nodes(status))
+    if not nodes:
+        return ""
+    nodes.sort(key=lambda n: (n.get("created_at") or "", n.get("id") or ""), reverse=True)
+    n = len(nodes)
+    head = (
+        f"This search matched words, not meaning, and {n} saved "
+        f"{'fact exists' if n == 1 else 'facts exist'}, so the answer may be saved in other words."
+    )
+    lines = []
+    for node in nodes:
+        mark = "[contested] " if node.get("status") == "contested" else ""
+        # One line per fact: a fact with line breaks cannot pass for a result block.
+        lines.append(f"- {mark}{' '.join(str(node.get('content') or '').split())}")
+    listing = "\n".join(lines)
+    if len(listing) > limit:
+        return f"{head} They are too many to list here; ask again in other words."
+    return f"{head} All {n}:\n{listing}"
 
 
 @dataclass

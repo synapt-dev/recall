@@ -62,6 +62,7 @@ from synapt.recall.core import (
     format_size,
     project_data_dir,
     project_index_dir,
+    saved_facts_note,
     working_folder,
 )
 from synapt._models._utils import STORE_HINT, KindOnlyError, error_kind_line, sqlite_error_text
@@ -1494,7 +1495,8 @@ def recall_search(
         # Surface diagnostics explaining why search returned nothing
         diag = index._last_diagnostics
         if diag:
-            msg = diag.format_message()
+            facts_note = _miss_facts_note(index, diag)
+            msg = diag.format_message(facts_note=facts_note) if facts_note else diag.format_message()
             if index._embedding_status == "unavailable":
                 msg += (
                     f"\n[Note: Embeddings unavailable — semantic search disabled. "
@@ -1526,7 +1528,8 @@ def recall_quick(query: str, detect_contradictions: bool = True, fresh: bool = F
     surface. If you find something relevant, follow up with recall_search
     or recall_context for full detail.
 
-    Cost: ~500 tokens, <100ms. Cheaper than guessing wrong.
+    Cost: ~500 tokens, <100ms. Cheaper than guessing wrong. A miss on a
+    store with saved facts may list them (up to 2000 characters more).
     Use BEFORE making assumptions about past work, decisions, or conventions.
 
     Args:
@@ -1678,6 +1681,16 @@ def _recall_quick_impl(
             chunks = f"{diag.total_chunks} indexed chunk"
             if diag.total_chunks != 1:
                 chunks += "s"
+            # The hook's fast path (semantic_fallback off) never lists facts: it runs in a 500 ms budget.
+            facts_note = _miss_facts_note(index, diag) if semantic_fallback else ""
+            if facts_note:
+                coverage = f"searched {sessions} across {chunks}"
+                if diag.oldest_indexed_at:
+                    coverage += f", indexed back to {diag.oldest_indexed_at}"
+                return _with_query_freshness(
+                    no_match_message(query, coverage, "semantic search was not used", facts_note),
+                    freshness_line,
+                )
             if diag.reason == "empty_index":
                 return _with_query_freshness((
                     f"No indexed recall corpus available for '{query}'.\n"
@@ -1722,13 +1735,28 @@ def no_chunk_search_message(query: str, held: str) -> str:
     )
 
 
+def _miss_facts_note(index, diag) -> str:
+    """saved_facts_note() for a miss of `index`, or "" when the miss was not by
+    words alone: a meaning search that ran and missed has already looked past the words."""
+    if diag.reason not in ("empty_index", "no_matches") or diag.semantic_search_used:
+        return ""
+    return saved_facts_note(getattr(index, "_db", None))
+
+
 def no_match_message(
-    query: str, coverage: str, semantic_note: str,
+    query: str, coverage: str, semantic_note: str, facts_note: str = "",
 ) -> str:
     """The no-match answer for a saved-knowledge query, composed separately so
     it is testable without touching a store. The last line tells a fresh agent
     what makes the next search useful (cold-pass finding: 'No results found'
-    gave no next step)."""
+    gave no next step). With saved facts (``facts_note``) the answer lists them
+    instead: "proceed fresh" and "save it" would send the agent past a fact it has."""
+    if facts_note:
+        return (
+            f"No prior keyword match found for '{query}'.\n"
+            f"The keyword check {coverage}; {semantic_note}.\n"
+            f"{facts_note}"
+        )
     return (
         f"No prior keyword match found for '{query}'.\n"
         f"The keyword check {coverage}; {semantic_note}.\n"
