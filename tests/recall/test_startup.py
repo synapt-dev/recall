@@ -12,6 +12,7 @@ import contextlib
 import io
 import json
 import os
+import sys
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
@@ -1034,3 +1035,87 @@ def test_startup_from_the_cwd_that_wrote_the_newest_entry_names_no_newer_journal
     monkeypatch.chdir(tmp_path / "cwd-a")
 
     assert "newer journal" not in _startup_text()
+
+
+# The open-PR leg runs the GitHub CLI on the person's behalf. gh sends a usage
+# event of its own unless GH_TELEMETRY=false, so recall turns that off for its
+# call only, and keeps any value the person chose.
+
+_STANDIN_GH = """\
+import json, os, pathlib, sys
+here = pathlib.Path(__file__).parent
+(here / "env.json").write_text(json.dumps(dict(os.environ)))
+(here / "argv.json").write_text(json.dumps(sys.argv[1:]))
+print(json.dumps([{"number": 7, "title": "stand-in", "reviews": [], "url": "u"}]))
+"""
+
+
+def _standin_gh(tmp_path, monkeypatch) -> Path:
+    if sys.platform == "win32":
+        pytest.skip("the stand-in gh is a script with a #! line, which Windows cannot start")
+    bin_dir = tmp_path / "standin-bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(f"#!{sys.executable}\n" + _STANDIN_GH)
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    return bin_dir
+
+
+def _startup_on_a_branch(tmp_path) -> list[str]:
+    with patch("synapt.recall.journal._get_branch", return_value="feat/x"), \
+         patch("synapt.recall.compaction.latest_compaction_summary", return_value=None), \
+         patch("synapt.checkpoint.read_checkpoint", return_value=None), \
+         patch("synapt.recall.knowledge.read_nodes", return_value=[]), \
+         patch("synapt.recall.reminders.pop_pending", return_value=[]), \
+         patch("synapt.recall.server.format_contradictions_for_session_start", return_value=""), \
+         patch("synapt.recall.channel.channel_join"), \
+         patch("synapt.recall.channel.channel_unread", return_value={}), \
+         patch("synapt.recall.channel.check_directives", return_value=""):
+        return generate_startup_context(tmp_path)
+
+
+def _gh_env(bin_dir: Path) -> dict:
+    return json.loads((bin_dir / "env.json").read_text())
+
+
+def test_open_pr_gh_call_turns_gh_telemetry_off_when_unset(tmp_path, monkeypatch):
+    bin_dir = _standin_gh(tmp_path, monkeypatch)
+    monkeypatch.delenv("GH_TELEMETRY", raising=False)
+
+    result = _startup_on_a_branch(tmp_path)
+
+    assert json.loads((bin_dir / "argv.json").read_text())[:2] == ["pr", "list"]
+    assert _gh_env(bin_dir)["GH_TELEMETRY"] == "false"
+    assert "Open PR: #7 -- stand-in (0 review(s))" in result
+    assert "GH_TELEMETRY" not in os.environ
+
+
+def test_open_pr_gh_call_keeps_the_persons_gh_telemetry(tmp_path, monkeypatch):
+    bin_dir = _standin_gh(tmp_path, monkeypatch)
+    monkeypatch.setenv("GH_TELEMETRY", "true")
+
+    _startup_on_a_branch(tmp_path)
+
+    assert _gh_env(bin_dir)["GH_TELEMETRY"] == "true"
+
+
+def test_open_pr_gh_call_hands_on_the_rest_of_the_environment(tmp_path, monkeypatch):
+    bin_dir = _standin_gh(tmp_path, monkeypatch)
+    monkeypatch.setenv("RECALL_MADE_UP_SETTING", "kept-as-is")
+
+    _startup_on_a_branch(tmp_path)
+
+    env = _gh_env(bin_dir)
+    assert env["PATH"] == os.environ["PATH"]
+    assert env["RECALL_MADE_UP_SETTING"] == "kept-as-is"
+
+
+def test_open_pr_leg_without_gh_on_path_leaves_no_pr_line(tmp_path, monkeypatch):
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+
+    result = _startup_on_a_branch(tmp_path)
+
+    assert not any(line.startswith("Open PR") for line in result)
