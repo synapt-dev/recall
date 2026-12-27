@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import uuid
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -396,11 +397,15 @@ def test_neither_printer_of_the_queue_says_a_taken_back_fact(root, where):
 
 
 @pytest.mark.parametrize("spelling", ["spaced", "upper"])
-def test_another_spelling_of_the_standing_id_settles_nothing(root, spelling):
+def test_another_spelling_of_the_standing_id_settles_nothing(root, monkeypatch, spelling):
     """The id is compared as given, as the replace path compares it; only "" is no id."""
     _base()
     cid = _flag()
-    new = _correct("old1", QUEUED)
+    # A drawn id can be all digits, and then upper() gives the same spelling back.
+    with monkeypatch.context() as patched:
+        patched.setattr(server.uuid, "uuid4", lambda: uuid.UUID("abcdef000000400080000000000000aa"))
+        new = _correct("old1", QUEUED)
+    assert new != new.upper()
     given = {"spaced": f" {new} ", "upper": new.upper()}[spelling]
     before = _store_bytes()
     out = _refused(cid, old_node_id=given)
