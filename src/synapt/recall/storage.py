@@ -3925,6 +3925,15 @@ class RecallDB:
             ).fetchall()
         return [self._knowledge_dict_from_row(r) for r in rows]
 
+    def load_knowledge_end_dates(self, statuses: tuple[str, ...]) -> list:
+        """The valid_until of every knowledge node whose status is in ``statuses``;
+        no other column is read, so a count can come before any node is loaded."""
+        marks = ",".join("?" * len(statuses))
+        rows = self._conn.execute(
+            f"SELECT valid_until FROM knowledge WHERE status IN ({marks})", tuple(statuses),
+        ).fetchall()
+        return [r[0] for r in rows]
+
     def knowledge_fts_search(
         self,
         query: str,

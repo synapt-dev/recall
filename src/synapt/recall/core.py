@@ -415,8 +415,21 @@ class SearchDiagnostics:
     date_filter_dropped: tuple[str | None, str | None] | None = None
     oldest_indexed_at: str | None = None
 
-    def format_message(self) -> str:
-        """Format diagnostic information as a user-facing message."""
+    def format_message(self, facts_note: str = "") -> str:
+        """Format diagnostic information as a user-facing message.
+
+        ``facts_note`` is saved_facts_note()'s text; a store with facts and no
+        chunks is not empty, so it takes the no-match text with the note. Facts
+        that cannot be read leave today's message, with a line that says so.
+        """
+        if facts_note == SAVED_FACTS_UNREADABLE:
+            return f"{self.format_message()}\n{facts_note}"
+        if facts_note and self.reason in ("empty_index", "no_matches"):
+            lines = ["No results found — no chunks matched your query terms."]
+            lines.append(f"  Index: {self.total_chunks} chunks across {self.total_sessions} sessions")
+            lines.append(facts_note)
+            return "\n".join(lines)
+
         if self.reason == "empty_index":
             return "No results found — index is empty. Run `recall_setup` or `recall_build` first."
 
@@ -435,6 +448,78 @@ class SearchDiagnostics:
             return "\n".join(lines)
 
         return "No results found."
+
+
+# Facts that stand, or are in question, are the ones a miss may list; every
+# other status (retracted, superseded, contradicted, stale, archived, any later
+# one) was put down and stays out.
+_LISTED_FACT_STATUSES = ("active", "contested")
+SAVED_FACTS_LIMIT = 4000  # characters of fact lines, newlines included
+SAVED_FACTS_UNREADABLE = "The saved facts could not be read, so none are listed."
+
+
+def knowledge_expired(node: dict, today: str) -> bool:
+    """True when ``node``'s end date (valid_until) is before ``today`` (YYYY-MM-DD),
+    unless SYNAPT_DISABLE_KNOWLEDGE_EXPIRY is set. An end date that cannot be
+    read does not expire the node."""
+    valid_until = node.get("valid_until")
+    if not valid_until or _env_flag("SYNAPT_DISABLE_KNOWLEDGE_EXPIRY"):
+        return False
+    try:
+        return valid_until[:10] < today
+    except (TypeError, IndexError):
+        return False
+
+
+def saved_facts_note(db, limit: int = SAVED_FACTS_LIMIT) -> str:
+    """The note a keyword miss adds when saved facts exist: how many there are,
+    and all of them, newest first, when their lines fit in ``limit`` characters.
+
+    A keyword search misses a fact saved in other words, and "no match" alone
+    reads as "nothing saved". Only facts the search itself would show are
+    counted: a fact whose end date has passed stays out (knowledge_expired()).
+    Returns "" when no listable fact exists, so a store with none says what it
+    said before, and SAVED_FACTS_UNREADABLE when the facts cannot be read.
+    """
+    if db is None:
+        return ""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    try:
+        # Count from the end dates alone before loading any fact: a list line is at least "- " and a newline
+        # joins two, so n facts take at least 3n - 1 characters and more than (limit + 1) // 3 never fit.
+        n = sum(
+            1 for valid_until in db.load_knowledge_end_dates(_LISTED_FACT_STATUSES)
+            if not knowledge_expired({"valid_until": valid_until}, today)
+        )
+        if n > (limit + 1) // 3:
+            nodes = None
+        else:
+            nodes = [
+                node for status in _LISTED_FACT_STATUSES
+                for node in db.load_knowledge_nodes(status)
+                if not knowledge_expired(node, today)
+            ]
+            n = len(nodes)
+    except Exception:  # a damaged fact takes away the note, never the answer
+        return SAVED_FACTS_UNREADABLE
+    if not n:
+        return ""
+    head = (
+        f"This search matched words, not meaning, and {n} saved "
+        f"{'fact exists' if n == 1 else 'facts exist'}, so the answer may be saved in other words."
+    )
+    if nodes is None:
+        return f"{head} They are too many to list here; ask again in other words."
+    nodes.sort(key=lambda n: (n.get("created_at") or "", n.get("id") or ""), reverse=True)
+    lines = []
+    for node in nodes:
+        mark = "[contested] " if node.get("status") == "contested" else ""
+        # One line per fact: a fact with line breaks cannot pass for a result block.
+        lines.append(f"- {mark}{' '.join(str(node.get('content') or '').split())}")
+    listing = "\n".join(lines)
+    if len(listing) > limit:
+        return f"{head} They are too many to list here; ask again in other words."
+    return f"{head} All {n}:\n{listing}"
 
 
 @dataclass
@@ -4081,18 +4166,12 @@ class TranscriptIndex:
                 if node_id in seen_ids:
                     continue
                 # Skip expired nodes unless include_historical is set
-                valid_until = node.get("valid_until")
                 if (
-                    valid_until
-                    and not include_historical
-                    and not _env_flag("SYNAPT_DISABLE_KNOWLEDGE_EXPIRY")
+                    not include_historical
                     and not (intent == "temporal" and (after or before))
+                    and knowledge_expired(node, now_iso)
                 ):
-                    try:
-                        if valid_until[:10] < now_iso:
-                            continue  # Expired — skip
-                    except (TypeError, IndexError):
-                        pass  # Invalid date format — don't filter
+                    continue  # Expired — skip
                 temporal_overlap = True
                 has_temporal_bounds = False
                 if after or before:

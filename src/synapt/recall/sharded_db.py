@@ -326,6 +326,9 @@ class ShardedRecallDB:
     def load_knowledge_nodes(self, status: str = "active") -> list[dict]:
         return self._index.load_knowledge_nodes(status)
 
+    def load_knowledge_end_dates(self, statuses: tuple[str, ...]) -> list:
+        return self._index.load_knowledge_end_dates(statuses)
+
     def save_knowledge_nodes(self, nodes: list[dict]) -> None:
         self._index.save_knowledge_nodes(nodes)
 
