@@ -263,6 +263,65 @@ def seed(world: Path) -> None:
 
     replies = server_calls(world, env, seeds)
     assert not any(r["is_error"] for r in replies), [r["out"][:300] for r in replies]
+    # The search may start the store's first vector build; the server is stopped in the middle of it when the model
+    # loads slowly, and its claim, stamped, would make every copy's setup and build wait for it (up to 300 s).
+    drop_ended_claims(world)
+    assert not build_claims(world), f"the template still carries a build claim: {build_claims(world)}"
+    assert not chunk_vectors(world), f"the template holds vectors, not the same on each run: {chunk_vectors(world)}"
+
+
+def _store_rows(root: Path, sql: str, args: tuple = ()) -> list[tuple[Path, tuple]]:
+    """Rows of one read from every store under root that answers it (one without the table is passed by)."""
+    found = []
+    for db in sqlite_files(root):
+        conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)
+        try:
+            found += [(db, row) for row in conn.execute(sql, args)]
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc) and "no such column" not in str(exc):
+                raise
+        finally:
+            conn.close()
+    return found
+
+
+def build_claims(root: Path) -> list[tuple[Path, str]]:
+    from synapt.recall.storage import RecallDB
+
+    return [(db, row[0]) for db, row in
+            _store_rows(root, "SELECT value FROM metadata WHERE key = ?", (RecallDB.EMBED_CLAIM_KEY,))]
+
+
+def chunk_vectors(root: Path) -> list[tuple[Path, int]]:
+    return [(db, row[0]) for db, row in
+            _store_rows(root, "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL") if row[0]]
+
+
+def _running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def drop_ended_claims(root: Path, end_s: float = 10.0) -> None:
+    """Take away each build claim once its owner process has ended; red when the owner is still running."""
+    from synapt.recall.storage import RecallDB
+
+    for db, value in build_claims(root):
+        owner = json.loads(value)["owner"]
+        pid = int(owner.split(":", 1)[0])
+        deadline = time.monotonic() + end_s
+        while _running(pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not _running(pid), f"{db}: the build claim's owner {owner} is still running after {end_s} s"
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute("DELETE FROM metadata WHERE key = ? AND value = ?", (RecallDB.EMBED_CLAIM_KEY, value))
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def sqlite_files(root: Path) -> list[Path]:
@@ -407,6 +466,35 @@ def test_a_stopped_command_gives_back_where_its_threads_stood(tmp_path, monkeypa
     assert done["timeout"], done
     assert "stopped at 4 s; its threads at 1 s" in done["err"], done["err"]
     assert "in sleeps_on_purpose" in done["err"] and "in sleeps_beside" in done["err"], done["err"]
+
+
+def test_a_build_claim_is_taken_away_only_when_its_owner_has_ended(tmp_path):
+    """The claim a stopped server leaves goes; one whose owner still runs stays, and the seed is red."""
+    from synapt.recall.storage import RecallDB
+
+    ended = subprocess.Popen([sys.executable, "-c", "pass"])
+    ended.wait()
+    db = tmp_path / "recall.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
+    conn.commit()
+    conn.close()
+
+    def plant(pid: int) -> None:
+        conn = sqlite3.connect(db)
+        conn.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+                     (RecallDB.EMBED_CLAIM_KEY, json.dumps({"owner": f"{pid}:1", "ts": time.time()})))
+        conn.commit()
+        conn.close()
+
+    plant(ended.pid)
+    assert build_claims(tmp_path)
+    drop_ended_claims(tmp_path)
+    assert not build_claims(tmp_path)
+    plant(os.getpid())
+    with pytest.raises(AssertionError, match=f"owner {os.getpid()}:1 is still running"):
+        drop_ended_claims(tmp_path, end_s=0.3)
+    assert build_claims(tmp_path)
 
 
 # ---------------------------------------------------------------- real defaults
