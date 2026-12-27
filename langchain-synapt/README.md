@@ -4,21 +4,37 @@ LangChain chat message history backed by [synapt](https://synapt.dev) recall mem
 
 ## Install
 
-```bash
-pip install langchain-synapt
-```
-
-Or as an extra on the main package:
+As an extra on the main package:
 
 ```bash
 pip install "synapt[langchain]"
 ```
 
+With this install, import the class from `synapt`:
+
+```python
+from synapt.integrations.langchain import SynaptChatMessageHistory
+```
+
+Or install this package from the repository:
+
+```bash
+pip install "langchain-synapt @ git+https://github.com/synapt-dev/recall.git#subdirectory=langchain-synapt"
+```
+
+With this install, import it from `langchain_synapt`:
+
+```python
+from langchain_synapt import SynaptChatMessageHistory
+```
+
 ## Usage
+
+The example uses the `synapt[langchain]` import; with the package from the repository, swap in the `langchain_synapt` line above.
 
 ```python
 from langchain_core.messages import HumanMessage
-from langchain_synapt import SynaptChatMessageHistory
+from synapt.integrations.langchain import SynaptChatMessageHistory
 
 history = SynaptChatMessageHistory(session_id="user-123")
 history.add_messages([HumanMessage(content="hello")])
