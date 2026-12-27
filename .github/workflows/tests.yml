@@ -19,6 +19,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[test,dashboard,anthropic,openai]"
+      # pyproject takes any mcp 1.x, so this job runs on the newest one, as a new user does. If a new mcp breaks
+      # recall, a pull request that has nothing to do with it goes red: this line says which mcp it was.
+      - run: python -c "from importlib.metadata import version; print('mcp', version('mcp'))"
       # A collection error in one file (e.g. a TDD tests-only spec ahead of its
       # implementation) otherwise makes pytest refuse to RUN any of the other
       # already-collected tests, zeroing out the whole matrix's signal rather
@@ -61,6 +64,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[test,${{ matrix.extra }}]"
+      - run: python -c "from importlib.metadata import version; print('mcp', version('mcp'))"
       - run: pytest tests/ -v --continue-on-collection-errors -m "not network"
 
   # The tests that reach PyPI at test time (`-m network`: building the wheels with build isolation, and
@@ -74,6 +78,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[test]"
+      - run: python -c "from importlib.metadata import version; print('mcp', version('mcp'))"
       - run: pytest tests/ -v -m network
 
   # requirements-mcp.lock is a hand-maintained, scoped lock (see requirements-mcp.in)

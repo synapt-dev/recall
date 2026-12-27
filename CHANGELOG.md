@@ -42,6 +42,11 @@ All notable changes to synapt are documented here.
   count when a run in another worktree comes between. An older recall that runs on the same store meanwhile,
   as after an update while an old server is still up, moves the time and not the list, so the next run
   sends what the older one took once more; that costs one sending and loses nothing.
+- **Installing synapt with pip no longer forces one exact version of the `mcp` package.** It asked for
+  `mcp[cli]==1.28.1`, so installing it beside another tool that needs a different `mcp` 1.x failed to
+  resolve. It now takes any `mcp` from 1.21.1 up to, not including, 2.0. The released binary
+  still carries the locked 1.28.1. The floor is 1.21.1 because 1.21.0 fails at import with current
+  pydantic.
 - **`synapt recall search` shows the answer without lines about setup before it.** A search no
   longer prints the content profile, "sentence-transformers not installed", "Ollama embeddings
   unavailable" or "No embedding provider found"; it shows warnings and up, and the other commands
