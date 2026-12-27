@@ -4715,8 +4715,24 @@ def _format_cluster_context(idx, cluster_id: str) -> str:
     return "\n".join(parts)
 
 
+def _word_not_used(action: str, given: dict, takes: str, hint: str, default: str | None = None) -> str:
+    """The refusal for words *action* does not use, or "" when none of *given* is set.
+
+    A word is set when it is not None, "", [], 0 or False: a client that sends every field at its default passes.
+    Only the names of the words are said, never what they hold. *default* is the action taken when none was given.
+    """
+    words = " and ".join(name for name, value in given.items() if value not in (None, "", [], 0, False))
+    if not words:
+        return ""
+    if default:
+        lead = f"Error: no action was given, so this was taken as '{default}', which does not use {words}. It takes"
+    else:
+        lead = f"Error: '{action}' does not use {words}; it takes"
+    return f"{lead} {takes}. Nothing was done. {hint}"
+
+
 def recall_journal(
-    action: str = "read",
+    action: str | None = None,
     focus: str | None = None,
     done: str | None = None,
     decisions: str | None = None,
@@ -4729,8 +4745,9 @@ def recall_journal(
     context for next time. Use "read" to see the latest entry.
 
     Args:
-        action: "read" (latest entry), "write" (create entry), "list" (recent entries),
-            or "pending" (unresolved carry-forward next steps only).
+        action: "read" (latest entry, the default), "write" (create entry), "list" (recent entries),
+            or "pending" (unresolved carry-forward next steps only). Read, list and pending
+            refuse focus, done, decisions and next_steps and write nothing: send action="write".
         focus: What this session was about (write only).
         done: Accomplishments, ONE PER LINE (write only).
         decisions: Key decisions, ONE PER LINE (write only).
@@ -4747,6 +4764,16 @@ def recall_journal(
     Put what is unresolved there; completed work is recoverable from version
     control and the tracker, an unrecorded open question is not.
     """
+    default = "read" if action is None else None
+    action = default or action
+    if action in ("read", "list", "pending"):
+        refused = _word_not_used(
+            action, {"focus": focus, "done": done, "decisions": decisions, "next_steps": next_steps},
+            "no other words", "Your notes were NOT written. To write them: action='write' with the same words.",
+            default=default,
+        )
+        if refused:
+            return refused
     try:
         from synapt.recall.journal import (
             append_entry,
@@ -4904,7 +4931,8 @@ def recall_save(
 
     Args:
         content: Durable fact, convention, or decision to save.
-            Required for create/update, ignored for retract.
+            Required for create/update. A retract refuses it and does nothing:
+            to replace a fact, send node_id and content without retract.
         category: Knowledge category (workflow, tooling, decision, etc.).
             Omitted on an update keeps the node's existing category (an
             omitted category is not "workflow"); on a create it defaults to
@@ -4920,7 +4948,8 @@ def recall_save(
         node_id: Optional stable knowledge-node ID to upsert. If omitted,
             recall_save derives a stable ID from the saved content.
         retract: If True, mark the node as retracted (hidden from search
-            but preserved for audit). Requires node_id.
+            but preserved for audit). Requires node_id; refused with content,
+            restore or restore_retracted.
         restore_retracted: Explicit deliberate restore of a retracted node
             (requires node_id). An update on a retracted node is REFUSED
             without it — retraction is load-bearing and a buried fact is not
@@ -4971,6 +5000,17 @@ def _save_knowledge(
     node_id, retract, restore_retracted, restore,
 ) -> tuple[str, str]:
     """recall_save's work: returns (outcome, the reply). Every return names one SAVE_* outcome."""
+    if retract:
+        refused = _word_not_used(
+            "retract", {"content": content}, "node_id",
+            "The fact was not hidden and the new words were not saved. To replace it, send node_id and content "
+            "without retract. To hide it, send node_id and retract alone.",
+        ) or _word_not_used(
+            "retract", {"restore": restore, "restore_retracted": restore_retracted}, "node_id",
+            "You asked to hide the fact and to bring it back. Send one of them.",
+        )
+        if refused:
+            return SAVE_REFUSED, refused
     try:
         import hashlib
         from datetime import datetime, timezone
@@ -5419,10 +5459,26 @@ def recall_remind(
 
     Args:
         action: "add" (create reminder), "list" (show all), "clear" (remove by id or all), "pending" (show pending).
-        text: Reminder text (required for "add").
-        reminder_id: Reminder ID (optional for "clear" — clears all if omitted).
-        sticky: If true, reminder persists across sessions instead of auto-clearing.
+        text: Reminder text (required for "add"). Clear, list and pending take no text: clear with
+            text is refused and clears nothing, it never finds a reminder by its words.
+        reminder_id: Reminder ID (optional for "clear" — clears all if omitted; an empty ID
+            clears nothing).
+        sticky: If true, reminder persists across sessions instead of auto-clearing. Clear
+            refuses it: sticky reminders are cleared by id.
     """
+    refused = ""
+    if action == "clear":
+        refused = _word_not_used(
+            action, {"text": text}, "reminder_id",
+            "No reminder was cleared. Find the id with action='list', then clear with reminder_id=<id>. "
+            "To clear all, give action='clear' alone.",
+        ) or _word_not_used(
+            action, {"sticky": sticky}, "reminder_id", "It cannot clear only the sticky ones. Clear them by id.",
+        )
+    elif action in ("list", "pending"):
+        refused = _word_not_used(action, {"text": text}, "no other words", "To save a reminder: action='add'.")
+    if refused:
+        return refused
     try:
         from synapt.recall.reminders import (
             add_reminder,
@@ -6212,7 +6268,7 @@ def register_tools(mcp) -> None:
     mcp.tool()(_on_index_thread(recall_export))
     mcp.tool()(_on_index_thread(_marks_write(recall_import)))
     mcp.tool()(_on_index_thread(_with_directive_check(recall_stats)))
-    mcp.tool()(_on_index_thread(_marks_write(_with_directive_check(recall_journal), read_actions=frozenset({"read", "list", "pending"}))))
+    mcp.tool()(_on_index_thread(_marks_write(_with_directive_check(recall_journal), read_actions=frozenset({None, "read", "list", "pending"}))))
     mcp.tool()(_on_index_thread(_marks_write(_with_directive_check(recall_save))))
     mcp.tool()(_on_index_thread(_marks_write(recall_sync_memory)))
     mcp.tool()(_on_index_thread(_with_directive_check(recall_remind)))

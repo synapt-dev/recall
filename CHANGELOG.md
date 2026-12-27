@@ -118,6 +118,13 @@ All notable changes to synapt are documented here.
   when any worktree's journal has an entry. An entry written in another worktree of the same project is
   also read by a build run from any of them, where before it was read only when that worktree had chats
   archived. A journal line that cannot be read is skipped and named by its number, and the rest is built.
+- **A tool call with a word it does not use now says so and does nothing.** Notes sent to
+  `recall_journal` without `action="write"` were dropped and an old entry came back as if all was well;
+  `recall_remind(action="clear", text=...)` cleared every reminder, sticky ones too; and
+  `recall_save(retract=true, content=...)` hid the fact and dropped the new words. Each now answers with
+  an error that names the word and the call to send instead, and nothing is read, written or cleared.
+  A field sent at its default (empty, null or false) passes as before, and `reminder_id=""` on clear
+  still clears nothing.
 - **After one section of a memory file is edited, recall keeps finding your memory files.** When Claude
   edited one section of a memory file with two headings, the next start of recall could no longer index
   the memory files, and nothing in any of them was found from then on; the one sign was a line on stderr,
