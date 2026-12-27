@@ -65,6 +65,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from synapt._models._utils import error_reason
 from synapt.recall._transcript_line import read_entry
 from synapt.recall.core import (
     atomic_json_write,
@@ -6967,7 +6968,8 @@ def cmd_catchup(args: argparse.Namespace) -> None:
                 for result in catchup_oversize_transcripts(project, project_index_dir(project)):
                     print(f"[catchup] oversize: {format_query_freshness(result)}", file=sys.stderr)
             except Exception as exc:
-                print(f"[catchup] oversize catchup step failed: {type(exc).__name__}: {exc}",
+                # Its kind with SQLite's words or one of ours only: an error's text can quote a stored text.
+                print(f"[catchup] oversize catchup step failed: {error_reason(exc, ': ')}",
                       file=sys.stderr)
             subprocess.run(
                 [sys.executable, "-m", "synapt.recall.cli", "enrich", "--max-entries", "1"],

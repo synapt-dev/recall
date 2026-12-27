@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from synapt._models._utils import ShownRuntimeError, ShownValueError
 from synapt.recall.bm25 import _word_forms
 from synapt.recall.progress import ProgressLog, note, phase
 
@@ -1107,7 +1108,7 @@ def wait_for_store(db_path: Path, deadline: float | None = None) -> None:
         conn.close()
 
 
-class QuarantineLockStale(RuntimeError):
+class QuarantineLockStale(ShownRuntimeError):
     """A quarantine lock outlived QUARANTINE_LOCK_STALE_S; it is left in place for a person to look at."""
 
 
@@ -4770,7 +4771,7 @@ class RecallDB:
             "SELECT 1 FROM clusters WHERE cluster_id = ?", (cluster_id,)
         ).fetchone()
         if exists is None:
-            raise ValueError(
+            raise ShownValueError(
                 f"merge_chunks_into_cluster refused: cluster_id {cluster_id!r} "
                 "is not in clusters. It may have been removed by a concurrent "
                 "full rebuild between the caller's lookup and this call; "

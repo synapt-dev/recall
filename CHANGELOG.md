@@ -235,6 +235,22 @@ All notable changes to synapt are documented here.
   words of a fact that no longer stands. A store that already has two current facts from this
   keeps both until you settle them: `recall_contradict(action="correct", old_node_id=<the one to
   drop>, successor_node_id=<the one to keep>)`.
+- **A failed tool call and the freshness line under a search no longer show a text taken from the
+  store or from a library.** SQLite refuses a stored text that is not UTF-8 with an error that quotes the
+  whole text, and a library that cannot parse a proxy address puts the address in its error. The reply of a
+  failed tool call, a plugin tool's too, now shows such an error by its kind: SQLite's own words are kept, cut
+  before a quoted text (`OperationalError: Could not decode to UTF-8 column 'session_id'`, `database is
+  locked`), a missing package keeps its name and says to install it, and any other error gives its kind and
+  "call the tool again in a moment". The receipt of a failed build, which `recall_build_status` reads out in
+  later sessions too, and the reply of a failed `recall_save` say the same. Shown whole as before:
+  recall's own refusals (a bad `RECALL_QUICK_BUDGET_S` and the other settings, a root variable that names no
+  folder, a start in the home folder with no workspace, an import that stopped half way, a store that is locked
+  or damaged, the memory sync's account) and the account of a call's wrong arguments. A setting that is no
+  number is refused in the setting's words. The freshness reasons and the catchup line keep the kind with
+  SQLite's words or recall's own words, and the kind alone otherwise; the answer above the line is unchanged.
+  A damaged row stays damaged; logs, transcripts and build receipts that already hold such a text are not
+  touched. Still
+  open: the handlers inside tools, the command line's tracebacks, and logs.
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is
   concerned; a store in one file has no `CURRENT` and was never affected. In a split store, recall keeps

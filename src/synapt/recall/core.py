@@ -35,7 +35,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from synapt._models._utils import MODEL_FETCH_HINT, error_kind_line, sqlite_error_text
+from synapt._models._utils import MODEL_FETCH_HINT, ShownValueError, error_kind_line, sqlite_error_text
 from synapt.recall._transcript_line import read_entry
 from synapt.recall.scrub import scrub_text, scrub_value
 
@@ -6082,7 +6082,7 @@ def _repair_stopped_import(store: Path) -> None:
         return
     pairs = before.keys() & incoming.keys()
     if len(pairs) != 1:
-        raise ValueError(
+        raise ShownValueError(
             f"No recall store at {store}. Earlier stores: {', '.join(map(str, before.values()))}. "
             f"Unfinished imports: {', '.join(map(str, incoming.values()))}. Nothing was changed. "
             f"To go back to an earlier store, rename it to {store}. To start empty, move all of these away."
@@ -6356,7 +6356,7 @@ def _worktree_name(project_dir: Path | None = None) -> str:
         env_name = os.environ.get("SYNAPT_RECALL_WORKTREE")
         if env_name:
             if "/" in env_name or "\\" in env_name or env_name in (".", ".."):
-                raise ValueError(
+                raise ShownValueError(
                     f"SYNAPT_RECALL_WORKTREE must be a bare namespace label, "
                     f"got {env_name!r}. A path component here would relocate "
                     f"per-worktree files outside worktrees/."
@@ -6812,7 +6812,7 @@ def _resolve_root_and_source(project_dir: Path | None = None) -> tuple[Path | No
             continue
         resolved = Path(env_val).expanduser().resolve()
         if not resolved.is_dir():
-            raise ValueError(
+            raise ShownValueError(
                 f"{var} points at a directory that does not exist: "
                 f"{resolved}. Refusing to resolve under a mistyped root — "
                 f"unset the variable or create the workspace first."
@@ -7201,7 +7201,7 @@ def project_data_dir(project_dir: Path | None = None) -> Path:
             # on purpose: an explicitly-passed project_dir is a deliberate root
             # (export/import --path) and the caller owns that choice, just as it
             # suppresses the env override above.
-            raise ValueError(
+            raise ShownValueError(
                 "recall could not resolve a workspace root and refuses to mint a "
                 f"store at $HOME ({root}). Set GRIPSPACE_ROOT (gr exports it on "
                 "spawn) or SYNAPT_RECALL_ROOT, or run from inside the workspace."

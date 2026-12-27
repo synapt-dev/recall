@@ -360,7 +360,8 @@ def test_a_timeout_raised_inside_the_lookup_is_an_error_not_the_budget_label(sto
 
     wall, out, raised = asyncio.run(go())
     assert raised is not None, f"no error came back; the caller was told: {out!r}"
-    assert "socket timed out inside the lookup" in raised, raised
+    # The door shows the kind, not the text: a TimeoutError of a library can quote a proxy address.
+    assert raised == f"Error executing tool recall_quick: TimeoutError ({srv.DOOR_HINT})", raised
     assert "PARTIAL" not in raised and "PARTIAL" not in out, (out, raised)
     assert wall < 1.0, wall  # an error is immediate, not a wait for the budget
     assert srv._quick_running_since is None  # and the next call is not turned away as 'a lookup is still running'
