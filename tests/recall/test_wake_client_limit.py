@@ -1,7 +1,7 @@
 """The session start fits what the client puts before the model.
 
-Claude Code takes up to 10,000 characters of a hook's stdout whole. Over that it saves the output to a file, gives the
-model a preview of the first 2,000 characters and does not ask it to read the file (code.claude.com/docs/en/hooks).
+Claude Code takes up to 10,000 characters of a hook's stdout whole. Over that it saves the output to a file, shows the
+model only its first 2,000 characters and does not ask it to read the file (code.claude.com/docs/en/hooks).
 The wake used to allow itself 24,000 bytes: a long start lost its facts, reminders and open steps without a word, and a
 one-time reminder in the lost part was taken out as shown. The client counts UTF-16 units, as JavaScript does.
 """
@@ -220,3 +220,107 @@ def test_what_the_clip_withheld_names_the_tool_that_gives_it(project):
     entry = "Next steps:\n" + "\n".join(f"  - step {i} " + "s" * 150 for i in range(100))
     text = render_wake([entry], source="startup", full_path=project / "latest.md")
     assert "line(s) withheld; recall_journal)" in text
+
+
+# A reminder too long for the reminders' room. It used to stop the list, so every one behind it was never shown, and
+# as it was never shown whole it was never taken out: it stood first again at every start.
+def long(i, sticky=False):
+    return (f"L{i:07d}", f"LONG-{i} " + "l" * 1_500, sticky, 0)
+
+
+def short(i):
+    return (f"s{i:07d}", f"SHORT-{i} pay the bill", False, 0)
+
+
+def begun(out, i):
+    """The long reminder *i* is printed as its beginning, an ellipsis and the tool, not whole."""
+    lines = [l for l in out.splitlines() if f"LONG-{i} lll" in l]
+    assert len(lines) == 1, lines
+    assert lines[0].endswith("… (recall_remind list)") and "(id: L" not in lines[0] and len(lines[0]) <= 120
+    return True
+
+
+@pytest.mark.parametrize("order", [
+    "long first", "long in the middle", "two long", "sticky long",
+])
+def test_a_long_reminder_is_printed_as_its_beginning_and_the_short_ones_go(project, monkeypatch, order):
+    items = {
+        "long first": [long(0), short(1), short(2)],
+        "long in the middle": [short(1), long(0), short(2)],
+        "two long": [long(0), short(1), long(3), short(2)],
+        "sticky long": [long(0, sticky=True), short(1), short(2)],
+    }[order]
+    put(project, *items)
+    longs = [i for i, t, _, _ in items if i.startswith("L")]
+    first = session_start(monkeypatch)
+    assert "(id: s0000001)" in first and "(id: s0000002)" in first  # shown whole
+    for rid in longs:
+        assert begun(first, int(rid[1:]))
+    assert held(project) == {rid: 0 for rid in longs}  # the short ones went; the long ones stay
+    second = session_start(monkeypatch)
+    assert "SHORT-" not in second
+    for rid in longs:
+        assert begun(second, int(rid[1:]))
+    assert held(project) == {rid: 0 for rid in longs}
+
+
+def test_eight_long_reminders_never_taken_out_leave_places_for_the_short_ones(project, monkeypatch):
+    """Eight long one-time reminders would fill every place for good; a short one behind them is shown and goes."""
+    put(project, *(long(i) for i in range(8)), short(1), short(2))
+    first = session_start(monkeypatch)
+    assert "(id: s0000001)" in first and "(id: s0000002)" in first
+    assert "Reminders (10; 0 sticky; showing 8):" in first
+    assert held(project) == {f"L{i:07d}": 0 for i in range(8)}
+    second = session_start(monkeypatch)
+    assert "SHORT-" not in second and sum(f"LONG-{i} lll" in second for i in range(8)) == 8
+
+
+NOTE = "  … ({} withheld; recall_remind list)"
+
+
+@pytest.mark.parametrize("written, marked", [
+    # The clip left two out and says so: the one after them is found.
+    ("Reminders (3; 0 sticky; showing 1):\n  - c (id: c0000003)\n" + NOTE.format("+2"), {"c0000003"}),
+    # Its heading says one was left out, the walk needs two: not the clip's list.
+    ("Reminders (3; 0 sticky; showing 2):\n  - c (id: c0000003)\n" + NOTE.format("+1"), set()),
+    # No withheld note after it: a quote of the heading, not the clip's list.
+    ("Reminders (3; 0 sticky; showing 1):\n  - c (id: c0000003)\n", set()),
+    # A plain list leaves none out, a note after it or not.
+    ("Reminders:\n  - c (id: c0000003)\n", set()),
+    ("Reminders:\n  - c (id: c0000003)\n" + NOTE.format("+2"), set()),
+])
+def test_the_walk_passes_by_only_what_the_clip_says_it_left_out(project, written, marked):
+    from synapt.recall.reminders import get_pending, mark_written
+
+    put(project, ("a0000001", "a", False, 0), ("b0000002", "b", False, 0), ("c0000003", "c", False, 0))
+    mark_written(get_pending(), written)
+    assert set(held(project)) == {"a0000001", "b0000002", "c0000003"} - marked
+
+
+def test_a_left_out_reminder_of_several_lines_is_not_the_start_of_the_next(project):
+    """Its first line is the start of the next one's: matched there, the walk would lose the next one."""
+    from synapt.recall.reminders import get_pending, mark_written
+
+    put(project, ("a0000001", "foo\nmore", False, 0), ("b0000002", "foo bar", False, 0))
+    mark_written(get_pending(), "Reminders (2; 0 sticky; showing 1):\n  - foo bar (id: b0000002)\n" + NOTE.format("+1"))
+    assert held(project) == {"a0000001": 0}
+
+
+def test_beginnings_take_only_the_room_a_whole_one_left():
+    block = "Reminders:\n" + "\n".join(
+        ["  - WHOLE " + "w" * 880 + " (id: w0000001)", *(f"  - LONG-{i} " + "l" * 1_500 + f" (id: L{i:07d})" for i in range(3))])
+    text, total, withheld = wake._clip_reminders(block, wake._CAP_REMINDER_ITEMS)
+    assert chars(text) <= wake._CAP_REMINDERS
+    assert "(id: w0000001)" in text and "LONG-0 lll" in text
+    assert "LONG-2 lll" not in text and (total, withheld) == (4, 3 - text.count("LONG-"))
+
+
+def test_startup_compact_prints_the_beginning_and_takes_out_the_short_ones(project, monkeypatch, capsys):
+    put(project, long(0), short(1), short(2))
+    monkeypatch.setattr("synapt.recall.journal.compact_journal", lambda *a, **k: 0)
+    cli.cmd_startup(argparse.Namespace(json=False, compact=True))
+    out = capsys.readouterr().out
+    assert len(out.splitlines()) == 1
+    assert "(id: s0000001)" in out and "(id: s0000002)" in out
+    assert "LONG-0 lll" in out and "… (recall_remind list)" in out and "(id: L0000000)" not in out
+    assert held(project) == {"L0000000": 0}

@@ -31,10 +31,11 @@ from pathlib import Path
 
 from synapt.out_of_git import keep_out_of_git
 from synapt.recall.core import project_data_dir, project_worktree_dir
+from synapt.recall.reminders import BEGUN_TAIL
 
 # What Claude Code does with a hook's plain stdout (code.claude.com/docs/en/hooks, and a real start measured
 # 2026-12-27): up to 10,000 characters reach the model whole. Over that it saves the output to a file, gives the
-# model the path and a preview of the first 2,000 characters, and does not ask it to read the file. It counts as
+# model the path, shows it only its first 2,000 characters, and does not ask it to read the file. It counts as
 # JavaScript does, in UTF-16 units: "é" (two bytes) is one, an emoji outside the BMP is two. Plain stdout is
 # measured whole, so everything this hook prints, the wake and the line after it, shares the 10,000.
 CLIENT_HOOK_LIMIT_CHARS = 10_000
@@ -77,6 +78,8 @@ _CAP_DIRECTIVES = 1_000
 _CAP_KNOWLEDGE = 600
 _CAP_REMINDER_ITEMS = 8
 _CAP_REMINDERS = 1_200
+# A reminder that does not fit whole is printed as its beginning, this long with the tail, so eight fit.
+_REMINDER_BEGINNING = 100
 _CAP_CONTRADICTIONS = 600
 _CAP_OTHER = 400
 
@@ -511,7 +514,7 @@ def _clip_chars(block: str, cap: int, tool: str | None = None) -> tuple[str, int
 
 
 def _clip_reminders(block: str, max_items: int, cap: int = _CAP_REMINDERS) -> tuple[str, int, int]:
-    """Reminders are counted, not dumped: at most *max_items*, whole, inside *cap* characters.
+    """Reminders are counted, not dumped: at most *max_items* inside *cap* characters, each whole or as its beginning.
     Returns (text, total, withheld)."""
     lines = block.splitlines()
     items = [l for l in lines if l.startswith("  - ")]
@@ -519,17 +522,23 @@ def _clip_reminders(block: str, max_items: int, cap: int = _CAP_REMINDERS) -> tu
     if total <= max_items and chars(block) <= cap:
         return block, total, 0
     sticky = sum(1 for l in items if "[sticky]" in l)
-    shown: list[str] = []
+    shown: dict[int, str] = {}  # by place in the list, printed in its order
     used = chars(f"Reminders ({total}; {sticky} sticky; showing {total}):") \
         + chars(f"  … (+{total} withheld; {_TOOL_FOR['reminders']})") + 2
-    for item in items[:max_items]:
-        if used + chars(item) + 1 > cap:
-            break
-        shown.append(item)
-        used += chars(item) + 1
+    # Those that fit whole take their places first, so long ones that never fit (and so are never taken out)
+    # cannot hold every place for good. The places left go to the beginnings of the others, in order.
+    for k, item in enumerate(items):
+        if len(shown) < max_items and used + chars(item) + 1 <= cap:
+            shown[k] = item
+            used += chars(item) + 1
+    for k, item in enumerate(items):
+        begun = _head_chars(item, _REMINDER_BEGINNING - chars(BEGUN_TAIL)) + BEGUN_TAIL
+        if k not in shown and len(shown) < max_items and used + chars(begun) + 1 <= cap:
+            shown[k] = begun
+            used += chars(begun) + 1
     head = f"Reminders ({total}; {sticky} sticky; showing {len(shown)}):"
     tail = f"  … (+{total - len(shown)} withheld; {_TOOL_FOR['reminders']})"
-    return "\n".join([head, *shown, tail]), total, total - len(shown)
+    return "\n".join([head, *(shown[k] for k in sorted(shown)), tail]), total, total - len(shown)
 
 
 def _counts_phrase(blocks: dict[str, list[str]], reminder_total: int) -> str:

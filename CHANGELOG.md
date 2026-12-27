@@ -15,7 +15,10 @@ All notable changes to synapt are documented here.
   other sources share what remains in the order they print, a cut names the tool that gives the rest
   (`recall_journal`, `recall_channel`, `recall_remind list`, ...) and a source left no room is named at
   the end. Reminders are counted in characters as well as items, and a one-time reminder is taken out only
-  when it stood whole in the part the client shows; one that did not fit is there at the next start.
+  when it stood whole in the part the client shows; one that did not fit is there at the next start. A
+  reminder too long for the reminders' room is printed as its beginning and `recall_remind list`, and the
+  list goes on past it; those that fit whole take their places first, so long ones, never shown whole and
+  never taken out, cannot keep a short one behind them from showing.
 - **Consolidation chooses the journal entries it sends by a list of what runs took, not by time.** It
   used to send what was newer than the time of the last run, so an entry enriched or written later with
   an older time was passed over, and `import --merge` dropped that time, so the next run sent the whole

@@ -256,8 +256,13 @@ def mark_shown(reminder_ids: list[str] | None = None, path: Path | None = None) 
     save_reminders(reminders, path, got.unread)
 
 
+# What ends a reminder the session start's clip printed as its beginning only: never shown whole, so never taken out.
+BEGUN_TAIL = " … (recall_remind list)"
+
 # The heading of the printed list, on one line: as format_for_session_start writes it, and as the clip does.
-_HEADING = re.compile(r"(?:^| \| )Reminders(?: \(\d+; \d+ sticky; showing \d+\))?:")
+_HEADING = re.compile(r"(?:^| \| )Reminders(?: \((\d+); \d+ sticky; showing (\d+)\))?:")
+# What follows the clip's list when it left reminders out, on one line.
+_WITHHELD_NOTE = " | … (+"
 
 
 def mark_written(pending: list[Reminder], written: str, path: Path | None = None) -> None:
@@ -266,24 +271,41 @@ def mark_written(pending: list[Reminder], written: str, path: Path | None = None
 
     Call it after the write, never before: a write that fails leaves every reminder in the file. ``mark_shown``
     reads the file again and marks by id, so a reminder added meanwhile stays as it was. The list is walked from its
-    heading in the order it was printed. A reminder's words elsewhere in the text, in a journal line or in another
-    reminder, do not count: that one may be withheld.
+    heading in the order it was printed; one printed as its beginning is stepped over unmarked, and one the clip left
+    out is passed by. A reminder's words elsewhere in the text, in a journal line or in another reminder, do not
+    count: that one may be withheld.
     """
     shown = _on_one_line(written)
+
+    def ends_part(at: int) -> bool:
+        return at == len(shown) or shown.startswith(" | ", at)
+
     for heading in reversed(list(_HEADING.finditer(shown))):  # the list comes after what may quote one
         ids, at = [], heading.end()
+        # Only the clip leaves reminders out, as many as its heading says, and its withheld note then ends the list.
+        left_out = int(heading.group(1)) - int(heading.group(2)) if heading.group(1) else 0
+        passed = False
         for r in pending:
             raw = "  " + _line(r)
             whole = " | " + _on_one_line(raw)
             # Of a reminder of several lines the clip keeps only those that open an item: printed, but not whole.
             short = " | " + _on_one_line("\n".join(part for part in raw.splitlines() if part.startswith("  - ")))
+            # One that did not fit is printed as its beginning and BEGUN_TAIL: printed, but not whole.
+            cut = shown.find(BEGUN_TAIL, at)
             if shown.startswith(whole, at):
                 ids.append(r.id)
                 at += len(whole)
-            elif shown.startswith(short, at):
+            elif shown.startswith(short, at) and ends_part(at + len(short)):  # not the start of another's line
                 at += len(short)
+            elif shown.startswith(" | ", at) and cut > at and short[3:].startswith(shown[at + 3:cut]):
+                at = cut + len(BEGUN_TAIL)
+            elif left_out > 0:  # the clip left it out: the next one may stand here
+                left_out -= 1
+                passed = True
             else:
                 break
+        if passed and not shown.startswith(_WITHHELD_NOTE, at):
+            ids = []  # not the clip's list
         if ids:  # an empty list would mark every reminder
             mark_shown(ids, path)
             return
