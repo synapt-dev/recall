@@ -27,6 +27,10 @@ from synapt.recall._llm_util import truncate_at_word as _tw
 
 logger = logging.getLogger(__name__)
 
+# New entries a plain consolidation waits for before it sends any; failed groups go whatever the number.
+# It stands here, not in consolidate.py, so the command line can show it without loading that module.
+MIN_NEW_ENTRIES = 3
+
 # Paths that are always noise in journal file lists (checked after normalising to /)
 _NOISE_PATH_SEGMENTS = ("/.claude/", "/private/tmp/")
 

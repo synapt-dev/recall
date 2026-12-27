@@ -91,6 +91,7 @@ from synapt.recall.embeddings import get_embedding_provider
 from synapt.out_of_git import keep_out_of_git
 from synapt.recall.transcript_copy import CopyBudget
 from synapt.recall.journal import (
+    MIN_NEW_ENTRIES,
     latest_transcript_path,
     extract_session_id,
     _journal_path,
@@ -3809,6 +3810,11 @@ def cmd_import(args: argparse.Namespace) -> None:
     )
     for line in import_notes(summary):
         print(f"  {line}")
+    from synapt.recall.consolidate import entries_waiting, waiting_line
+
+    waiting = waiting_line(entries_waiting(project))
+    if waiting:
+        print(f"  {waiting}")
 
 
 def _find_live_transcript(project: Path, session_id: str) -> Path | None:
@@ -4227,6 +4233,13 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
     )
     if result.groups_set_aside:
         print(f"[consolidate] {set_aside_detail(result)}")
+    from synapt.recall.consolidate import taking_line
+
+    for line in (result.taken_note, taking_line(result) if not args.dry_run else ""):
+        if line:
+            print(f"[consolidate] {line}")
+    if result.taken_changed:
+        print(f"[consolidate] {result.taken_changed} taken before have new words since; they are not sent again.")
 
     if args.dry_run:
         if result.clusters_found:
@@ -7169,8 +7182,9 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
                                      help="Show what would be consolidated without doing it")
     consolidate_parser.add_argument("--force", action="store_true",
                                      help="Reprocess all entries, ignoring last consolidation timestamp")
-    consolidate_parser.add_argument("--min-entries", type=int, default=3,
-                                     help="Minimum enriched entries to trigger consolidation (default: 3)")
+    consolidate_parser.add_argument("--min-entries", type=int, default=MIN_NEW_ENTRIES,
+                                     help=f"Minimum new enriched entries to trigger consolidation "
+                                          f"(default: {MIN_NEW_ENTRIES})")
     consolidate_parser.add_argument("--show", action="store_true",
                                      help="Show existing knowledge nodes")
     consolidate_parser.add_argument("--adapter-path", default="",

@@ -2896,6 +2896,10 @@ def recall_stats() -> str:
 # 428,688 bytes, larger than a tool result is likely to be delivered whole.
 _DRY_RUN_RETURN_CAP = 40_000
 
+# Above this many entries the tool sends nothing until the caller says confirm=true: an agent calls it
+# unattended, and a merge or an update can make a whole journal new. 50 is a guess, not measured.
+CONSOLIDATE_UNASKED_ENTRIES = 50
+
 
 def _cap_dry_run_listing(text: str, cap: int = _DRY_RUN_RETURN_CAP) -> str:
     """Return the dry-run listing, cut at an entry boundary when over ``cap``.
@@ -2941,6 +2945,7 @@ def recall_consolidate(
     force: bool = False,
     model: str = "",
     adapter_path: str = "",
+    confirm: bool = False,
 ) -> str:
     """Consolidate session knowledge — extract durable patterns from journal entries.
 
@@ -2952,18 +2957,26 @@ def recall_consolidate(
     project's knowledge base. Knowledge nodes appear in search results
     and are surfaced at session start.
 
+    Above 50 entries nothing is sent, and the answer gives the count: up to
+    that many entries are read by a model, which can cost money. Ask your
+    user first and tell them the count. If they say yes, call
+    recall_consolidate again with confirm=true.
+
     Args:
         dry_run: Preview what would be consolidated without making changes.
         force: Reprocess all journal entries, ignoring last consolidation timestamp.
         model: MLX model to use (default: Ministral-3-3B-Instruct-2512-4bit).
         adapter_path: Optional LoRA adapter path for knowledge extraction.
+        confirm: Send more than 50 entries. Set it only after your user said yes to the count.
     """
     try:
         from synapt.recall.consolidate import (
             consolidate, _resolve_consolidation_model, failed_groups_detail, inference_refusal_detail,
-            set_aside_detail,
+            set_aside_detail, taking_line,
         )
         kwargs: dict = {"dry_run": dry_run, "force": force}
+        if not confirm:
+            kwargs["most_entries"] = CONSOLIDATE_UNASKED_ENTRIES
         if model:
             kwargs["model"] = model
         if adapter_path:
@@ -2980,7 +2993,13 @@ def recall_consolidate(
                 + _cap_dry_run_listing(buf.getvalue(), cap=_DRY_RUN_RETURN_CAP)
             )
         result = consolidate(**kwargs)
-        aside = f" {set_aside_detail(result)}" if result.groups_set_aside else ""
+        note = f" {result.taken_note}" if result.taken_note else ""
+        if result.held_back:
+            return (f"{taking_line(result)} Nothing was sent: this is more than {CONSOLIDATE_UNASKED_ENTRIES} "
+                    "entries, and up to that many are read by a model, which can cost money. Ask your user first "
+                    f"and tell them the count ({result.entries_processed}). If they say yes, call recall_consolidate "
+                    f"again with confirm=true.{note}")
+        aside = f" {set_aside_detail(result)}{note}" if result.groups_set_aside else note
         if result.inference_unavailable:
             resolved = _resolve_consolidation_model(model or None)
             return f"Consolidation refused: {inference_refusal_detail(result, resolved)}{aside}"

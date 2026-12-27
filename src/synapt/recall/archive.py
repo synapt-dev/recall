@@ -935,6 +935,15 @@ def _rebuild_merged_index(
                     new_node_id=item.get("new_node_id"),
                 )
             db.save_manifest(merged_manifest)
+            # What consolidation took on either side stays taken; written here, so a merge that stops before the
+            # swap leaves the store's own list as it was.
+            from synapt.recall.consolidate import merged_consolidation_state
+            from synapt.recall.sharding import live_store_path
+            for key, value in merged_consolidation_state(
+                    live_store_path(local_index_dir), sorted(local_index_dir.parent.glob("worktrees/*/journal.jsonl")),
+                    live_store_path(imported_index_dir),
+                    sorted(imported_index_dir.parent.glob("worktrees/*/journal.jsonl"))).items():
+                db.set_metadata(key, value)
         finally:
             db.close()
 

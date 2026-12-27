@@ -5,6 +5,27 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Changed
+- **Consolidation chooses the journal entries it sends by a list of what runs took, not by time.** It
+  used to send what was newer than the time of the last run, so an entry enriched or written later with
+  an older time was passed over, and `import --merge` dropped that time, so the next run sent the whole
+  journal to the model again. The store now lists the entries a run took, an entry like no other among
+  them: it is passed by and does not become a fact by a plain run, as before; `--force` looks at all
+  again. A merge keeps what either store took and sends what neither took. A run that makes no fact at
+  all does not move the time and lists none of its new entries, so the next run sends them again, as
+  before; only a group that had failed before and now went through is listed.
+  `import` says what waits and how many the next plain run sends at most (new entries go once there are
+  three, entries of failed groups whatever the number), a run says how many it takes, and the
+  `recall_consolidate` tool sends nothing above 50 entries until it is called with `confirm=true`; its
+  answer tells the agent to ask its user first and give them the count. The first run after the update
+  writes the list at once, also when nothing is new: what the old time passed, in the journal of every
+  worktree of the store, counts as taken, so a run in one worktree does not send another worktree's old
+  entries. Entries an earlier version passed over stay passed over: `synapt recall consolidate --force`
+  takes them, and sends the whole journal to the consolidation model once, which costs what a first
+  consolidation of that journal costs. A damaged note of failed groups is read as none and logged; it
+  stopped `synapt recall consolidate` before. A group that failed in one worktree keeps its place and its
+  count when a run in another worktree comes between. An older recall that runs on the same store meanwhile,
+  as after an update while an old server is still up, moves the time and not the list, so the next run
+  sends what the older one took once more; that costs one sending and loses nothing.
 - **Recall started in a subfolder of a git checkout now uses the checkout's store.** It takes the
   nearest store on the way up to the checkout's top, or makes one at the top, and no longer makes a
   store of its own in the subfolder. A store you already have in a subfolder stays where it is and
