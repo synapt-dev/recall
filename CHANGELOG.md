@@ -219,6 +219,36 @@ All notable changes to synapt are documented here.
   says "correct an active node". The same words again (or the same successor) still finish
   a correction that stopped part way. Not covered: confirming a queued contradiction whose
   old fact was replaced meanwhile still goes through and leaves two current facts.
+- CrewAI: forgetting records older than a date with no other condition deleted every record,
+  recent ones too. A delete now takes a record only when every condition it is given holds, so
+  recent records stay. What an earlier forget took by mistake is gone from the CrewAI file; recall
+  kept it, marked retracted, and does not bring it back by itself.
+- CrewAI: the storage file dropped each record's embedding when it was written, so search gave
+  every record the same score and did not rank. Embeddings are kept now, and search ranks by them.
+  Records saved before this version have no embedding in the file and stay unranked until they are
+  saved again.
+- CrewAI: a delete given an empty list of record ids or of categories, or an empty metadata
+  filter, deleted every record. An empty condition now deletes none.
+- CrewAI: a delete or search given several categories took only records that had all of them. It
+  now takes a record with any of them, as CrewAI's own store does.
+- CrewAI: records whose times carried a time zone beside records whose times did not made a save,
+  a forget by date or a scope summary fail. A time without a zone is now read as UTC and the two
+  compare.
+- CrewAI: when recall refused a save or a delete, nothing said so. A save now keeps every record
+  in the CrewAI file, as before, and logs a warning that names each record recall did not take and
+  why, for example a text over its 4000 characters. A delete that recall refuses raises with
+  recall's reason and the file stays as it was. A delete of a record recall no longer holds still
+  succeeds. A delete that recall could write to its file but not to its index, so that search
+  could still show the fact, raises too; the same delete again finishes it.
+- CrewAI: a scope took its neighbour, so a delete or search of `/a` also took `/ab`. A scope now
+  takes itself and the scopes below it (`/a/b`) only, which narrows search the same way.
+- CrewAI: the extra asked for crewai 1.4.0 or later, but 1.4.0 has no storage backend and the
+  later versions we tried below 1.15.4 do not install beside recall. It now asks for 1.15.4 or
+  later.
+- CrewAI: counts were wrong in two ways. The summary of a scope counted its neighbour too, so the
+  record count and categories of `/a` also took in the records of `/ab`; and a count of records or
+  of categories stopped at 200, so a store of 500 records said 200. A scope summary now counts
+  only the scope and the scopes below it, and every count goes over all its records.
 
 ## [0.31.1] - 2026-12-26
 
