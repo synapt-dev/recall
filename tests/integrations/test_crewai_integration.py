@@ -255,3 +255,15 @@ def test_call_on_file_with_embeddings_keeps_them(tmp_path: Path, monkeypatch: py
         storage.save([MemoryRecord(content="delta text", embedding=[-1.0, 0.0])])
 
     _assert_beta_ranks_first(path, beta)
+
+
+def test_save_aware_record_beside_naive_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(synapt_crewai, "_recall_save", lambda **kwargs: "ok")
+    path = tmp_path / "crewai.jsonl"
+    naive = MemoryRecord(content="naive", scope="/a", created_at=datetime(2026, 6, 1, 12))
+    aware = MemoryRecord(content="aware", scope="/a", created_at=datetime(2026, 6, 1, 20, tzinfo=timezone(timedelta(hours=9))))
+    storage = _seed(path, naive, aware)
+
+    assert [r.content for r in storage.list_records()] == ["naive", "aware"]
+    info = storage.get_scope_info("/a")
+    assert (info.oldest_record, info.newest_record) == (aware.created_at, naive.created_at)

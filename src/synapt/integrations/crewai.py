@@ -30,11 +30,13 @@ def _storage_path(project_dir: str | Path | None, path: str | Path | None) -> Pa
     return root.resolve()
 
 
+def _utc(moment: datetime) -> datetime:
+    # CrewAI stamps created_at naive in UTC; read a naive time as UTC so aware and naive times compare.
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
 def _older(created_at: datetime, cutoff: datetime) -> bool:
-    # CrewAI stamps created_at naive in UTC; read a naive side as UTC so a mixed compare does not raise.
-    if (created_at.tzinfo is None) != (cutoff.tzinfo is None):
-        created_at, cutoff = (d if d.tzinfo else d.replace(tzinfo=timezone.utc) for d in (created_at, cutoff))
-    return created_at < cutoff
+    return _utc(created_at) < _utc(cutoff)
 
 
 def _scope(path: str | None) -> str | None:
@@ -112,7 +114,7 @@ class SynaptStorage:
                 tags=record.categories or None,
                 node_id=record.id,
             )
-        self._write(sorted(saved.values(), key=lambda r: r.created_at))
+        self._write(sorted(saved.values(), key=lambda r: _utc(r.created_at)))
 
     def search(self, query_embedding: list[float], scope_prefix: str | None = None, categories: list[str] | None = None, metadata_filter: dict[str, Any] | None = None, limit: int = 10, min_score: float = 0.0) -> list[tuple[MemoryRecord, float]]:
         matches = []
@@ -143,7 +145,7 @@ class SynaptStorage:
 
     def list_records(self, scope_prefix: str | None = None, limit: int = 200, offset: int = 0) -> list[MemoryRecord]:
         records = [r for r in self._load() if self._match(r, scope_prefix, None, None)]
-        records.sort(key=lambda r: r.created_at, reverse=True)
+        records.sort(key=lambda r: _utc(r.created_at), reverse=True)
         return records[offset : offset + limit]
 
     def get_scope_info(self, scope: str) -> ScopeInfo:
@@ -157,7 +159,7 @@ class SynaptStorage:
                 if len(parts) > depth
             }
         )
-        return ScopeInfo(path=scope, record_count=len(records), categories=sorted({c for r in records for c in r.categories}), oldest_record=min((r.created_at for r in records), default=None), newest_record=max((r.created_at for r in records), default=None), child_scopes=child_scopes)
+        return ScopeInfo(path=scope, record_count=len(records), categories=sorted({c for r in records for c in r.categories}), oldest_record=min((r.created_at for r in records), key=_utc, default=None), newest_record=max((r.created_at for r in records), key=_utc, default=None), child_scopes=child_scopes)
 
     def list_scopes(self, parent: str = "/") -> list[str]:
         return self.get_scope_info(parent).child_scopes
