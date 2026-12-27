@@ -159,6 +159,10 @@ All notable changes to synapt are documented here.
   upgrade, install again with the extra you already have, for example `uv tool install "synapt[all]"` or
   `uv tool install "synapt[code-index]"`, to get the five packages; `uv tool install` drops an extra you do
   not name.
+- **A `.tsx` file gives its names and imports to the code index.** It was parsed, but nothing in it was
+  recorded, so its functions, classes and imports never came back. A file the index has already seen is
+  read again only when it changes; to have every `.tsx` file read now, delete `code_index.db` in that
+  repository's recall data folder and search again (the answer for a single repository prints its path).
 - **The memory sync counts a file as synced only when the save says it wrote it, not when its
   reply holds the word "saved".** A save that failed answers "Knowledge save failed:" with the
   error, and when that error named a path holding "saved" (a folder `saved-work`), as it does

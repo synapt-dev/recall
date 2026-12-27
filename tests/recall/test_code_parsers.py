@@ -75,7 +75,7 @@ def test_all_six_kinds_of_file_are_found_with_the_network_shut(repo, tmp_path, n
     assert stats.errors == []
     assert stats.missing_parsers == {}
     assert stats.files_indexed == 6
-    assert _names(db) >= {"py_fn", "js_fn", "ts_fn", "rs_fn", "go_fn"}
+    assert _names(db) >= {"py_fn", "js_fn", "ts_fn", "tsx_fn", "rs_fn", "go_fn"}
 
 
 def test_a_missing_package_is_named_with_its_reason_and_the_others_answer(
@@ -134,3 +134,47 @@ def test_a_broken_package_is_said_as_its_kind_not_as_not_installed(
     assert "tree-sitter-rust failed to load (ImportError: _binding.so: cannot open shared object file)" in reason
     assert "not installed" not in reason
     assert stats.files_indexed == 5
+
+
+EXPORTED = (
+    'import { Widget } from "./widget";\n'
+    "export function shown(): number { return 1; }\n"
+    "export class Panel {}\n"
+)
+
+
+def _names_in(db: Path, path: str) -> set[str]:
+    with closing(sqlite3.connect(str(db))) as conn:
+        return {
+            row[0]
+            for row in conn.execute(
+                "SELECT s.name FROM code_symbols s JOIN code_files f ON f.id = s.file_id WHERE f.path = ?",
+                (path,),
+            )
+        }
+
+
+def test_an_import_in_a_tsx_file_is_recorded(repo, tmp_path, no_network):
+    (repo / "g.tsx").write_text(EXPORTED)
+    db = tmp_path / "code.db"
+    index_repo(repo, db, repo="six")
+
+    with closing(sqlite3.connect(str(db))) as conn:
+        modules = {
+            row[0]
+            for row in conn.execute(
+                "SELECT i.module FROM code_imports i JOIN code_files f ON f.id = i.file_id WHERE f.path = ?",
+                ("g.tsx",),
+            )
+        }
+    assert modules == {"./widget"}
+
+
+def test_the_exported_form_in_tsx_is_found_as_in_ts(repo, tmp_path, no_network):
+    (repo / "g.ts").write_text(EXPORTED)
+    (repo / "g.tsx").write_text(EXPORTED)
+    db = tmp_path / "code.db"
+    index_repo(repo, db, repo="six")
+
+    assert _names_in(db, "g.ts") == {"shown", "Panel"}
+    assert _names_in(db, "g.tsx") == {"shown", "Panel"}

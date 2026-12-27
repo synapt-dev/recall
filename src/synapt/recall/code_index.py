@@ -422,6 +422,9 @@ def _parse_file(path: Path, lang: str) -> tuple[list[tuple], list[tuple[str, int
         collected.append((local_id, parent_id, name, kind, line_start, line_end, signature))
         return local_id
 
+    # The node tables are keyed by the language a reader knows; a tsx tree has
+    # the same nodes as a typescript one.
+    lang = LANG_ALIAS.get(lang, lang)
     try:
         _walk_symbols(tree.root_node, lang, source, None, None, emit)
         imports = _extract_imports(tree.root_node, lang)
