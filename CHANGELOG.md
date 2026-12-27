@@ -26,6 +26,18 @@ All notable changes to synapt are documented here.
   count when a run in another worktree comes between. An older recall that runs on the same store meanwhile,
   as after an update while an old server is still up, moves the time and not the list, so the next run
   sends what the older one took once more; that costs one sending and loses nothing.
+- **`synapt recall search` shows the answer without lines about setup before it.** A search no
+  longer prints the content profile, "sentence-transformers not installed", "Ollama embeddings
+  unavailable" or "No embedding provider found"; it shows warnings and up, and the other commands
+  (`build`, `init`, `setup` and the rest) still show their progress. When the store holds vectors
+  and nothing here can read them now, so search runs on words alone where it also ran on meaning,
+  search says so in one line on stderr, with how to get it back. An Ollama model of the wrong width,
+  embeddings that fail to load and a failed hybrid search still warn as before. Search's stdout is
+  unchanged.
+- **`synapt init` says once, in one line, when search will look for your words only**, and how
+  to add search by meaning: install `"synapt[all]"` (several GB) the way you installed synapt (uv
+  tool, pipx or pip). It says nothing about it when an embedding provider is at work. The line takes the place of
+  the setup lines about the same; `synapt recall stats` still reports it when asked.
 - **Recall started in a subfolder of a git checkout now uses the checkout's store.** It takes the
   nearest store on the way up to the checkout's top, or makes one at the top, and no longer makes a
   store of its own in the subfolder. A store you already have in a subfolder stays where it is and

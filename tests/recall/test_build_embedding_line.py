@@ -123,7 +123,7 @@ def test_store_with_embeddings_still_says_computing(tmp_path):
     assert KEYWORD_ONLY not in second.stdout
 
 
-def test_init_store_without_embeddings_says_keyword_only(tmp_path):
+def test_init_store_without_a_provider_says_words_only(tmp_path):
     home = tmp_path / "home"
     work = tmp_path / "work"
     work.mkdir()
@@ -148,7 +148,9 @@ def test_init_store_without_embeddings_says_keyword_only(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Index saved:" in result.stdout, result.stdout + result.stderr
     assert "Computing embeddings" not in result.stdout
-    assert KEYWORD_ONLY in result.stdout
+    # init says words-or-meaning in its own one line, in place of the build's keyword-only line.
+    assert result.stdout.count(cli.WORDS_ONLY_SETUP_LINE) == 1, result.stdout
+    assert KEYWORD_ONLY not in result.stdout
 
 
 def test_embedding_check_on_a_corrupt_store_says_none(tmp_path, monkeypatch):

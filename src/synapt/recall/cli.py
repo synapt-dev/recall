@@ -87,7 +87,7 @@ from synapt.recall.core import (
 from synapt.recall.chatgpt import parse_chatgpt_archive
 from synapt.recall.progress import ProgressLog, phase
 from synapt.recall.storage import _schema_reads_alone  # noqa: F401  (moved; cli callers and tests import it here)
-from synapt.recall.embeddings import get_embedding_provider
+from synapt.recall.embeddings import NO_PROVIDER_NOTE, get_embedding_provider
 from synapt.out_of_git import keep_out_of_git
 from synapt.recall.transcript_copy import CopyBudget
 from synapt.recall.journal import (
@@ -913,6 +913,33 @@ BUILDING_LINE = (
     "Embeddings are not built for this store yet; building them now "
     "(this waits until they are done)."
 )
+
+
+# What `synapt init` says, once, when no embedding provider is at work. It stands
+# in place of the resolver's setup lines, which setup keeps off the terminal.
+WORDS_ONLY_SETUP_LINE = (
+    'Search looks for your words. For search by meaning, install "synapt[all]" '
+    "(several GB) the way you installed synapt (uv tool, pipx or pip)."
+)
+
+# What `synapt recall search` says, once, when the store holds vectors and
+# neither sentence-transformers nor Ollama is here to read them.
+VECTORS_UNREAD_LINE = (
+    "Searching by words only: this store was also searchable by meaning, but "
+    "nothing here can read its vectors now (sentence-transformers is not "
+    "installed and no Ollama model answers). To get it back: "
+    'install "synapt[all]" (several GB) the way you installed synapt (uv tool, pipx or pip), '
+    "or start the Ollama model that made them."
+)
+
+
+def _provider_at_work() -> bool:
+    """Whether an embedding provider resolves here; a resolver that raises counts as none."""
+    from synapt.recall.embeddings import get_embedding_provider
+    try:
+        return get_embedding_provider() is not None
+    except Exception:
+        return False
 
 
 def _no_embeddings_line() -> str:
@@ -2372,6 +2399,12 @@ def cmd_search(args: argparse.Namespace) -> None:
         # Its own sentence says what to do; a traceback would add nothing but noise.
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
+
+    # The store held vectors and nothing reads them now: search fell from meaning
+    # to words, so say so once. A provider refused for its width says it itself.
+    from synapt.recall.embeddings import no_provider_because
+    if getattr(index, "_vectors_unread", False) and no_provider_because() == "absent":
+        print(VECTORS_UNREAD_LINE, file=sys.stderr)
 
     if result:
         print(result)
@@ -5997,9 +6030,13 @@ def cmd_setup(args: argparse.Namespace) -> None:
             except (OSError, sqlite3.Error) as e:
                 print(f"  Could not create an empty index at {index_dir} ({e}); "
                       f"run 'synapt recall build' once there are transcripts.")
+        if not args.no_embeddings and not _provider_at_work():
+            print(f"  {WORDS_ONLY_SETUP_LINE}")
     else:
         use_emb = not args.no_embeddings
-        if use_emb and not _store_has_embeddings(project):
+        if use_emb and not _provider_at_work():
+            print(f"  {WORDS_ONLY_SETUP_LINE}")
+        elif use_emb and not _store_has_embeddings(project):
             print(f"  {_no_embeddings_line()}")
         elif use_emb:
             print("  Computing embeddings ...")
@@ -7384,20 +7421,30 @@ def _entered_prog() -> str:
     return "synapt-recall" if entered.split(".")[0] == "synapt-recall" else "synapt recall"
 
 
-def main():
-    # Configure logging so build progress is visible on stderr.
-    # Only set up if no handlers exist yet (avoid duplicate output when
-    # called from the MCP server, which configures its own logging).
-    if not logging.getLogger("synapt").handlers:
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(message)s",
-            stream=sys.stderr,
-        )
+def _hide_no_provider_notes(record: logging.LogRecord) -> bool:
+    """A handler filter: drop the setup records that say no embedding provider was found."""
+    return not getattr(record, NO_PROVIDER_NOTE, False)
 
+
+def main():
     parser = make_parser(_entered_prog())
 
     args = parser.parse_args()
+
+    # Configure logging so build progress is visible on stderr. A search
+    # shows warnings and up: its INFO lines are setup, not the answer.
+    # Only set up if no handlers exist yet (avoid duplicate output when
+    # called from the MCP server, which configures its own logging).
+    if not logging.getLogger("synapt").handlers and not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.WARNING if args.command == "search" else logging.INFO,
+            format="%(message)s",
+            stream=sys.stderr,
+        )
+        # Search and setup say the no-provider news in one line of their own.
+        if args.command in ("search", "setup"):
+            for handler in logging.getLogger().handlers:
+                handler.addFilter(_hide_no_provider_notes)
 
     if args.command == "maintain":
         cmd_maintain(args)
