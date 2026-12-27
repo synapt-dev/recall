@@ -180,15 +180,19 @@ class SynaptStorage:
     def list_scopes(self, parent: str = "/") -> list[str]:
         return self.get_scope_info(parent).child_scopes
 
+    def _in_scope(self, scope_prefix: str | None) -> list[MemoryRecord]:
+        # Every matching record, not one page of list_records.
+        return [r for r in self._load() if self._match(r, scope_prefix, None, None)]
+
     def list_categories(self, scope_prefix: str | None = None) -> dict[str, int]:
         counts: dict[str, int] = {}
-        for record in self.list_records(scope_prefix=scope_prefix):
+        for record in self._in_scope(scope_prefix):
             for category in record.categories:
                 counts[category] = counts.get(category, 0) + 1
         return counts
 
     def count(self, scope_prefix: str | None = None) -> int:
-        return len(self.list_records(scope_prefix=scope_prefix))
+        return len(self._in_scope(scope_prefix))
 
     def reset(self, scope_prefix: str | None = None) -> None:
         self.delete(scope_prefix=scope_prefix)

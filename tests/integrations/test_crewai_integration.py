@@ -441,3 +441,28 @@ def test_scope_info_skips_scope_that_only_shares_its_letters(tmp_path: Path, mon
     assert info.record_count == count
     assert info.categories == categories
     assert storage.list_scopes(scope) == children
+
+
+def _write_lines(path: Path, records: list[MemoryRecord], embeddings: list[list[float] | None]) -> None:
+    # Straight into the storage file, as an older version or a long run left it; no save runs.
+    lines = []
+    for record, embedding in zip(records, embeddings):
+        line = record.model_dump(mode="json")
+        line.pop("embedding", None)
+        if embedding is not None:
+            line["embedding"] = embedding
+        lines.append(json.dumps(line))
+    path.write_text("\n".join(lines) + "\n")
+
+
+def test_count_and_categories_go_past_one_page(tmp_path: Path) -> None:
+    path = tmp_path / "crewai.jsonl"
+    records = [MemoryRecord(content=f"r{i}", scope="/a", categories=["c"]) for i in range(201)]
+    _write_lines(path, records, [[1.0, 0.0]] * 201)
+    storage = synapt_crewai.SynaptStorage(path=path)
+
+    assert storage.count() == 201
+    assert storage.count("/a") == 201
+    assert storage.list_categories() == {"c": 201}
+    assert storage.list_categories("/a") == {"c": 201}
+    assert len(storage.list_records()) == 200
