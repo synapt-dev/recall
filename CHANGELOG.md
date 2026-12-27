@@ -5,6 +5,17 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Changed
+- **The session start fits what Claude Code puts before the model.** Claude Code takes up to 10,000
+  characters of a hook's output whole; over that it saves the output to a file, shows the model the first
+  2,000 characters and does not ask it to read the rest. The wake allowed itself 24,000 bytes, so a long
+  start lost its facts, reminders and open steps without a word, and a one-time reminder in the lost part
+  was taken out as shown. The wake now counts as the client does (UTF-16 units: "é" is one character, an
+  emoji outside the basic plane is two) and stays under 9,000, leaving room for the line printed after
+  it. The latest journal entry, where the open steps are, and the reminders take their room first; the
+  other sources share what remains in the order they print, a cut names the tool that gives the rest
+  (`recall_journal`, `recall_channel`, `recall_remind list`, ...) and a source left no room is named at
+  the end. Reminders are counted in characters as well as items, and a one-time reminder is taken out only
+  when it stood whole in the part the client shows; one that did not fit is there at the next start.
 - **Consolidation chooses the journal entries it sends by a list of what runs took, not by time.** It
   used to send what was newer than the time of the last run, so an entry enriched or written later with
   an older time was passed over, and `import --merge` dropped that time, so the next run sent the whole

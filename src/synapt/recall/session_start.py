@@ -32,9 +32,20 @@ from pathlib import Path
 from synapt.out_of_git import keep_out_of_git
 from synapt.recall.core import project_data_dir, project_worktree_dir
 
-# Total bytes the hook may print. The harness preview is ~2 KB; the rest is
-# saved to a file. 24 KB keeps the saved file useful without letting one
-# source (a 50 KB journal entry, a 50 KB reminder hoard) crowd out the others.
+# What Claude Code does with a hook's plain stdout (code.claude.com/docs/en/hooks, and a real start measured
+# 2026-12-27): up to 10,000 characters reach the model whole. Over that it saves the output to a file, gives the
+# model the path and a preview of the first 2,000 characters, and does not ask it to read the file. It counts as
+# JavaScript does, in UTF-16 units: "é" (two bytes) is one, an emoji outside the BMP is two. Plain stdout is
+# measured whole, so everything this hook prints, the wake and the line after it, shares the 10,000.
+CLIENT_HOOK_LIMIT_CHARS = 10_000
+CLIENT_PREVIEW_CHARS = 2_000
+
+# What the wake may print, in the client's units. The rest of the limit is room for the line the hook prints after
+# the wake (_dev_loop_activation_prompt, about 450); one source (a 50 KB journal entry, a 50 KB reminder hoard)
+# still cannot crowd out the others.
+WAKE_BUDGET_CHARS = 9_000
+
+# The ceiling of `recall startup --compact`, which a runtime embeds in its prompt rather than reading as a hook.
 WAKE_BUDGET_BYTES = 24_000
 
 # What the harness shows inline. The head line and the start of the open
@@ -49,23 +60,57 @@ HOOK_RUN_LOG_MAX_RECORDS = 100
 # writes it); this just reads it back out of whatever survived clipping.
 _CARRY_STAMP_RE = re.compile(r"\[carried since (\d{4}-\d{2}-\d{2})\]")
 
-# Per-source byte caps. They sum to less than WAKE_BUDGET_BYTES by
-# construction, so the budget holds without a second pass; the final guard in
-# render_wake exists for the day someone adds a source and forgets this table.
-_CAP_UNCLEAN_END = 2_500
-_CAP_TRANSCRIPT_GAP = 2_500
-_CAP_CHECKPOINT = 2_500
-_CAP_COMPACTION = 4_000
-_CAP_JOURNAL_LATEST = 6_000
-_CAP_JOURNAL_OLDER = 1_500
-_CAP_BRANCH = 1_200
-_CAP_OPEN_PR = 400
-_CAP_CHANNEL = 4_000
-_CAP_DIRECTIVES = 3_000
-_CAP_KNOWLEDGE = 1_500
+# Per-source caps, in characters (UTF-16 units). A source never gets more than its cap, and never more than the
+# room left: the latest journal entry (where the open steps are) and the reminders take theirs first, and the
+# others share what remains, in the order they print. The final guard in render_wake exists for the day someone
+# adds a source and forgets this table.
+_CAP_UNCLEAN_END = 1_000
+_CAP_TRANSCRIPT_GAP = 2_500  # format_transcript_gap bounds the newest session to six messages of 300
+_CAP_CHECKPOINT = 1_000
+_CAP_COMPACTION = 1_500
+_CAP_JOURNAL_LATEST = 2_500
+_CAP_JOURNAL_OLDER = 500
+_CAP_BRANCH = 500
+_CAP_OPEN_PR = 200
+_CAP_CHANNEL = 1_200
+_CAP_DIRECTIVES = 1_000
+_CAP_KNOWLEDGE = 600
 _CAP_REMINDER_ITEMS = 8
-_CAP_CONTRADICTIONS = 1_500
-_CAP_OTHER = 1_000
+_CAP_REMINDERS = 1_200
+_CAP_CONTRADICTIONS = 600
+_CAP_OTHER = 400
+
+# A source left less room than this is withheld whole rather than cut to a stub.
+_MIN_ROOM = 80
+
+# The tool that gives what a source's clip withheld, named where the clip says so.
+_TOOL_FOR = {
+    "journal": "recall_journal",
+    "channel_counts": "recall_channel",
+    "channel": "recall_channel",
+    "directives": "recall_channel",
+    "reminders": "recall_remind list",
+    "contradictions": "recall_contradict",
+    "unclean_end": "recall_resume",
+    "transcript_gap": "recall_resume",
+}
+
+
+def chars(text: str) -> int:
+    """*text*'s length as the client counts it: UTF-16 units."""
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def _head_chars(text: str, n: int) -> str:
+    """The first *n* UTF-16 units of *text*, never half of a pair."""
+    return text.encode("utf-16-le", errors="surrogatepass")[: 2 * max(0, n)].decode("utf-16-le", errors="ignore")
+
+
+def client_shown(text: str) -> str:
+    """The part of a hook's stdout the client puts before the model: all of it within the limit, else the preview."""
+    if chars(text) <= CLIENT_HOOK_LIMIT_CHARS:
+        return text
+    return _head_chars(text, CLIENT_PREVIEW_CHARS)
 
 
 # ---------------------------------------------------------------------------
@@ -442,37 +487,49 @@ def _kind(block: str) -> str:
     return "other"
 
 
-def _clip_bytes(block: str, cap: int) -> tuple[str, int]:
-    """Keep whole lines up to *cap* bytes. Returns (text, lines_withheld)."""
-    if len(block.encode("utf-8")) <= cap:
+def _clip_chars(block: str, cap: int, tool: str | None = None) -> tuple[str, int]:
+    """Keep whole lines up to *cap* characters, the withheld note included. Returns (text, lines_withheld)."""
+    if chars(block) <= cap:
         return block, 0
+    lines = block.splitlines()
+    tail = f"; {tool}" if tool else ""
+    note_room = chars(f"  … (+{len(lines)} line(s) withheld{tail})") + 1
     kept: list[str] = []
     used = 0
-    lines = block.splitlines()
     for line in lines:
-        n = len(line.encode("utf-8")) + 1
-        if used + n > cap:
+        n = chars(line) + 1
+        if used + n > cap - note_room:
             break
         kept.append(line)
         used += n
     withheld = len(lines) - len(kept)
     if not kept:  # a single oversized line: keep a prefix so the kind survives
-        kept = [lines[0].encode("utf-8")[:max(0, cap - 4)].decode("utf-8", errors="ignore") + " …"]
+        kept = [_head_chars(lines[0], cap - note_room - 2) + " …"]
         withheld = max(0, len(lines) - 1)
-    kept.append(f"  … (+{withheld} line(s) withheld)")
+    kept.append(f"  … (+{withheld} line(s) withheld{tail})")
     return "\n".join(kept), withheld
 
 
-def _clip_reminders(block: str, max_items: int) -> tuple[str, int, int]:
-    """Reminders are counted, not dumped. Returns (text, total, withheld)."""
+def _clip_reminders(block: str, max_items: int, cap: int = _CAP_REMINDERS) -> tuple[str, int, int]:
+    """Reminders are counted, not dumped: at most *max_items*, whole, inside *cap* characters.
+    Returns (text, total, withheld)."""
     lines = block.splitlines()
     items = [l for l in lines if l.startswith("  - ")]
     total = len(items)
-    if total <= max_items:
+    if total <= max_items and chars(block) <= cap:
         return block, total, 0
     sticky = sum(1 for l in items if "[sticky]" in l)
-    head = f"Reminders ({total}; {sticky} sticky; showing {max_items}):"
-    return "\n".join([head, *items[:max_items], f"  … (+{total - max_items} withheld)"]), total, total - max_items
+    shown: list[str] = []
+    used = chars(f"Reminders ({total}; {sticky} sticky; showing {total}):") \
+        + chars(f"  … (+{total} withheld; {_TOOL_FOR['reminders']})") + 2
+    for item in items[:max_items]:
+        if used + chars(item) + 1 > cap:
+            break
+        shown.append(item)
+        used += chars(item) + 1
+    head = f"Reminders ({total}; {sticky} sticky; showing {len(shown)}):"
+    tail = f"  … (+{total - len(shown)} withheld; {_TOOL_FOR['reminders']})"
+    return "\n".join([head, *shown, tail]), total, total - len(shown)
 
 
 def _counts_phrase(blocks: dict[str, list[str]], reminder_total: int) -> str:
@@ -501,10 +558,10 @@ def render_wake(
     run: HookRun | None = None,
     warning: str | None = None,
     banners: list[str] | None = None,
-    budget: int = WAKE_BUDGET_BYTES,
+    budget: int = WAKE_BUDGET_CHARS,
     full_path: Path | None = None,
 ) -> str:
-    """Render startup context inside *budget* bytes and write the full text to disk.
+    """Render startup context inside *budget* characters (UTF-16 units) and write the full text to disk.
 
     Order is the point: head line, warnings, an unclean-end block when the
     previous session left no handoff, the latest journal entry (open
@@ -545,17 +602,7 @@ def render_wake(
     # --- clipped body -------------------------------------------------------
     body: list[str] = []
     withheld_lines = 0
-
-    def take(kind: str, cap: int | None, *, first_cap: int | None = None) -> None:
-        nonlocal withheld_lines
-        for i, b in enumerate(blocks.pop(kind, [])):
-            c = first_cap if (i == 0 and first_cap is not None) else cap
-            if c is None:
-                body.append(b)
-                continue
-            text, w = _clip_bytes(b, c)
-            body.append(text)
-            withheld_lines += w
+    not_shown: list[str] = []  # sources left no room at all, named in the footer
 
     reminder_total = 0
     reminder_blocks = blocks.pop("reminders", [])
@@ -569,6 +616,42 @@ def render_wake(
     counts = _counts_phrase(blocks, reminder_total)
     blocks.pop("journal_coverage", None)
 
+    head_bits = [f"synapt wake · source={source}"]
+    if warning:
+        head_bits.append(warning)
+    elif run is not None:
+        head_bits.append(run.health())
+    if counts:
+        head_bits.append(counts)
+    head_bits.append(f"full context {full_bytes:,} B → {pointer}")
+    head = " · ".join(head_bits)
+
+    # The room the body has, once the head, the banners and the footer are paid for (each part costs a blank line).
+    footer_room = 400
+    room = budget - footer_room - sum(chars(p) + 2 for p in [head, *(banners or [])] if p)
+
+    # The latest journal entry (open steps first) and the reminders take their room before the rest.
+    journal_blocks = blocks.pop("journal", [])
+    latest = None
+    if journal_blocks:
+        latest, w = _clip_chars(journal_blocks[0], max(_MIN_ROOM, min(_CAP_JOURNAL_LATEST, room)), _TOOL_FOR["journal"])
+        withheld_lines += w
+        room -= chars(latest) + 2
+    room -= sum(chars(t) + 2 for t in reminder_texts)
+
+    def take(kind: str, cap: int | None, *, given: list[str] | None = None) -> None:
+        nonlocal withheld_lines, room
+        for b in (blocks.pop(kind, []) if given is None else given):
+            c = room - 2 if cap is None else min(cap, room - 2)
+            if c < _MIN_ROOM and chars(b) > c:
+                not_shown.append(_TOOL_FOR.get(kind, kind))
+                withheld_lines += len(b.splitlines())
+                continue
+            text, w = _clip_chars(b, c, _TOOL_FOR.get(kind))
+            body.append(text)
+            withheld_lines += w
+            room -= chars(text) + 2
+
     # A previous session that ended without a handoff changes what the reader
     # does first, so it renders before everything, including the journal it
     # would otherwise be read as continuous with.
@@ -580,7 +663,9 @@ def render_wake(
     take("compaction", _CAP_COMPACTION)
     take("branch", _CAP_BRANCH)
     take("open_pr", _CAP_OPEN_PR)
-    take("journal", _CAP_JOURNAL_OLDER, first_cap=_CAP_JOURNAL_LATEST)
+    if latest is not None:
+        body.append(latest)
+    take("journal", _CAP_JOURNAL_OLDER, given=journal_blocks[1:])
     take("channel_counts", None)
     take("channel", _CAP_CHANNEL)
     take("directives", _CAP_DIRECTIVES)
@@ -589,28 +674,19 @@ def render_wake(
     take("contradictions", _CAP_CONTRADICTIONS)
     take("other", _CAP_OTHER)
 
-    head_bits = [f"synapt wake · source={source}"]
-    if warning:
-        head_bits.append(warning)
-    elif run is not None:
-        head_bits.append(run.health())
-    if counts:
-        head_bits.append(counts)
-    head_bits.append(f"full context {full_bytes:,} B → {pointer}")
-    head = " · ".join(head_bits)
-
     parts = [head, *(banners or []), *body]
     text = "\n\n".join(p for p in parts if p)
 
     # --- final guard: the budget holds even if a new source skips the table --
-    footer_room = 200
-    encoded = text.encode("utf-8")
-    if len(encoded) > budget - footer_room:
-        cut = encoded[: budget - footer_room].decode("utf-8", errors="ignore")
+    if chars(text) > budget - footer_room:
+        cut = _head_chars(text, budget - footer_room)
         cut = cut[: cut.rfind("\n")] if "\n" in cut else cut
         text = cut + "\n  … (truncated to budget)"
         withheld_lines += 1
 
+    if not_shown:
+        names = ", ".join(dict.fromkeys(not_shown))
+        text += f"\n\n  … not shown, no room: {_head_chars(names, footer_room // 2)}"
     shown = len(text.encode("utf-8"))
     withheld_bytes = max(0, full_bytes - shown)
     if withheld_lines or withheld_bytes > 0 and shown < full_bytes:

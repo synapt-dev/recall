@@ -5580,7 +5580,9 @@ def cmd_hook(args: argparse.Namespace) -> None:
         # NOTHING. A timed-out hook's output is discarded, not truncated, and
         # no signal anywhere said so. Every O(n) job now lives in `catchup`,
         # spawned detached; this branch prints from existing state only.
-        from synapt.recall.session_start import HookRun, render_wake
+        from synapt.recall.session_start import (
+            CLIENT_HOOK_LIMIT_CHARS, WAKE_BUDGET_CHARS, HookRun, chars, client_shown, render_wake,
+        )
 
         source = str(payload.get("source") or "startup").strip().lower()
         run = HookRun("session-start", source)
@@ -5679,34 +5681,41 @@ def cmd_hook(args: argparse.Namespace) -> None:
                 reminders_to_mark=reminders,
             )
 
-        # 4. ... rendered inside the byte budget, head line first, full text
-        #    on disk with a pointer. The harness previews ~2 KB of this.
-        with run.phase("render"):
-            text = render_wake(lines, source=source, run=run,
-                               warning=warning, banners=banners)
-        sys.stdout.write(text)
-        sys.stdout.flush()
-        # Only a reminder in the text written out is shown: one the clip withheld stays for the next session.
-        try:
-            from synapt.recall.reminders import mark_written
-            mark_written(reminders, text)
-        except Exception:
-            pass
-
         # 5. Dev-loop activation prompt — deterministic hook replaces
         #    unreliable skill auto-activation (~20%). The agent reads this
         #    system reminder as its startup instruction; it does not start
-        #    a monitoring loop.
-        extra = 0
+        #    a monitoring loop. It is printed after the wake on the same
+        #    stdout, which the client measures whole, so the wake leaves it room.
+        after = ""
         try:
             prompt = _dev_loop_activation_prompt(project)
             if prompt:
-                print(f"\n{prompt}")
-                extra = len(prompt.encode("utf-8")) + 1
+                after = f"\n{prompt}\n"
         except Exception:
             pass  # Loop activation is non-critical
+        budget = min(WAKE_BUDGET_CHARS, CLIENT_HOOK_LIMIT_CHARS - chars(after))
+        if budget < WAKE_BUDGET_CHARS // 2:  # a prompt that long would starve the wake, which matters more
+            after, budget = "", WAKE_BUDGET_CHARS
 
-        run.finish(output_bytes=len(text.encode("utf-8")) + extra)
+        # 4. ... rendered inside the character budget, head line first, full
+        #    text on disk with a pointer.
+        with run.phase("render"):
+            text = render_wake(lines, source=source, run=run,
+                               warning=warning, banners=banners, budget=budget)
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        if after:
+            sys.stdout.write(after)
+            sys.stdout.flush()
+        # Only a reminder in the part the client shows is shown: one the clip withheld, or one past a preview,
+        # stays for the next session.
+        try:
+            from synapt.recall.reminders import mark_written
+            mark_written(reminders, client_shown(text + after))
+        except Exception:
+            pass
+
+        run.finish(output_bytes=len(text.encode("utf-8")) + len(after.encode("utf-8")))
 
     elif event == "session-end":
         # 1. Archive transcripts locally
