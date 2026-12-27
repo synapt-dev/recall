@@ -129,6 +129,8 @@ def fresh(tmp_path, monkeypatch, root_var=True):
 def store(tmp_path, monkeypatch):
     root, home = fresh(tmp_path, monkeypatch)
     monkeypatch.setattr(embeddings, "get_embedding_provider", lambda *a, **kw: None)
+    # The PreCompact road asks the memory gate first; on macOS it would measure the machine these rows run on.
+    monkeypatch.setenv("SYNAPT_RECALL_MEM_FAKE", "100:7168:20.0:9")
     kn = K._knowledge_path()
     assert kn == root / ".synapt" / "recall" / "knowledge.jsonl", f"the store is {kn}"
     kn.parent.mkdir(parents=True)
