@@ -6,12 +6,12 @@
     "url": "https://github.com/synapt-dev/recall",
     "source": "github"
   },
-  "version": "0.31.1",
+  "version": "0.31.2",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "synapt",
-      "version": "0.31.1",
+      "version": "0.31.2",
       "transport": {
         "type": "stdio"
       }
