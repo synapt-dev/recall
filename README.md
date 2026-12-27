@@ -390,7 +390,7 @@ Works with `RunnableWithMessageHistory`, `ConversationChain`, and any LangChain 
 
 ### CrewAI
 
-`SynaptMemory` provides long-term memory storage for CrewAI crews. Records are kept on disk and saved to recall as well. Known limit: its search does not rank by meaning yet; with CrewAI 1.15.17 every record gets the same similarity.
+`SynaptMemory` provides long-term memory storage for CrewAI crews. Records are kept on disk and saved to recall as well. Search ranks records by the embeddings CrewAI saves with them.
 
 ```bash
 pip install "synapt[crewai]"

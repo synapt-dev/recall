@@ -505,3 +505,14 @@ def test_delete_by_category_and_age_needs_both(tmp_path: Path, monkeypatch: pyte
 
     assert storage.delete(categories=["x", "y"], older_than=CUTOFF) == 1
     assert _left(path) == ["new x", "old z"]
+
+
+def test_search_ranks_record_with_embedding_above_one_saved_without(tmp_path: Path) -> None:
+    path = tmp_path / "crewai.jsonl"
+    old = MemoryRecord(content="saved before", embedding=[0.0, 1.0])
+    new = MemoryRecord(content="saved after", embedding=[0.0, 1.0])
+    _write_lines(path, [old, new], [None, [0.0, 1.0]])
+
+    results = synapt_crewai.SynaptStorage(path=path).search([0.0, 1.0])
+    assert [r.content for r, _ in results] == ["saved after", "saved before"]
+    assert results[0][1] > results[1][1]
