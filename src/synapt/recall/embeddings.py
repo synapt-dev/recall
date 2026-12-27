@@ -559,6 +559,21 @@ class OllamaEmbeddings(EmbeddingProvider):
 
 _singleton_lock = threading.Lock()
 _singleton_cache: dict[bool, tuple[bool, Optional[EmbeddingProvider]]] = {}
+# Why the last resolution per ``prefer_local`` found no provider: "absent" (no
+# sentence-transformers, no Ollama answering) or "width" (Ollama refused for its width).
+_none_because: dict[bool, str] = {}
+
+# Set on the log records that say no provider was found, so a command can keep them
+# off the terminal and say it its own way (`synapt recall search`, `synapt init`).
+NO_PROVIDER_NOTE = "synapt_no_provider_note"
+
+
+def no_provider_because(prefer_local: bool = True) -> Optional[str]:
+    """Why ``get_embedding_provider(prefer_local)`` returned None: "absent", "width", or None if it found one."""
+    cached = _singleton_cache.get(prefer_local)
+    if cached is None or cached[1] is not None:
+        return None
+    return _none_because.get(prefer_local)
 
 # How much nicer than the server a background chunk-embedding build runs, when the
 # embedding model lives in a child process. A POLICY DEFAULT, not a measurement: nice
@@ -822,7 +837,8 @@ def _resolve_provider(prefer_local: bool) -> Optional[EmbeddingProvider]:
             return ChildEmbeddings() if _use_child_embedder else LocalEmbeddings()
         log.info(
             "sentence-transformers not installed. "
-            "Install with: pip install sentence-transformers"
+            "Install with: pip install sentence-transformers",
+            extra={NO_PROVIDER_NOTE: True},
         )
 
     try:
@@ -847,14 +863,18 @@ def _resolve_provider(prefer_local: bool) -> Optional[EmbeddingProvider]:
                 "hybrid semantic search.",
                 provider.model, width, EMBEDDING_DIM, EMBEDDING_DIM,
             )
+            _none_because[prefer_local] = "width"
             return None
         return provider
     except Exception:
-        log.info("Ollama embeddings unavailable (server not running or model not pulled)")
+        log.info("Ollama embeddings unavailable (server not running or model not pulled)",
+                 extra={NO_PROVIDER_NOTE: True})
 
     log.warning(
         "No embedding provider found — search will use BM25 only (keyword matching). "
         "Install sentence-transformers for hybrid semantic search: "
-        "pip install sentence-transformers"
+        "pip install sentence-transformers",
+        extra={NO_PROVIDER_NOTE: True},
     )
+    _none_because[prefer_local] = "absent"
     return None

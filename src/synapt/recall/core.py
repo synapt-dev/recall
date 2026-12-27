@@ -1615,6 +1615,9 @@ class TranscriptIndex:
         # disabled | active | unavailable | building | not built
         self._embedding_status: str = "disabled"
         self._embedding_reason: str = ""
+        # True when the store holds vectors (of chunks or of knowledge) and no
+        # provider was found to read them: search runs on words alone.
+        self._vectors_unread: bool = False
         # (chunks embedded so far, chunks to embed) while a build runs; the
         # build thread writes it, search and stats read it.
         self._embedding_progress: tuple[int, int] = (0, 0)
@@ -1682,6 +1685,7 @@ class TranscriptIndex:
                             )
                         else:
                             self._embedding_status = "unavailable"
+                            self._vectors_unread = True
                             self._embedding_reason = (
                                 "No embedding provider found. "
                                 "Install sentence-transformers for semantic search: "
@@ -1700,6 +1704,7 @@ class TranscriptIndex:
                         # _ensure_embeddings_loaded() on first search call.
                     else:
                         self._embedding_status = "unavailable"
+                        self._vectors_unread = True
                         self._embedding_reason = (
                             "No embedding provider found. "
                             "Install sentence-transformers for semantic search: "
