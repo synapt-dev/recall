@@ -7091,7 +7091,7 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
                                help="Session id the transcript gap excludes as live "
                                     "(default: $CLAUDE_CODE_SESSION_ID; with neither, none is excluded)")
 
-    # Orient (the wake card: goal, next, carried, ruled out, constraints, from the user's own record)
+    # Orient (the wake card: goal, next, carried, decided, constraints, from the user's own record)
     orient_parser = subparsers.add_parser(
         "orient", help="Get oriented: a short wake card from your own journal and feedback memories"
     )

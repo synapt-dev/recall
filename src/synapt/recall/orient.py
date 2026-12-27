@@ -6,7 +6,7 @@ user's own feedback memories, and prints five fields a waking agent needs before
 - GOAL: the newest meaningful journal entry's focus, with its age.
 - NEXT: that entry's first next step, the command to run first.
 - CARRIED: next steps still open across recent entries.
-- RULED OUT: that entry's decisions, so a settled question is not reopened.
+- DECIDED: that entry's decisions, so a settled question is not reopened (json key `ruled_out`).
 - CONSTRAINTS: the user's feedback memories (name and description).
 
 STALE says when the journal is older than the newest session transcript, which means the
@@ -42,7 +42,7 @@ class Card:
     stale: str = ""
     missing: list[str] = field(default_factory=list)   # "<source>: <why>", one per source that did not read
     withheld: dict[str, int] = field(default_factory=dict)
-    entry_source: str = ""                               # the journal entry GOAL, NEXT and RULED OUT come from
+    entry_source: str = ""                               # the journal entry GOAL, NEXT and DECIDED come from
     newer_journal: str = ""                              # wake line naming a newer sibling worktree journal (or not checked)
     constraint_sources: list[str] = field(default_factory=list)   # one memory file per constraint, same order
 
@@ -85,7 +85,7 @@ def _name_newer_journal(card: Card, path: Path, newest: str | None) -> None:
 
 
 def _read_journal(card: Card, project: Path | None, now: float) -> float | None:
-    """Fill goal, next, ruled out and carried; return the newest entry's epoch."""
+    """Fill goal, next, decided (ruled_out) and carried; return the newest entry's epoch."""
     from synapt.recall.journal import (
         _journal_path,
         is_withheld_marker,
@@ -237,7 +237,7 @@ def _render(card: Card) -> str:
         lines.append(card.newer_journal)
     # CARRIED steps come from pending_next_steps, which keeps no entry per step: unknown until it does.
     for title, key, items, sources in (("CARRIED", "carried", card.carried, []),
-                                       ("RULED OUT", "ruled_out", card.ruled_out, card.entry_source),
+                                       ("DECIDED", "ruled_out", card.ruled_out, card.entry_source),
                                        ("CONSTRAINTS", "constraints", card.constraints, card.constraint_sources)):
         lines.append(f"{title}:" + ("" if items else " (none)"))
         lines += [f"  - {_clip(item)}{_src(sources, n)}" for n, item in enumerate(items)]
