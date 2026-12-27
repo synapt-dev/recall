@@ -22,6 +22,13 @@ All notable changes to synapt are documented here.
   store now keeps it out of git.
 
 ### Fixed
+- **A fact you had recall forget is no longer listed by the Anthropic memory tool.** A later session
+  of the memory tool still listed a forgotten fact under a file name made of its first words, and
+  opened it whole; a fact replaced by a correction, or merged into another, was listed the same way.
+  The memory tool now lists only facts that stand, and facts in question (contested); a fact
+  forgotten, retracted, superseded or contradicted, or with a state the tool does not know, is left
+  out. Nothing in the store changes: a forgotten fact is still kept as forgotten, and a name it was
+  listed under can be used for a new file.
 - **After one section of a memory file is edited, recall keeps finding your memory files.** When Claude
   edited one section of a memory file with two headings, the next start of recall could no longer index
   the memory files, and nothing in any of them was found from then on; the one sign was a line on stderr,

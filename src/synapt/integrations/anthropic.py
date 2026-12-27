@@ -66,6 +66,7 @@ log = logging.getLogger("synapt.integrations.anthropic")
 _VIRTUAL_ROOT = "/memories"
 _VIRTUAL_DIRS = ("knowledge", "sessions", "notes")
 _MAX_LISTED = 200  # records a new session lists
+_LISTED_STATUSES = ("active", "contested")  # the states a new session lists
 _OWN_TAG = "anthropic-memory"
 
 
@@ -327,9 +328,12 @@ class _RecallBridge:
                 # not before (the method existed as list_knowledge_nodes(limit=200),
                 # which RecallDB has never defined; silently swallowed by the
                 # except below, so this seeded nothing on any store, ever).
-                # Retracted records go first: cut before that, a store with 200
-                # cleared files in it lists no new one.
-                live = [n for n in db.load_knowledge_nodes() if n.get("status") != "retracted"]
+                # Only facts that stand are listed: a forgotten, replaced or
+                # retracted one is not, nor a status this code does not know.
+                # A contested fact is in question; nobody has put it down.
+                # They go first: cut before that, a store with 200 cleared
+                # files in it lists no new one.
+                live = [n for n in db.load_knowledge_nodes() if n.get("status", "active") in _LISTED_STATUSES]
                 # The last written first, so a file just created is always listed.
                 live.sort(key=lambda n: n.get("updated_at") or "", reverse=True)
                 for node in live[:_MAX_LISTED]:

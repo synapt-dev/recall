@@ -117,6 +117,28 @@ for step in steps:
         out.append(call("delete", Delete(command="delete", path=step["path"])))
     elif op == "rename_path":
         out.append(call("rename", Rename(command="rename", old_path=step["path"], new_path=step["to"])))
+    elif op in ("forget", "correct", "mark"):
+        from synapt.recall.server import recall_contradict
+        (node,) = [n for n in _stored() if step["mark"] in n.get("content", "") and n.get("status") == "active"]
+        if op == "forget":
+            out.append(recall_contradict(action="forget", old_node_id=node["id"]))
+        elif op == "correct":
+            out.append(recall_contradict(action="correct", old_node_id=node["id"], new_content=step["text"]))
+        else:
+            # No command sets these by hand; both stores get the status, as forget does.
+            from synapt.recall.core import project_index_dir
+            from synapt.recall.knowledge import _knowledge_path, update_node
+            from synapt.recall.sharding import live_store_path
+            from synapt.recall.storage import RecallDB
+            assert update_node(node["id"], {"status": step["status"]}, _knowledge_path())
+            db = RecallDB(live_store_path(project_index_dir(project.resolve())))
+            try:
+                db.upsert_knowledge_node({**db.get_knowledge_node(node["id"]), "status": step["status"]})
+            finally:
+                db.close()
+            out.append(None)
+    elif op == "status":
+        out.append(sorted(n.get("status") for n in _stored() if step["mark"] in n.get("content", "")))
     elif op == "look":
         out.append({p: tool._core._cache.get(p) for p in find(step["mark"])})
     else:
@@ -369,3 +391,79 @@ class TestStoreAnswers:
         (said,) = _session(kind, project, {"op": "clear_all", "mark": MARK})
         assert "0 note(s) removed, 1 other fact(s) kept" in said, said
         assert _texts(kind, project) == [NOTE + " fixed"]
+
+
+SHED = "the shed note: green ladder behind the shed"
+
+
+def _saved_and_listed(kind, project) -> str:
+    """Save through the memory tool; the name a later session lists it under."""
+    _session(kind, project, {"op": "create", "path": "/memories/notes/shed.md", "text": SHED})
+    (seen,) = _session(kind, project, {"op": "look", "mark": "shed"})
+    assert list(seen.values()) == [SHED], seen
+    (path,) = seen
+    return path
+
+
+def _root_and_open(kind, project, path) -> tuple:
+    """A new process: what the root lists with "shed" in it, and opening the old name."""
+    seen, opened = _session(kind, project, {"op": "look", "mark": "shed"}, {"op": "view", "path": path})
+    return seen, opened
+
+
+def _gone(kind, project, path):
+    seen, opened = _root_and_open(kind, project, path)
+    assert seen == {}, f"a fact put down is still listed: {seen}"
+    assert isinstance(opened, dict) and "does not exist" in opened["raised"], (
+        f"a fact put down opens whole: {opened}"
+    )
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+class TestFactsPutDownAreNotListed:
+    def test_forgotten_fact(self, kind, project):
+        path = _saved_and_listed(kind, project)
+        (said,) = _session(kind, project, {"op": "forget", "mark": "shed"})
+        assert said.startswith("Forgotten:"), said
+        _gone(kind, project, path)
+        assert _session(kind, project, {"op": "status", "mark": "shed"}) == [["archived"]]
+
+    def test_corrected_fact(self, kind, project):
+        path = _saved_and_listed(kind, project)
+        new = SHED.replace("green", "red")
+        (said,) = _session(kind, project, {"op": "correct", "mark": "shed", "text": new})
+        assert said.startswith("Corrected:"), said
+        seen, opened = _root_and_open(kind, project, path)
+        assert list(seen.values()) == [new], f"listed: {seen}"
+        assert isinstance(opened, dict) and "does not exist" in opened["raised"], opened
+        assert _session(kind, project, {"op": "status", "mark": "shed"}) == [["active", "contradicted"]]
+
+    def test_superseded_fact(self, kind, project):
+        path = _saved_and_listed(kind, project)
+        _session(kind, project, {"op": "mark", "mark": "shed", "status": "superseded"})
+        _gone(kind, project, path)
+
+    def test_contradicted_fact(self, kind, project):
+        path = _saved_and_listed(kind, project)
+        _session(kind, project, {"op": "mark", "mark": "shed", "status": "contradicted"})
+        _gone(kind, project, path)
+
+    def test_status_the_code_does_not_know(self, kind, project):
+        path = _saved_and_listed(kind, project)
+        _session(kind, project, {"op": "mark", "mark": "shed", "status": "someday"})
+        _gone(kind, project, path)
+
+    def test_contested_fact_is_still_listed(self, kind, project):
+        path = _saved_and_listed(kind, project)
+        _session(kind, project, {"op": "mark", "mark": "shed", "status": "contested"})
+        seen, opened = _root_and_open(kind, project, path)
+        assert seen == {path: SHED}, f"a fact in question is not listed: {seen}"
+        assert SHED in opened, opened
+
+    def test_create_on_the_name_of_a_forgotten_fact(self, kind, project):
+        path = _saved_and_listed(kind, project)
+        _session(kind, project, {"op": "forget", "mark": "shed"})
+        (said,) = _session(kind, project, {"op": "create", "path": path, "text": "a new shed note"})
+        assert said == f"File created successfully at: {path}", said
+        assert _session(kind, project, {"op": "status", "mark": "shed"}) == [["active", "archived"]]
+        assert _texts(kind, project, "shed") == sorted([SHED, "a new shed note"])
