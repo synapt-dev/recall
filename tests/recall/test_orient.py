@@ -285,6 +285,36 @@ def test_the_front_door_verb_prints_json(project, capsys, monkeypatch):
     assert 0 < out["tokens_est"] <= TOKEN_BUDGET
 
 
+_DECISIONS = ["Orders stay in SQLite", "keep one CLI entry point", "ship on Fridays"]
+
+
+def test_the_newest_entry_decisions_print_under_decided_never_ruled_out(project, capsys, monkeypatch):
+    # A decision is something chosen; "Orders stay in SQLite" under RULED OUT reads as SQLite rejected.
+    _entry(project, _now_iso(-60), focus="orders", decisions=_DECISIONS)
+    from synapt.cli import main
+
+    monkeypatch.setattr("sys.argv", ["synapt", "orient", "--project", str(project)])
+    main()
+
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    at = lines.index("DECIDED:")
+    assert [line.split("  [source:")[0] for line in lines[at + 1:at + 4]] == [f"  - {d}" for d in _DECISIONS]
+    assert "RULED OUT" not in out.upper()
+
+
+def test_the_json_still_carries_the_decisions_under_ruled_out(project, capsys, monkeypatch):
+    _entry(project, _now_iso(-60), focus="orders", decisions=_DECISIONS)
+    from synapt.cli import main
+
+    monkeypatch.setattr("sys.argv", ["synapt", "orient", "--project", str(project), "--json"])
+    main()
+
+    out = json.loads(capsys.readouterr().out)
+    assert out["ruled_out"] == _DECISIONS
+    assert "decided" not in out
+
+
 def _cross_cwd(tmp_path, monkeypatch, a_offset: float, b_offset: float) -> tuple[Path, str]:
     """Write one entry from cwd A and one from cwd B on the same recall root; wake from B."""
     a, b = tmp_path / "cwd-a", tmp_path / "cwd-b"
