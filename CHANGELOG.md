@@ -122,6 +122,17 @@ All notable changes to synapt are documented here.
   now takes out a replaced or removed section instead of marking it. A store that already has this fault
   stays stuck until the first start with this version and heals at that start, with nothing for you to do: the sections marked deleted by
   an earlier version are taken out before the memory files are indexed again.
+- **A date recall cannot read is refused, not guessed.** `after` and `before` (in `recall_search`,
+  `recall_files`, `recall_sessions`, `recall_timeline`, `synapt recall search` and `synapt recall sessions`)
+  were compared as text and never checked: `before=yesterday` kept everything and `after=yesterday` nothing,
+  `12/26/2026` was read by its month, a time with an offset was read as if it were UTC, and a turn stored at
+  `12:00:00.000Z` fell outside `after=...T12:00:00Z`. Now you write a day as `2026-12-26` or a time as
+  `2026-12-26T14:00:00Z` (an offset such as `-06:00`, a fraction of a second or a space for the T is fine; no zone
+  means UTC). Anything else, also `yesterday`, `today` or `2026-02-30`, gets one line saying it is not a date recall
+  can read and that nothing was searched, and the commands exit non-zero. `after` counts from that day on, the day
+  itself included; `before` up to that day, the day itself not included; days are UTC. A blank value is left out, so a
+  question that says "last week" still sets the dates when `after=""` is passed. The dashboard refuses a `since` it
+  cannot read instead of showing every message since 1970.
 - **Confirming a queued contradiction no longer closes it with the approved words written
   nowhere.** consolidate queues a contradiction against a fact it has written to
   `knowledge.jsonl`, and copies that file into the index only at its end. A confirm before

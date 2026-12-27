@@ -2435,6 +2435,17 @@ def cmd_why(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _read_date_bounds(args: argparse.Namespace) -> None:
+    """Read --after/--before before anything is searched; an unreadable date exits 2."""
+    from synapt.recall.date_bound import DateBoundError, read_bounds
+
+    try:
+        args.after, args.before = read_bounds(args.after, args.before)
+    except DateBoundError as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(2)
+
+
 def cmd_search(args: argparse.Namespace) -> None:
     """Search the transcript index."""
     import time
@@ -2443,6 +2454,7 @@ def cmd_search(args: argparse.Namespace) -> None:
 
     profile = getattr(args, "profile", False)
 
+    _read_date_bounds(args)
     index_dir = _resolve_index_dir(args)
     if (
         not (index_dir / "recall.db").exists()
@@ -3347,6 +3359,7 @@ def cmd_sessions(args: argparse.Namespace) -> None:
     """List recent sessions with date, turn count, and first message."""
     from synapt.recall.sharding import is_sharded
 
+    _read_date_bounds(args)
     index_dir = _resolve_index_dir(args)
     if (
         not (index_dir / "recall.db").exists()
@@ -7109,8 +7122,8 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     search_parser.add_argument("--max-chunks", type=int, default=5, help="Max chunks to return")
     search_parser.add_argument("--max-tokens", type=int, default=None, help="Token budget (default: from config, or 500)")
     search_parser.add_argument("--max-sessions", type=int, default=None, help="Progressive: only search N recent sessions")
-    search_parser.add_argument("--after", default=None, help="Only results after this date (ISO 8601, e.g. 2026-02-28)")
-    search_parser.add_argument("--before", default=None, help="Only results before this date (ISO 8601, e.g. 2026-03-01)")
+    search_parser.add_argument("--after", default=None, help="From this day on, the day itself included (2026-12-26 or 2026-12-26T14:00:00Z). Days are UTC.")
+    search_parser.add_argument("--before", default=None, help="Up to this day, the day itself not included (2026-12-26 or 2026-12-26T14:00:00Z). Days are UTC.")
     search_parser.add_argument("--profile", action="store_true", help="Show per-phase timing breakdown")
     search_parser.add_argument(
         "--no-detect-contradictions", action="store_true",
@@ -7212,8 +7225,8 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     sessions_parser = subparsers.add_parser("sessions", help="List recent sessions with summaries")
     sessions_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
     sessions_parser.add_argument("--max-sessions", type=int, default=20, help="Max sessions to list (default: 20)")
-    sessions_parser.add_argument("--after", default=None, help="Only sessions after this date (ISO 8601)")
-    sessions_parser.add_argument("--before", default=None, help="Only sessions before this date (ISO 8601)")
+    sessions_parser.add_argument("--after", default=None, help="From this day on, the day itself included (2026-12-26 or 2026-12-26T14:00:00Z). Days are UTC.")
+    sessions_parser.add_argument("--before", default=None, help="Up to this day, the day itself not included (2026-12-26 or 2026-12-26T14:00:00Z). Days are UTC.")
 
     # Resume (session tail — pick up after an unclean stop)
     resume_parser = subparsers.add_parser(

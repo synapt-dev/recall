@@ -45,6 +45,7 @@ from typing import Any
 
 import synapt.recall as _synapt_pkg
 from synapt.recall.config import load_config
+from synapt.recall.date_bound import DateBoundError, read_bounds, with_zone
 from synapt.recall.usage import (
     UsageEvent,
     current_session_ref,
@@ -1333,11 +1334,13 @@ def recall_search(
         max_chunks: Maximum number of result chunks to return.
         max_tokens: Approximate token budget for the response.
         max_sessions: If set, only search the N most recent sessions.
-        after: Only include results from after this date (ISO 8601, e.g. "2026-02-28"). Chunks are bounded by their own
-            time; saved knowledge by its validity window and by the dates of the sessions it came from (a node whose newest
+        after: A day (2026-12-26) or a time (2026-12-26T14:00:00Z, or with an offset such as -06:00).
+            after: from this day on, the day itself included.
+            Anything else is refused and nothing is searched. Chunks are bounded by their own time; saved
+            knowledge by its validity window and by the dates of the sessions it came from (a node whose newest
             session is before this date is left out). A node with no date information is kept.
-        before: Only include results from before this date (ISO 8601, e.g. "2026-03-01"). Same reading: a node whose
-            oldest session is at or after this date is left out.
+        before: up to this day, the day itself not included. Days are UTC. Read as after is. A node whose oldest session
+            is at or after this date is left out.
         half_life: Days for recency decay to reach ~50%. 0 disables decay.
                    Default 60: a session from 2 months ago scores ~50% of today's,
                    making work from past quarters still discoverable.
@@ -1366,6 +1369,10 @@ def recall_search(
                                detection, so the search queues no pending
                                contradictions. For background searches.
     """
+    try:
+        after, before = read_bounds(after, before)
+    except DateBoundError as exc:
+        return str(exc)
     index_dir = project_index_dir()
     freshness_line = _query_freshness_line(index_dir)
     # min_score takes precedence over threshold_ratio when explicitly set
@@ -1387,8 +1394,8 @@ def recall_search(
             SourceSearchRequest(
                 query=query,
                 limit=effective_max_chunks,
-                after=after,
-                before=before,
+                after=with_zone(after),
+                before=with_zone(before),
                 include_historical=include_historical,
             )
         )
@@ -1814,9 +1821,15 @@ def recall_files(
         pattern: File path or partial path to search for.
         max_chunks: Maximum number of result chunks to return.
         max_tokens: Approximate token budget for the response.
-        after: Only include results from after this date (ISO 8601).
-        before: Only include results from before this date (ISO 8601).
+        after: A day (2026-12-26) or a time (2026-12-26T14:00:00Z).
+            after: from this day on, the day itself included. before: up to this day, the day itself not
+            included. Days are UTC.
+        before: Same reading as after; anything else is refused and nothing is searched.
     """
+    try:
+        after, before = read_bounds(after, before)
+    except DateBoundError as exc:
+        return str(exc)
     max_tokens = _cap_tokens(max_tokens)
     index = _get_index()
     if index is None:
@@ -2080,9 +2093,17 @@ def recall_sessions(
 
     Args:
         max_sessions: Maximum number of sessions to list.
-        after: Only sessions with activity after this date (ISO 8601).
-        before: Only sessions with activity before this date (ISO 8601).
+        after: A day (2026-12-26) or a time (2026-12-26T14:00:00Z).
+            after: from this day on, the day itself included. before: up to this day, the day itself not
+            included. Days are UTC.
+            A session is kept when its newest turn is not before the after bound and its oldest is before the before
+            bound.
+        before: Same reading as after; anything else is refused and nothing is searched.
     """
+    try:
+        after, before = read_bounds(after, before)
+    except DateBoundError as exc:
+        return str(exc)
     from synapt.recall.resume import load_resume_index
     from synapt.recall.sharding import is_sharded
 
@@ -5495,11 +5516,18 @@ def recall_timeline(
 
     Args:
         query: Optional text query to filter arcs via FTS.
-        after: Only arcs ending after this date (ISO 8601).
-        before: Only arcs starting before this date (ISO 8601).
+        after: A day (2026-12-26) or a time (2026-12-26T14:00:00Z).
+            after: from this day on, the day itself included. before: up to this day, the day itself not
+            included. Days are UTC.
+            An arc is kept when it ends on or after the after bound and starts before the before bound.
+        before: Same reading as after; anything else is refused and nothing is searched.
         branch: Filter to arcs on a specific branch.
         max_results: Maximum number of arcs to return (default 10).
     """
+    try:
+        after, before = read_bounds(after, before)
+    except DateBoundError as exc:
+        return str(exc)
     index = _get_index()
     if index is None:
         return "No index found. Run `recall_build` first."
