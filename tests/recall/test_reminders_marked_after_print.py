@@ -188,7 +188,7 @@ def startup(monkeypatch, out, **form):
 @pytest.mark.parametrize("first", ["see (id: w0000001) first", "Added reminder: withheld words (id: w0000001)"])
 def test_a_withheld_reminder_whose_id_another_one_quotes_stays(project, monkeypatch, first):
     """Nine wait and the clip lets eight through; the first one names the id of the ninth."""
-    put(project, ("a0000001", first, False, 0), *((f"s{i:07d}", f"sticky {i}", True, 0) for i in range(7)),
+    put(project, ("a0000001", first, False, 0), *ONCE[:7],
         ("w0000001", "withheld words", False, 0))
     out = io.StringIO()
     session_start(monkeypatch, out)
@@ -215,10 +215,12 @@ def test_a_reminder_of_two_lines_is_taken_out_after_a_good_print(project, monkey
 
 
 STICKY = [(f"s{i:07d}", f"sticky {i}", True, 0) for i in range(8)]
+# The clip gives one-time reminders their places before sticky ones: one is left out only behind eight one-time ones.
+ONCE = [(f"o{i:07d}", f"once {i}", False, 0) for i in range(8)]
 
 
 def test_a_withheld_reminder_whose_whole_line_another_one_quotes_stays(project, monkeypatch):
-    put(project, ("a0000001", "copied:  - withheld words (id: w0000001)", False, 0), *STICKY[:7],
+    put(project, ("a0000001", "copied:  - withheld words (id: w0000001)", False, 0), *ONCE[:7],
         ("w0000001", "withheld words", False, 0))
     session_start(monkeypatch, io.StringIO())
     assert "a0000001" not in held(project)
@@ -234,22 +236,22 @@ def test_a_withheld_reminder_the_journal_quotes_stays(project, monkeypatch, form
     from synapt.recall.journal import JournalEntry, append_entry
 
     append_entry(JournalEntry(timestamp=STAMP, session_id="j1", focus="deploy day", next_steps=[quote]))
-    put(project, *STICKY, ("w0000001", "withheld words", False, 0))
+    put(project, *ONCE, ("w0000001", "withheld words", False, 0))
     out = io.StringIO()
     session_start(monkeypatch, out) if form == "session-start" else startup(monkeypatch, out, compact=True)
     assert "withheld words (id: w0000001)" in out.getvalue()  # the quote did reach the text
-    assert held(project) == {**{i: 1 for i, *_ in STICKY}, "w0000001": 0}
+    assert held(project) == {"w0000001": 0}
 
 
 @pytest.mark.parametrize("long", ["first line\nsecond line", "first line\n- second line", "\nsecond line"],
                          ids=["two lines", "a list", "a line end first"])
-def test_one_the_clip_shortened_stays_and_those_after_it_are_taken_out(project, monkeypatch, long):
-    """Over eight, the clip prints only the lines that open an item: that reminder was not shown whole."""
+def test_one_of_several_lines_the_clip_kept_whole_is_taken_out_and_those_after_it(project, monkeypatch, long):
+    """Over eight, the clip prints a reminder of several lines whole when it fits, every line of it."""
     put(project, ("m0000001", long, False, 0), ("a0000001", "whole words", False, 0), *STICKY)
     out = io.StringIO()
     session_start(monkeypatch, out)
-    assert "whole words (id: a0000001)" in out.getvalue() and "(id: m0000001)" not in out.getvalue()
-    assert "a0000001" not in held(project) and held(project)["m0000001"] == 0
+    assert "whole words (id: a0000001)" in out.getvalue() and "second line (id: m0000001)" in out.getvalue()
+    assert "a0000001" not in held(project) and "m0000001" not in held(project)
 
 
 @pytest.mark.parametrize("show", [pending, session_start], ids=["pending", "session-start"])

@@ -80,6 +80,8 @@ _CAP_REMINDER_ITEMS = 8
 _CAP_REMINDERS = 1_200
 # A reminder that does not fit whole is printed as its beginning, this long with the tail, so eight fit.
 _REMINDER_BEGINNING = 100
+# The last line of a reminder as reminders.format_for_session_start prints it.
+_ENDS_WITH_ID = re.compile(r"\(id: [^()\s]+\)$")
 _CAP_CONTRADICTIONS = 600
 _CAP_OTHER = 400
 
@@ -516,28 +518,38 @@ def _clip_chars(block: str, cap: int, tool: str | None = None) -> tuple[str, int
 def _clip_reminders(block: str, max_items: int, cap: int = _CAP_REMINDERS) -> tuple[str, int, int]:
     """Reminders are counted, not dumped: at most *max_items* inside *cap* characters, each whole or as its beginning.
     Returns (text, total, withheld)."""
-    lines = block.splitlines()
-    items = [l for l in lines if l.startswith("  - ")]
+    # One reminder is its "  - " line and the lines of its text after it, up to the one that ends with its id.
+    items: list[list[str]] = []
+    for line in block.splitlines()[1:]:
+        if line.startswith("  - ") and (not items or _ENDS_WITH_ID.search(items[-1][-1])):
+            items.append([line])
+        elif items:
+            items[-1].append(line)
     total = len(items)
     if total <= max_items and chars(block) <= cap:
         return block, total, 0
-    sticky = sum(1 for l in items if "[sticky]" in l)
+    sticky = sum(1 for item in items if item[0].startswith("  - [sticky] "))
     shown: dict[int, str] = {}  # by place in the list, printed in its order
     used = chars(f"Reminders ({total}; {sticky} sticky; showing {total}):") \
-        + chars(f"  … (+{total} withheld; {_TOOL_FOR['reminders']})") + 2
+        + chars(f"  … (+{total} withheld, {total} cut; {_TOOL_FOR['reminders']})") + 2
     # Those that fit whole take their places first, so long ones that never fit (and so are never taken out)
-    # cannot hold every place for good. The places left go to the beginnings of the others, in order.
+    # cannot hold every place for good; one-time ones before sticky ones, as one shown goes and a sticky one passed
+    # over comes back at the next start. The places left go to the beginnings of the others, in order: a reminder
+    # of several lines printed by its first line is cut too, and says so.
+    for k in sorted(range(total), key=lambda k: items[k][0].startswith("  - [sticky] ")):
+        whole = "\n".join(items[k])
+        if len(shown) < max_items and used + chars(whole) + 1 <= cap:
+            shown[k] = whole
+            used += chars(whole) + 1
+    cut = 0
     for k, item in enumerate(items):
-        if len(shown) < max_items and used + chars(item) + 1 <= cap:
-            shown[k] = item
-            used += chars(item) + 1
-    for k, item in enumerate(items):
-        begun = _head_chars(item, _REMINDER_BEGINNING - chars(BEGUN_TAIL)) + BEGUN_TAIL
+        begun = _head_chars(item[0], _REMINDER_BEGINNING - chars(BEGUN_TAIL)) + BEGUN_TAIL
         if k not in shown and len(shown) < max_items and used + chars(begun) + 1 <= cap:
             shown[k] = begun
             used += chars(begun) + 1
+            cut += 1
     head = f"Reminders ({total}; {sticky} sticky; showing {len(shown)}):"
-    tail = f"  … (+{total - len(shown)} withheld; {_TOOL_FOR['reminders']})"
+    tail = f"  … (+{total - len(shown)} withheld, {cut} cut; {_TOOL_FOR['reminders']})"
     return "\n".join([head, *(shown[k] for k in sorted(shown)), tail]), total, total - len(shown)
 
 

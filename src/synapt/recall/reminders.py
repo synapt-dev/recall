@@ -257,7 +257,7 @@ def mark_shown(reminder_ids: list[str] | None = None, path: Path | None = None) 
 
 
 # What ends a reminder the session start's clip printed as its beginning only: never shown whole, so never taken out.
-BEGUN_TAIL = " … (recall_remind list)"
+BEGUN_TAIL = " … (cut; recall_remind list)"
 
 # The heading of the printed list, on one line: as format_for_session_start writes it, and as the clip does.
 _HEADING = re.compile(r"(?:^| \| )Reminders(?: \((\d+); \d+ sticky; showing (\d+)\))?:")
@@ -277,9 +277,6 @@ def mark_written(pending: list[Reminder], written: str, path: Path | None = None
     """
     shown = _on_one_line(written)
 
-    def ends_part(at: int) -> bool:
-        return at == len(shown) or shown.startswith(" | ", at)
-
     for heading in reversed(list(_HEADING.finditer(shown))):  # the list comes after what may quote one
         ids, at = [], heading.end()
         # Only the clip leaves reminders out, as many as its heading says, and its withheld note then ends the list.
@@ -288,16 +285,14 @@ def mark_written(pending: list[Reminder], written: str, path: Path | None = None
         for r in pending:
             raw = "  " + _line(r)
             whole = " | " + _on_one_line(raw)
-            # Of a reminder of several lines the clip keeps only those that open an item: printed, but not whole.
-            short = " | " + _on_one_line("\n".join(part for part in raw.splitlines() if part.startswith("  - ")))
-            # One that did not fit is printed as its beginning and BEGUN_TAIL: printed, but not whole.
+            # One that did not fit, or of several lines, is printed as the beginning of its first line and
+            # BEGUN_TAIL: printed, but not whole.
+            first = _on_one_line(raw.splitlines()[0])
             cut = shown.find(BEGUN_TAIL, at)
             if shown.startswith(whole, at):
                 ids.append(r.id)
                 at += len(whole)
-            elif shown.startswith(short, at) and ends_part(at + len(short)):  # not the start of another's line
-                at += len(short)
-            elif shown.startswith(" | ", at) and cut > at and short[3:].startswith(shown[at + 3:cut]):
+            elif shown.startswith(" | ", at) and cut > at and first.startswith(shown[at + 3:cut]):
                 at = cut + len(BEGUN_TAIL)
             elif left_out > 0:  # the clip left it out: the next one may stand here
                 left_out -= 1

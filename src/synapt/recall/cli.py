@@ -5429,12 +5429,13 @@ def cmd_startup(args: argparse.Namespace) -> None:
         print(json.dumps({"context": written}, indent=2), flush=True)
     elif getattr(args, "compact", False):
         # The compact form is embedded directly into a runtime prompt. Give it
-        # the same source-aware byte budget as SessionStart before flattening;
+        # a source-aware budget before flattening: its own 24,000, as its
+        # runtime never had the limit a Claude Code hook has;
         # flattening an unbounded context merely turns the overflow into one
         # enormous logical line and can bury the current assignment.
         from synapt.recall.session_start import render_wake, WAKE_BUDGET_BYTES
 
-        rendered = render_wake(context_lines, source="startup")
+        rendered = render_wake(context_lines, source="startup", budget=WAKE_BUDGET_BYTES)
         parts = [line.strip() for line in rendered.splitlines() if line.strip()]
         compact = " | ".join(parts)
         # ``render_wake`` budgets its newline-delimited bytes. Replacing every

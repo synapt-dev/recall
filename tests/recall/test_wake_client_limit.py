@@ -236,7 +236,7 @@ def begun(out, i):
     """The long reminder *i* is printed as its beginning, an ellipsis and the tool, not whole."""
     lines = [l for l in out.splitlines() if f"LONG-{i} lll" in l]
     assert len(lines) == 1, lines
-    assert lines[0].endswith("… (recall_remind list)") and "(id: L" not in lines[0] and len(lines[0]) <= 120
+    assert lines[0].endswith("… (cut; recall_remind list)") and "(id: L" not in lines[0] and len(lines[0]) <= 120
     return True
 
 
@@ -322,5 +322,98 @@ def test_startup_compact_prints_the_beginning_and_takes_out_the_short_ones(proje
     out = capsys.readouterr().out
     assert len(out.splitlines()) == 1
     assert "(id: s0000001)" in out and "(id: s0000002)" in out
-    assert "LONG-0 lll" in out and "… (recall_remind list)" in out and "(id: L0000000)" not in out
+    assert "LONG-0 lll" in out and "… (cut; recall_remind list)" in out and "(id: L0000000)" not in out
     assert held(project) == {"L0000000": 0}
+
+
+# A second reader's cases, each over three starts, with what is left in the file after each.
+def three_starts(project, monkeypatch):
+    got = []
+    for _ in range(3):
+        out = session_start(monkeypatch)
+        got.append((out, held(project)))
+    return got
+
+
+def cut_line(out, word):
+    """The one line that holds *word*, printed as its beginning and the cut tail, not whole."""
+    lines = [l for l in out.splitlines() if word in l]
+    assert len(lines) == 1, lines
+    assert lines[0].endswith("… (cut; recall_remind list)") and "(id: " not in lines[0] and len(lines[0]) <= 120
+    return lines[0]
+
+
+def test_case_a_a_long_one_time_reminder_then_two_short_ones(project, monkeypatch):
+    put(project, ("a0000001", "ONCE-A " + "a" * 1_593, False, 0), short(1), short(2))
+    (first, after1), (second, after2), (third, after3) = three_starts(project, monkeypatch)
+    assert "(id: s0000001)" in first and "(id: s0000002)" in first
+    for out in (first, second, third):
+        cut_line(out, "ONCE-A aaa")
+    assert "SHORT-" not in second and "SHORT-" not in third
+    assert after1 == after2 == after3 == {"a0000001": 0}
+
+
+def test_case_b_two_sticky_notes_then_a_short_one_time_one(project, monkeypatch):
+    put(project, ("k0000001", "STICKY-1 " + "k" * 721, True, 0), ("k0000002", "STICKY-2 " + "k" * 721, True, 0),
+        short(1))
+    (first, after1), (second, after2), (third, after3) = three_starts(project, monkeypatch)
+    assert "(id: s0000001)" in first  # the short one comes, whole, at the first start
+    for out in (first, second, third):
+        assert "(id: k0000001)" in out  # the first sticky whole
+        cut_line(out, "STICKY-2 kkk")  # the second shown as its beginning, never left without a word
+        assert "Reminders (" in out and "1 cut; recall_remind list)" in out
+    assert "SHORT-" not in second and "SHORT-" not in third
+    assert after1 == {"k0000001": 1, "k0000002": 0}
+    assert after2 == {"k0000001": 2, "k0000002": 0} and after3 == {"k0000001": 3, "k0000002": 0}
+
+
+def test_case_d_a_one_time_reminder_of_ten_lines_counts_as_cut(project, monkeypatch):
+    text = "\n".join(f"D-LINE-{i} " + "d" * 141 for i in range(10))
+    assert 1_490 <= len(text) <= 1_510
+    put(project, ("d0000001", text, False, 0))
+    got = three_starts(project, monkeypatch)
+    for out, after in got:
+        cut_line(out, "D-LINE-0 ddd")
+        assert "D-LINE-1 " not in out  # the rest is not printed as if it were the whole
+        assert "(+0 withheld, 1 cut; recall_remind list)" in out
+        assert after == {"d0000001": 0}
+
+
+def test_a_reminder_of_several_lines_that_fits_is_shown_whole_and_goes(project, monkeypatch):
+    put(project, long(0), ("m0000001", "MULTI first\n  - a line of its own list\nthird line", False, 0), short(1))
+    first = session_start(monkeypatch)
+    assert "MULTI first\n  - a line of its own list\nthird line (id: m0000001)" in first
+    assert "Reminders (3; 0 sticky; showing 3):" in first  # its own list is not counted as reminders
+    assert held(project) == {"L0000000": 0}
+
+
+def test_a_reminder_of_several_lines_too_long_is_cut_on_its_first_line(project, monkeypatch):
+    put(project, ("h0000001", "HEAD-H1\n" + "t" * 1_500, False, 0), short(1))
+    first = session_start(monkeypatch)
+    assert cut_line(first, "HEAD-H1").endswith("- HEAD-H1 … (cut; recall_remind list)")
+    assert "ttt" not in first
+    assert held(project) == {"h0000001": 0}
+
+
+def test_one_time_reminders_take_their_room_before_sticky_ones(project, monkeypatch):
+    """A one-time one shown goes; a sticky one passed over now is there at the next start."""
+    put(project, ("k0000001", "STICKY-1 " + "k" * 721, True, 0), ("o0000001", "ONCE-O " + "o" * 723, False, 0),
+        short(1))
+    first = session_start(monkeypatch)
+    assert "(id: o0000001)" in first and "(id: s0000001)" in first
+    cut_line(first, "STICKY-1 kkk")
+    assert held(project) == {"k0000001": 0}
+    second = session_start(monkeypatch)
+    assert "(id: k0000001)" in second and "ONCE-O" not in second
+    assert held(project) == {"k0000001": 1}
+
+
+def test_startup_compact_keeps_the_budget_it_had(project, monkeypatch, capsys):
+    """Its runtime embeds it in a prompt and never had the client's limit, so it keeps its 24,000."""
+    lines = every_source_full()
+    monkeypatch.setattr(cli, "generate_startup_context", lambda *a, **k: list(lines))
+    monkeypatch.setattr("synapt.recall.journal.compact_journal", lambda *a, **k: 0)
+    cli.cmd_startup(argparse.Namespace(json=False, compact=True))
+    out = capsys.readouterr().out
+    assert 10_000 < len(out.encode("utf-8")) <= 24_000
+    assert "not shown, no room:" not in out and "OPEN-STEP-000" in out
