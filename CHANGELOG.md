@@ -5,6 +5,33 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Changed
+- **After a compaction the session start shows what was said just before it.** The start used to do
+  nothing after a compaction, so the agent woke with the client's summary alone and the person's last
+  words, often the order being worked on, were out of its view. It now reads the client's own chat file
+  from its end, past the compactions before (the person's words from before them have been through
+  two summaries; an older summary or block is not the person's words), under a first line that says whose
+  words these are, names the chat file, and says they are a record of what was said and not a new order
+  ("word for word" only when no message of the person shown is cut or had a secret removed). A short
+  message of the person, under 80 characters, comes with the agent's last sentence before it, marked as
+  the agent's, so that "yes, the second one" keeps its question. It is chosen by what the client loses: on
+  Claude Code the person's own words first, newest first, each with its time (when they do not all fit,
+  the chat's first message, which says what the work was for, comes right after the newest), then the
+  agent's answers
+  without the very last one, which the client keeps; on Codex, which keeps the person's words itself, only
+  the agent's answers. A long message is cut with a mark naming the chat file. It stays inside the
+  client's limit (10,000 characters for Claude Code, 3,000 for Codex), and the last lines say how many of
+  the person's messages and the agent's answers are left out, and where the chat file is. Secrets are
+  masked as in the transcript copies; nothing new is saved. The policy `off` silences it. Each such
+  start leaves one row in the run log: when, the chat id, the client, how many of the person's words and
+  of the agent's answers went in and were left out, and the characters; or the reason there was nothing
+  (`off` among them), or that it failed. Never the chat's text. The hook and
+  both plugins now run on `compact`; an install made before says so in one line at the start until
+  `synapt recall setup --install-hooks` is run again.
+- **The hook before a compaction works from where the session started.** It took its project from the
+  folder the shell was in, so after a `cd` into a subfolder it rebuilt nothing and left no trace. It now
+  takes `CLAUDE_PROJECT_DIR`, else the folder the client names, leaves a row even when there is nothing to
+  rebuild, and prints its progress on stderr: Claude Code hands this hook's stdout to its summarizer as
+  instructions.
 - **The session start fits what Claude Code puts before the model.** Claude Code takes up to 10,000
   characters of a hook's output whole; over that it saves the output to a file, shows the model the first
   2,000 characters and does not ask it to read the rest. The wake allowed itself 24,000 bytes, so a long

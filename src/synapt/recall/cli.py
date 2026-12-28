@@ -75,6 +75,7 @@ from synapt.recall.core import (
     project_data_dir,
     project_index_dir,
     working_folder,
+    _WorkingFolder,
     project_archive_dir,
     separator_slug,
     project_transcript_dir,
@@ -4776,7 +4777,7 @@ _GLOBAL_HOOKS: dict[str, dict[str, str | int]] = {
     "SessionStart": {
         "command": "synapt recall hook session-start",
         "timeout": 60,
-        "matcher": "startup|resume|clear|fork",
+        "matcher": "startup|resume|clear|compact|fork",
     },
     "SessionEnd": {"command": "synapt recall checkpoint --event-json -", "timeout": 3},
     "PreCompact": {"command": "synapt recall hook precompact", "timeout": 300},
@@ -5630,6 +5631,31 @@ def _session_start_continuity_allowed(source: str) -> bool:
     return True
 
 
+def _compact_matcher_notice() -> str | None:
+    """One line when the installed SessionStart hook does not run after a compaction, else None.
+
+    Installs made before the start after a compaction showed anything carry a matcher without
+    ``compact``. Re-running setup moves the command to the new matcher; a hook never edits the
+    user's settings itself, so it only says so. Read only, and silent on anything it cannot read.
+    """
+    try:
+        settings = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        groups = settings.get("hooks", {}).get("SessionStart", [])
+        ours = [
+            str(group.get("matcher") or "")
+            for group in groups if isinstance(group, dict)
+            for hook in group.get("hooks", []) or []
+            if isinstance(hook, dict) and hook.get("command") == _GLOBAL_HOOKS["SessionStart"]["command"]
+        ]
+    except Exception:
+        return None
+    # An empty matcher runs on every source, compact included.
+    if not ours or any(m == "" or "compact" in m.split("|") for m in ours):
+        return None
+    return ("INFO: after a compaction the session start does not run, so what was said just before it "
+            "is not shown; to fix: synapt recall setup --install-hooks")
+
+
 def _spawn_session_start_catchup(project: Path) -> bool:
     """Start the one detached maintenance worker, if transcripts exist."""
     import subprocess
@@ -5668,9 +5694,7 @@ def cmd_hook(args: argparse.Namespace) -> None:
     if event == "session-start":
         source = str(payload.get("source") or "startup").strip().lower()
         if source == "compact":
-            # The runtime already carried the live context across compaction.
-            # Do not resolve recall state, render a wake, log a run, or start
-            # deferred resume maintenance for this SessionStart.
+            _compact_start_hook(payload)
             return
 
     include_continuity = True
@@ -5760,6 +5784,11 @@ def cmd_hook(args: argparse.Namespace) -> None:
             except Exception:
                 pass
 
+        with run.phase("compact_matcher_notice"):
+            notice = _compact_matcher_notice()
+            if notice:
+                banners.append(notice)
+
         with run.phase("earlier_store_notice"):
             try:
                 from synapt.recall.core import _import_leftovers, _is_initialized_store
@@ -5844,98 +5873,12 @@ def cmd_hook(args: argparse.Namespace) -> None:
             pass  # Channel is non-critical
 
     elif event == "precompact":
-        # Rebuild with sync
-        project = working_folder()
-        # The run record: one `started` row and one `completed` (or `failed`) row in hook-runs.jsonl, carrying
-        # what the memory gate said, the phase timings and the process peak RSS. Before this a precompact that
-        # PASSED the gate left no trace at all (only a refusal wrote a row, to build-deferrals.jsonl), so "did the
-        # gate run on that hook, and how large did it get" could not be answered. It changes nothing the hook does
-        # or prints: a previous run that never finished is recorded on the new row, not printed.
-        from synapt.recall.session_start import HookRun
-        run = None
-        _previous_unfinished = None
-        gate_fields: dict = {}
-        try:
-            if project_transcript_dirs(project):
-                # The record sits in the PROJECT's store, beside build-deferrals.jsonl and the index, so the
-                # three evidence files of one run stay together. HookRun's default path is the ambient one
-                # (SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT first), which can name a different store than the
-                # project this hook runs in. A run with nothing to rebuild leaves no row, as before.
-                run = HookRun("precompact", "hook", log_path=project_data_dir(project) / "hook-runs.jsonl")
-                _previous_unfinished = run.begin()
-                precompact_index_dir = project_index_dir(project)
-                # recall#1123 hardening: same invariant assertion as cmd_build --
-                # index_dir is derived FROM project here, so a live refusal would
-                # mean a future change gave this branch its own ambient index
-                # resolution.
-                _refuse_if_index_disagrees_with_source(args, precompact_index_dir, project)
-                _configure_codex_cwd_cache(precompact_index_dir)
-                # The rebuild is the memory consumer here (measured at 1.58 GB in 2.5
-                # minutes, which took free+inactive to 3.63 GB and held off another
-                # build), so it is gated on host memory and limited to one host-wide,
-                # the same way cmd_catchup gates its tail. The journal write below is
-                # deliberately OUTSIDE both gates: crash-recovery state is why this
-                # hook exists, so it must survive a refusal.
-                with run.phase("gate"):
-                    verdict, numbers = _host_memory_verdict()
-                gate_fields["gate_verdict"], gate_fields["gate_numbers"] = verdict, numbers
-                if verdict == "refuse":
-                    # The origin travels on the REFUSE line, and only there: a deferred user needs
-                    # to know WHERE to change the number, and a pass has nothing to change. It is
-                    # the NOTE when there is one, because a REJECTED setting returns source
-                    # "default", so printing the source alone would tell the reader the least at
-                    # exactly the moment they need the most.
-                    _floor, _source, _note = _resolve_build_min_free_gb()
-                    print(f"[precompact] rebuild skipped: memory gate REFUSE ({numbers}; "
-                          f"{_note or f'floor from {_source}'})",
-                          file=sys.stderr)
-                    from synapt.recall.build_deferrals import record_deferral
-                    record_deferral(project_data_dir(project), "precompact", numbers)
-                else:
-                    if verdict == "cannot_measure":
-                        print(f"[precompact] memory gate could not measure ({numbers}); "
-                              "rebuilding, because an unreadable instrument is not a "
-                              "memory verdict", file=sys.stderr)
-                    with run.phase("lock"):
-                        host_fd = _acquire_build_lock(
-                            _host_synapt_dir(), timeout=0, name=_HOST_BUILD_LOCK
-                        )
-                    if host_fd is None:
-                        print(f"[precompact] rebuild skipped: {_HOST_BUILD_LOCK} is held "
-                              f"({_build_lock_busy_message(_host_synapt_dir(), name=_HOST_BUILD_LOCK)})",
-                              file=sys.stderr)
-                    else:
-                        try:
-                            with run.phase("build"):
-                                final_index = _archive_and_build(
-                                    project, use_embeddings=False, incremental=True,
-                                    copy_budget=(budget := CopyBudget()),
-                                )
-                                if final_index:
-                                    stats = final_index.stats()
-                                    print(f"synapt: rebuilt index ({stats['chunk_count']} chunks)",
-                                          file=sys.stderr)
-                                _say_what_waits(budget)
-                                _sync_after_rebuild(project)
-                        finally:
-                            _release_build_lock(host_fd)
-                # Write an interim journal entry so mid-session state is captured
-                # even when SessionEnd never fires (crash, kill, etc.).
-                with run.phase("journal"):
-                    _precompact_journal_write(project)
-
-            # Heartbeat to keep presence alive
-            try:
-                from synapt.recall.channel import channel_heartbeat
-                channel_heartbeat()
-            except Exception:
-                pass  # Channel is non-critical
-        except BaseException as exc:
-            if run is not None:
-                run.fail(exc, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
-            raise
-        if run is not None:
-            run.finish(output_bytes=0, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
+        # The project is where the session started (CLAUDE_PROJECT_DIR), else the payload's folder; the
+        # process folder follows a `cd`, and from a subfolder the hook used to rebuild nothing and leave no row.
+        # Everything it prints goes to stderr: the client hands PreCompact stdout to its summarizer as
+        # instructions.
+        with contextlib.redirect_stdout(sys.stderr):
+            _precompact_hook(args, payload)
 
     elif event == "check-directives":
         # Fast path: check for unread directives targeted at this agent.
@@ -5948,6 +5891,162 @@ def cmd_hook(args: argparse.Namespace) -> None:
                 print(output)
         except Exception:
             pass  # Never block a tool call for channel issues
+
+
+def _compact_start_hook(payload: dict) -> None:
+    """The start after a compaction: what was said before it, and one row in the run log.
+
+    The runtime carried its summary across the compaction, not the words. Show what was said before it,
+    read back from the client's own chat file, and nothing else: no recall state, no wake, no
+    maintenance. The policy "off" silences it. Each start leaves exactly one row (counts, or the reason
+    there was nothing, or that it failed; never the chat's text), because "did it run, and what did it
+    give" could not be answered from any file.
+    """
+    import time
+
+    from synapt.recall.session_start import _append_record, _now_iso, chars, hook_run_log_path
+
+    t0 = time.monotonic()
+    codex = _detect_startup_tool({}) == "codex"
+    row: dict = {"chat_id": str(payload.get("session_id") or ""), "client": "codex" if codex else "claude"}
+    text = ""
+    try:
+        transcript = str(payload.get("transcript_path") or "")
+        from synapt.recall.config import load_config
+        if load_config().get_session_start_continuity() == "off":
+            row["reason"] = "off"
+        elif not transcript:
+            row["reason"] = "no_chat_path"
+        else:
+            from synapt.recall.compact_start import before_compaction
+            text, counts = before_compaction(transcript, codex=codex)
+            row.update(counts)
+    except Exception as exc:
+        print(f"[session-start] could not read the chat file: {exc.__class__.__name__}", file=sys.stderr)
+        row.update(status="failed", error=exc.__class__.__name__)
+    sys.stdout.write(text)
+    sys.stdout.flush()
+    row.setdefault("status", "nothing" if row.get("reason") else "completed")
+    row.update(chars=chars(text), total_s=round(time.monotonic() - t0, 3))
+    try:
+        _append_record(hook_run_log_path(), {"event": "session-start", "source": "compact",
+                                             "status": row.pop("status"), "finished": _now_iso(),
+                                             "pid": os.getpid(), **row})
+    except Exception as exc:  # the block is out already; a log that refuses is said, and the start ends well
+        print(f"[session-start] no run row written: {exc.__class__.__name__}", file=sys.stderr)
+
+
+def _precompact_project(payload: dict) -> Path:
+    """The folder a PreCompact hook works for: where the session started, else the payload's, else this one."""
+    for named in (os.environ.get("CLAUDE_PROJECT_DIR"), payload.get("cwd")):
+        if named and Path(str(named)).is_dir():
+            return _WorkingFolder(Path(str(named))).resolve()
+    return working_folder()
+
+
+def _precompact_hook(args: argparse.Namespace, payload: dict) -> None:
+    """The PreCompact rebuild, gated on host memory, then the interim journal write."""
+    project = _precompact_project(payload)
+    # The run record: one `started` row and one `completed` (or `failed`) row in hook-runs.jsonl, carrying
+    # what the memory gate said, the phase timings and the process peak RSS. Before this a precompact that
+    # PASSED the gate left no trace at all (only a refusal wrote a row, to build-deferrals.jsonl), so "did the
+    # gate run on that hook, and how large did it get" could not be answered. It changes nothing the hook does
+    # or prints: a previous run that never finished is recorded on the new row, not printed.
+    from synapt.recall.session_start import HookRun
+    run = None
+    _previous_unfinished = None
+    gate_fields: dict = {}
+    try:
+        if project_transcript_dirs(project):
+            # The record sits in the PROJECT's store, beside build-deferrals.jsonl and the index, so the
+            # three evidence files of one run stay together. HookRun's default path is the ambient one
+            # (SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT first), which can name a different store than the
+            # project this hook runs in. A run with nothing to rebuild leaves no row, as before.
+            run = HookRun("precompact", "hook", log_path=project_data_dir(project) / "hook-runs.jsonl")
+            _previous_unfinished = run.begin()
+            precompact_index_dir = project_index_dir(project)
+            # recall#1123 hardening: same invariant assertion as cmd_build --
+            # index_dir is derived FROM project here, so a live refusal would
+            # mean a future change gave this branch its own ambient index
+            # resolution.
+            _refuse_if_index_disagrees_with_source(args, precompact_index_dir, project)
+            _configure_codex_cwd_cache(precompact_index_dir)
+            # The rebuild is the memory consumer here (measured at 1.58 GB in 2.5
+            # minutes, which took free+inactive to 3.63 GB and held off another
+            # build), so it is gated on host memory and limited to one host-wide,
+            # the same way cmd_catchup gates its tail. The journal write below is
+            # deliberately OUTSIDE both gates: crash-recovery state is why this
+            # hook exists, so it must survive a refusal.
+            with run.phase("gate"):
+                verdict, numbers = _host_memory_verdict()
+            gate_fields["gate_verdict"], gate_fields["gate_numbers"] = verdict, numbers
+            if verdict == "refuse":
+                # The origin travels on the REFUSE line, and only there: a deferred user needs
+                # to know WHERE to change the number, and a pass has nothing to change. It is
+                # the NOTE when there is one, because a REJECTED setting returns source
+                # "default", so printing the source alone would tell the reader the least at
+                # exactly the moment they need the most.
+                _floor, _source, _note = _resolve_build_min_free_gb()
+                print(f"[precompact] rebuild skipped: memory gate REFUSE ({numbers}; "
+                      f"{_note or f'floor from {_source}'})",
+                      file=sys.stderr)
+                from synapt.recall.build_deferrals import record_deferral
+                record_deferral(project_data_dir(project), "precompact", numbers)
+            else:
+                if verdict == "cannot_measure":
+                    print(f"[precompact] memory gate could not measure ({numbers}); "
+                          "rebuilding, because an unreadable instrument is not a "
+                          "memory verdict", file=sys.stderr)
+                with run.phase("lock"):
+                    host_fd = _acquire_build_lock(
+                        _host_synapt_dir(), timeout=0, name=_HOST_BUILD_LOCK
+                    )
+                if host_fd is None:
+                    print(f"[precompact] rebuild skipped: {_HOST_BUILD_LOCK} is held "
+                          f"({_build_lock_busy_message(_host_synapt_dir(), name=_HOST_BUILD_LOCK)})",
+                          file=sys.stderr)
+                else:
+                    try:
+                        with run.phase("build"):
+                            final_index = _archive_and_build(
+                                project, use_embeddings=False, incremental=True,
+                                copy_budget=(budget := CopyBudget()),
+                            )
+                            if final_index:
+                                stats = final_index.stats()
+                                print(f"synapt: rebuilt index ({stats['chunk_count']} chunks)",
+                                      file=sys.stderr)
+                            _say_what_waits(budget)
+                            _sync_after_rebuild(project)
+                    finally:
+                        _release_build_lock(host_fd)
+            # Write an interim journal entry so mid-session state is captured
+            # even when SessionEnd never fires (crash, kill, etc.).
+            with run.phase("journal"):
+                _precompact_journal_write(project)
+        else:
+            # Nothing to rebuild is an answer, and it is said: a line and a row, never a silent exit.
+            print(f"[precompact] no transcripts for {project}; nothing rebuilt", file=sys.stderr)
+            try:
+                run = HookRun("precompact", "hook", log_path=project_data_dir(project) / "hook-runs.jsonl")
+                _previous_unfinished = run.begin()
+                gate_fields["skipped"] = "no_transcripts"
+            except Exception as exc:  # a store that refuses here is said, and the hook still ends well
+                run = None
+                print(f"[precompact] no run row written: {exc}", file=sys.stderr)
+
+        # Heartbeat to keep presence alive
+        try:
+            from synapt.recall.channel import channel_heartbeat
+            channel_heartbeat()
+        except Exception:
+            pass  # Channel is non-critical
+    except BaseException as exc:
+        if run is not None:
+            run.fail(exc, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
+        raise
+    if run is not None:
+        run.finish(output_bytes=0, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
 
 
 def _precompact_record_fields(gate_fields: dict, previous_unfinished: "str | None") -> dict:

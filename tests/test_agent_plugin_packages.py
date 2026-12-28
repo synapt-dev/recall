@@ -25,7 +25,7 @@ def _session_start_command(runtime: str) -> dict:
     assert set(hooks) == {"SessionStart", "SessionEnd"}
     groups = hooks["SessionStart"]
     assert len(groups) == 1
-    assert groups[0]["matcher"] == "startup|resume|clear|fork"
+    assert groups[0]["matcher"] == "startup|resume|clear|compact|fork"
     commands = groups[0]["hooks"]
     assert len(commands) == 1
     return commands[0]
