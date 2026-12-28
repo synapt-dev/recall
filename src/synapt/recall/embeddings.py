@@ -332,31 +332,28 @@ class LocalEmbeddings(EmbeddingProvider):
         if self._model is not None:
             return
         with _model_load_lock:
-            self._load_or_raise()
-
-    def _load_or_raise(self) -> None:
-        if self._model is not None:
-            return
-        if self._failed_at is not None:
-            age = _clock() - self._failed_at
+            if self._model is not None:
+                return
+            if self._failed_at is not None:
+                age = _clock() - self._failed_at
+                bound = _retry_seconds()
+                if age < bound:
+                    raise EmbeddingUnavailable(_load_failed_line(self._failed_reason, self._failed_hint, age, bound))
+            try:
+                self._load_model()
+                return
+            except Exception as exc:
+                self._failed_at = _clock()
+                self._failed_reason = type(exc).__name__  # its kind, never its text: see _load_failed_line
+                self._failed_hint = _load_hint(exc)
+            # Past the except block, so nothing raised from here on, _retry_seconds on a bad setting included, is
+            # chained to the library's error: its text, and a traceback's chain to it, would carry the address.
             bound = _retry_seconds()
-            if age < bound:
-                raise EmbeddingUnavailable(_load_failed_line(self._failed_reason, self._failed_hint, age, bound))
-        try:
-            self._load_model()
-            return
-        except Exception as exc:
-            self._failed_at = _clock()
-            self._failed_reason = type(exc).__name__  # its kind, never its text: see _load_failed_line
-            self._failed_hint = _load_hint(exc)
-        # Past the except block, so nothing raised from here on, _retry_seconds on a bad setting included, is chained
-        # to the library's error: its text, and a traceback's chain to it, would carry the address.
-        bound = _retry_seconds()
-        import logging
-        logging.getLogger(__name__).warning(
-            "embedding model %s did not load (%s); semantic search is off for %.0fs, keyword search continues. %s",
-            self._model_name, self._failed_reason, bound, self._failed_hint)
-        raise EmbeddingUnavailable(_load_failed_line(self._failed_reason, self._failed_hint, 0.0, bound)) from None
+            import logging
+            logging.getLogger(__name__).warning(
+                "embedding model %s did not load (%s); semantic search is off for %.0fs, keyword search continues. %s",
+                self._model_name, self._failed_reason, bound, self._failed_hint)
+            raise EmbeddingUnavailable(_load_failed_line(self._failed_reason, self._failed_hint, 0.0, bound)) from None
 
     def _load_model(self) -> None:
         if self._model is None:
