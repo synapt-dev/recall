@@ -5638,6 +5638,7 @@ def _compact_matcher_notice() -> str | None:
     ``compact``. Re-running setup moves the command to the new matcher; a hook never edits the
     user's settings itself, so it only says so. Read only, and silent on anything it cannot read.
     """
+    tail = _hook_tail(str(_GLOBAL_HOOKS["SessionStart"]["command"]))  # setup writes synapt's absolute path
     try:
         settings = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8"))
         groups = settings.get("hooks", {}).get("SessionStart", [])
@@ -5645,7 +5646,7 @@ def _compact_matcher_notice() -> str | None:
             str(group.get("matcher") or "")
             for group in groups if isinstance(group, dict)
             for hook in group.get("hooks", []) or []
-            if isinstance(hook, dict) and hook.get("command") == _GLOBAL_HOOKS["SessionStart"]["command"]
+            if isinstance(hook, dict) and _hook_tail(str(hook.get("command", ""))) == tail
         ]
     except Exception:
         return None
