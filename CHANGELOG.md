@@ -144,6 +144,11 @@ All notable changes to synapt are documented here.
   out. Nothing in the store changes: a forgotten fact is still kept as forgotten, and a name it was
   listed under can be used for a new file.
 - **`synapt orient` prints the newest journal entry's decisions under DECIDED, not RULED OUT.** The JSON key `ruled_out` is unchanged.
+- **A search finds words in any alphabet, and words with accents.** The question was cut to the letters a to z
+  before it was asked, so "überweisung", "año", "ключ" or "مفتاح" found nothing, or a wrong piece of a word. The
+  whole word is asked for now, and an English word written against other letters ("Dockerを再起動") as well.
+  The index is the same, so no rebuild is needed. Languages written without spaces (Chinese, Japanese, Thai)
+  are still found only where spaces or signs stand around the word.
 - **The open pull request line at session start no longer has `gh` send a usage event.** On a branch,
   recall runs `gh pr list` to show the open pull request, and `gh` sends a usage event of its own
   unless it is turned off (`GH_TELEMETRY=false`, `DO_NOT_TRACK`, or `gh config set telemetry disabled`).

@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from synapt._models._utils import ShownRuntimeError, ShownValueError
-from synapt.recall.bm25 import _word_forms
+from synapt.recall.bm25 import _word_forms, lowered_words, pieces_in
 from synapt.recall.progress import ProgressLog, note, phase
 
 if TYPE_CHECKING:
@@ -933,11 +933,19 @@ def _escape_fts_tokens(query: str) -> list[str]:
     (e.g. ``api_index.py`` → ``"api_index.py"``), as are FTS5 keywords.
     Single-character tokens and stop words are dropped to reduce noise.
     """
-    tokens = [
-        t for t in re.sub(r"[^a-zA-Z0-9_.+]", " ", query.lower()).split()
-        if len(t) > 1 and t not in _FTS_STOP_WORDS
-    ]
+    # The table splits a word it is asked for as it split the stored text, so a word of any alphabet is handed over whole.
+    tokens = [t for t in lowered_words(query, also="+") if t not in _FTS_STOP_WORDS]
     return [_escape_fts_token(tok) for tok in tokens]
+
+
+def _any_word_tokens(query: str) -> list[str]:
+    """The tokens for a question that any word may answer: also the English pieces written into words of other alphabets."""
+    tokens = _escape_fts_tokens(query)
+    if query.isascii():
+        return tokens
+    pieces = (_escape_fts_token(p) for word in lowered_words(query, also="+") for p in pieces_in(word)
+              if p not in _FTS_STOP_WORDS)
+    return tokens + [p for p in dict.fromkeys(pieces) if p not in tokens]
 
 
 def _escape_fts_query(query: str, use_or: bool = False) -> str:
@@ -950,7 +958,7 @@ def _escape_fts_query(query: str, use_or: bool = False) -> str:
     By default, tokens are joined with spaces (implicit AND in FTS5).
     Set *use_or* to join with OR — matches chunks containing ANY term.
     """
-    tokens = _escape_fts_tokens(query)
+    tokens = _any_word_tokens(query) if use_or else _escape_fts_tokens(query)
     if not tokens:
         return ""
     joiner = " OR " if use_or else " "
@@ -2609,7 +2617,7 @@ class RecallDB:
             "ORDER BY score DESC LIMIT ?",
             (fts_query, limit),
         ).fetchall()
-        if not rows and len(_escape_fts_tokens(query)) > 1:
+        if not rows and len(_any_word_tokens(query)) > 1:
             rows = self._conn.execute(
                 f"SELECT query_tail_fts.rowid, "
                 f"-bm25(query_tail_fts, {_FTS_WEIGHTS}) AS score "
@@ -3529,7 +3537,7 @@ class RecallDB:
         ).fetchall()
 
         # OR-fallback: if AND returned nothing and query has multiple tokens
-        if not rows and len(_escape_fts_tokens(query)) > 1:
+        if not rows and len(_any_word_tokens(query)) > 1:
             fts_or = _escape_fts_query(query, use_or=True)
             rows = self._conn.execute(
                 f"SELECT chunks_fts.rowid, "
@@ -3594,7 +3602,7 @@ class RecallDB:
         ).fetchall()
 
         # OR-fallback for session-scoped search
-        if not rows and len(_escape_fts_tokens(query)) > 1:
+        if not rows and len(_any_word_tokens(query)) > 1:
             fts_or = _escape_fts_query(query, use_or=True)
             rows = self._conn.execute(
                 f"SELECT chunks_fts.rowid, "
@@ -3966,7 +3974,7 @@ class RecallDB:
         rows = self._conn.execute(sql, (fts_query, limit)).fetchall()
 
         # OR-fallback: reuse same SQL with OR-joined query tokens
-        if not rows and len(_escape_fts_tokens(query)) > 1:
+        if not rows and len(_any_word_tokens(query)) > 1:
             fts_or = _escape_fts_query(query, use_or=True)
             rows = self._conn.execute(sql, (fts_or, limit)).fetchall()
 
