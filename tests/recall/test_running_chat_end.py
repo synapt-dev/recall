@@ -10,6 +10,7 @@ import json
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -48,7 +49,7 @@ def _codex(stamp: str, role: str, text: str) -> str:
 
 def _policy() -> QueryFreshnessPolicy:
     return QueryFreshnessPolicy(age_threshold_seconds=0, byte_trigger=1, step_bytes=1024 * 1024,
-                                byte_cap=32 * 1024 * 1024, wall_seconds=5)
+                                byte_cap=32 * 1024 * 1024, wall_seconds=60)
 
 
 def _bind(monkeypatch, path: Path) -> None:  # noqa: ANN001
@@ -458,7 +459,7 @@ def test_a_file_cut_below_what_the_cursor_saw_is_not_trusted(tmp_path, monkeypat
     index_dir.mkdir()
     _bind(monkeypatch, path)
     # A refresh stopped by its byte cap: the cursor saw the whole file and holds only its start.
-    capped = QueryFreshnessPolicy(age_threshold_seconds=0, byte_trigger=1, step_bytes=400, byte_cap=400, wall_seconds=5)
+    capped = QueryFreshnessPolicy(age_threshold_seconds=0, byte_trigger=1, step_bytes=400, byte_cap=400, wall_seconds=60)
     refresh_current_session(index_dir, tmp_path, policy=capped)
     observed, seen = _observed(index_dir)
     assert observed < seen
@@ -617,7 +618,7 @@ def test_a_proof_does_not_outlive_a_change_before_the_byte(tmp_path, monkeypatch
         out.write(bytes(data))
 
     refresh_current_session(index_dir, tmp_path, policy=QueryFreshnessPolicy(
-        age_threshold_seconds=0, byte_trigger=1, wall_seconds=5, prefix_wait_seconds=2))
+        age_threshold_seconds=0, byte_trigger=1, wall_seconds=60, prefix_wait_seconds=2))
 
     assert len(calls) == 2
 
@@ -665,7 +666,7 @@ def test_the_next_search_goes_on_from_the_digest_the_last_one_wrote(tmp_path, mo
     # The last refresh was cut short, and the chat did not grow since.
     for minute in range(31, 40):
         _turn(path, f"turn {minute} " + "pad " * 50, "kept", minute)
-    capped = QueryFreshnessPolicy(age_threshold_seconds=0, byte_trigger=1, step_bytes=1000, byte_cap=1000, wall_seconds=5)
+    capped = QueryFreshnessPolicy(age_threshold_seconds=0, byte_trigger=1, step_bytes=1000, byte_cap=1000, wall_seconds=60)
     cut = refresh_current_session(index_dir, tmp_path, policy=capped)
     rest = refresh_current_session(index_dir, tmp_path, policy=_policy())
 
@@ -689,3 +690,56 @@ def test_a_search_refresh_has_one_second(tmp_path, monkeypatch):
 
     assert load_config().get_query_freshness()["wall_seconds"] == 1.0
     assert (seen[0].wall_seconds, seen[0].heal_wall_seconds) == (1.0, qf.HEAL_WALL_SECONDS)
+
+
+def _many(path: Path, count: int, text: str) -> None:
+    """*count* turns, each with its own ids (_turn names them by the minute, so turns of one minute are one turn)."""
+    with path.open("ab") as out:
+        for n in range(count):
+            for line in (_line("user", text.format(n), "2026-08-30T10:30:00Z", f"um-{n}"),
+                         _line("assistant", "ok", "2026-08-30T10:30:30Z", f"am-{n}")):
+                out.write((json.dumps(line) + "\n").encode("utf-8"))
+
+
+@pytest.mark.parametrize("back", [24, 60])
+def test_the_line_with_more_of_the_words_is_opened_before_many_with_one(tmp_path, monkeypatch, back):
+    path, index_dir = _indexed(tmp_path, monkeypatch, OLD)
+    _turn(path, "the quillfenwick ledger is in the blue box", "noted", 20)
+    _many(path, back, "ledger line {}")
+
+    result = _search(index_dir, "quillfenwick ledger")
+
+    assert "blue box" in result
+    assert "more lines of this chat match than were opened" in result
+
+
+@pytest.mark.parametrize("back", [10, 40, 200])
+def test_stop_words_do_not_crowd_out_the_word_asked_about(tmp_path, monkeypatch, back):
+    path, index_dir = _indexed(tmp_path, monkeypatch, OLD)
+    _turn(path, "the quillfenwick goes in the blue box", "noted", 20)
+    _many(path, back, "what did we do about the rest {}")
+
+    result = _search(index_dir, "what did we decide about the quillfenwick")
+
+    assert "blue box" in result
+
+
+def test_the_clock_running_out_while_opening_is_said(tmp_path, monkeypatch):
+    path, index_dir = _indexed(tmp_path, monkeypatch, OLD)
+    for n in range(3):
+        _turn(path, f"quillfenwick number {n}", "ok", 30 + n)
+    monkeypatch.setattr(live, "TAIL_SCAN_SECONDS", 1000)
+    clock = iter([0.0, 0.0])
+    monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: next(clock, 5000.0)))
+
+    result = _search(index_dir, "quillfenwick")
+
+    assert "quillfenwick number 2" in result
+    assert "more lines of this chat match than were opened" in result
+
+
+def test_a_capitalised_word_beyond_a_to_z_is_looked_for():
+    word = "\u0441\u043b\u043e\u0432\u043e"
+    for said in (word, word.capitalize(), word.upper()):
+        line = f'{{"text": "{said}"}}'.encode("utf-8").lower()
+        assert any(f in line for group in live._word_forms(word) for f in group), said

@@ -43,6 +43,7 @@ import logging
 from synapt._models._utils import error_reason
 from synapt.recall.bm25 import _search_tokens, _tokenize
 from synapt.recall.journal import extract_session_id, latest_transcript_path
+from synapt.recall.storage import _FTS_STOP_WORDS
 
 logger = logging.getLogger("synapt.recall.live")
 
@@ -284,6 +285,8 @@ class _TailScan:
     looked_back_to: str | None = None
     # Lines added after the indexed byte to a turn the index holds: their parts begin at that byte.
     added_at: int | None = None
+    # Set when a line matched and its turn was not opened: the turn limit or the time limit came first.
+    left_unopened: bool = False
 
 
 def _line_session(line: bytes) -> str | None:
@@ -356,15 +359,27 @@ def _indexed_through(index, session_id: str, path: Path, size: int) -> int | Non
     return end
 
 
-def _word_forms(query: str) -> list[bytes]:
-    """Byte forms that any line holding a query word holds: a prefix of each word's stem, plain and JSON-escaped."""
-    forms = set()
-    for word in re.findall(r"\w+", query.lower()):
+def _word_forms(query: str) -> list[list[bytes]]:
+    """For each query word, the byte forms a line holding it holds: a prefix of each stem, plain and JSON-escaped.
+
+    Stop words are left out, as the index's search leaves them out, unless nothing else is left. A line is
+    lowered as bytes, which lowers a to z alone, so a word beyond them is looked for capitalised and in
+    capitals too.
+    """
+    words = re.findall(r"\w+", query.lower())
+    words = [w for w in words if w not in _FTS_STOP_WORDS] or words
+    groups = []
+    for word in dict.fromkeys(words):
+        forms = set()
         for stem in _tokenize(word) or [word]:
             form = stem[:-1] if len(stem) > 3 else stem
-            forms.add(form.encode("utf-8"))
-            forms.add(json.dumps(form)[1:-1].lower().encode("ascii"))
-    return [f for f in forms if f]
+            for spelled in {form} if form.isascii() else {form, form.capitalize(), form.upper()}:
+                forms.add(spelled.encode("utf-8"))
+                forms.add(json.dumps(spelled)[1:-1].lower().encode("ascii"))
+        forms.discard(b"")
+        if forms:
+            groups.append(sorted(forms))
+    return groups
 
 
 def _parse_window(path: Path, start: int, end: int, session_id: str) -> list:
@@ -443,16 +458,22 @@ def _turn_time(path: Path, stream, floor: int, session_id: str) -> str:  # noqa:
 
 
 def _scan_tail(path: Path, floor: int, size: int, query: str, session_id: str) -> _TailScan:
-    """Read the chat from its end back to *floor*, newest first, under TAIL_SCAN_BYTES and TAIL_SCAN_SECONDS.
+    """Read the chat from its end back to *floor* under TAIL_SCAN_BYTES, then open the turns that match best.
 
-    Only lines holding a query word are looked at further, and only their turns are parsed. A last line not
-    written whole yet is left out.
+    First the lines holding a query word are collected, each with the number of different words it holds.
+    Then their turns are parsed, most words first and newest first among equals, up to TAIL_SCAN_TURNS.
+    Both steps end by TAIL_SCAN_SECONDS; what a limit left out is said. A last line not written whole yet is
+    left out.
     """
     scan = _TailScan()
-    forms = _word_forms(query)
-    if not forms:
+    groups = _word_forms(query)
+    if not groups:
         return scan
-    deadline = time.monotonic() + TAIL_SCAN_SECONDS
+    forms = [f for group in groups for f in group]
+    started = time.monotonic()
+    # Reading has the first part of the time, so that there is time left to open what it found.
+    read_by, deadline = started + TAIL_SCAN_SECONDS * 0.6, started + TAIL_SCAN_SECONDS
+    hits: list[tuple[int, int]] = []  # (different words on the line, its offset)
     seen: set[int] = set()
     with path.open("rb") as stream:
         # The end of the last whole line: a line still being written, however long, is left out.
@@ -461,8 +482,7 @@ def _scan_tail(path: Path, floor: int, size: int, query: str, session_id: str) -
         pos, carry, read, oldest = end, b"", 0, end
         while pos > floor:
             # The limits stop it once one whole line is read, so the line below can name a time.
-            limited = read >= TAIL_SCAN_BYTES or time.monotonic() >= deadline or len(seen) >= TAIL_SCAN_TURNS
-            if limited and oldest < end:
+            if (read >= TAIL_SCAN_BYTES or time.monotonic() >= read_by) and oldest < end:
                 stream.seek(oldest)
                 scan.looked_back_to = _line_time(stream.readline()) or "?"
                 break
@@ -480,27 +500,37 @@ def _scan_tail(path: Path, floor: int, size: int, query: str, session_id: str) -
             low = body.lower()
             if not any(f in low for f in forms):
                 continue
-            offsets = []
             at = 0
-            for line in body.split(b"\n"):
-                if line and any(f in line.lower() for f in forms):
-                    offsets.append(base + at)
+            for line in low.split(b"\n"):
+                held = sum(any(f in line for f in group) for group in groups)
+                if held:
+                    hits.append((held, base + at))
                 at += len(line) + 1
-            for hit in reversed(offsets):
-                if any(c.byte_offset <= hit < c.byte_offset + max(c.byte_length, 1) for c in scan.chunks):
-                    continue
-                # Every part of a split turn carries the turn's start; a turn met twice is kept once.
-                parts = [p for p in _turn_at(path, stream, hit, floor, end, session_id) if p.byte_offset not in seen]
-                if parts and floor and parts[0].byte_offset == floor and not parts[0].user_text:
-                    # The added lines alone, under the turn's own time: every line before the byte is the index's,
-                    # the request too (a later part of a split turn would carry it as a context line).
-                    scan.added_at = floor
-                    when = _turn_time(path, stream, floor, session_id)
-                    parts = [replace(p, user_text="", timestamp=when) for p in parts]
-                seen.update(p.byte_offset for p in parts)
-                scan.chunks.extend(parts)
-                if len(seen) >= TAIL_SCAN_TURNS or time.monotonic() >= deadline:
-                    break
+
+        hits.sort(key=lambda h: (-h[0], -h[1]))
+        opened = 0
+
+        def covered(hit: int) -> bool:
+            return any(c.byte_offset <= hit < c.byte_offset + max(c.byte_length, 1) for c in scan.chunks)
+
+        for i, (_, hit) in enumerate(hits):
+            if covered(hit):
+                continue
+            # One turn is opened whatever the clock says.
+            if len(seen) >= TAIL_SCAN_TURNS or (opened and time.monotonic() >= deadline):
+                scan.left_unopened = any(not covered(later) for _, later in hits[i:])
+                break
+            opened += 1
+            # Every part of a split turn carries the turn's start; a turn met twice is kept once.
+            parts = [p for p in _turn_at(path, stream, hit, floor, end, session_id) if p.byte_offset not in seen]
+            if parts and floor and parts[0].byte_offset == floor and not parts[0].user_text:
+                # The added lines alone, under the turn's own time: every line before the byte is the index's,
+                # the request too (a later part of a split turn would carry it as a context line).
+                scan.added_at = floor
+                when = _turn_time(path, stream, floor, session_id)
+                parts = [replace(p, user_text="", timestamp=when) for p in parts]
+            seen.update(p.byte_offset for p in parts)
+            scan.chunks.extend(parts)
     return scan
 
 
@@ -524,7 +554,8 @@ def search_live_transcript(
 
     The index is asked first; only what lies after its byte is read, newest
     first, under TAIL_SCAN_BYTES and TAIL_SCAN_SECONDS. When a limit stops the
-    scan, the block says how far back it looked.
+    read, the block says how far back it looked; when matching lines were left
+    unopened, it says that.
 
     Args:
         query: Natural language query or keywords.
@@ -606,6 +637,10 @@ def search_live_transcript(
         when = scan.looked_back_to[:16].replace("T", " ")
         looked = f"(Not indexed yet: looked back to {when}; older lines of this chat were not read.)"
     added = frozenset(i for i, c in enumerate(chunks) if c.byte_offset == scan.added_at)
+    if scan.left_unopened:
+        unopened = ("(Not indexed yet: more lines of this chat match than were opened; "
+                    "those holding the most of your words were opened first.)")
+        looked = f"{looked}\n{unopened}" if looked else unopened
     block = _format_live_results(chunks, scored, max_chunks, max_tokens, not_indexed=True, added=added)
     if looked:
         return f"{block}\n{looked}" if block else f"Current session context:\n{looked}"

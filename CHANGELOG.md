@@ -51,8 +51,9 @@ All notable changes to synapt are documented here.
 - **A search finds what was said a few minutes ago in a long running chat.** The search parsed the whole
   running chat on every call and then threw the work away when the index held any part of it, so on a
   large chat it took more than a minute and missed the newest words. It now asks the store up to which byte
-  it holds the chat and reads only the end after that byte, newest first, under a size and a time limit;
-  when a limit stops it, the block says how far back it looked. Lines added to a turn the index already
+  it holds the chat and reads only the end after that byte, newest first, under a size and a time limit,
+  and opens the turns holding the most of your words first; when a limit leaves something out, the block
+  says so. Lines added to a turn the index already
   holds are shown on their own and marked as such. The refresh before a search now has one second instead
   of five (the environment setting still overrides), takes at least one step, and no longer hashes the part
   it already indexed again on each search.
