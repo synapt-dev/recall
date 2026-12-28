@@ -23,13 +23,14 @@ class _Library:
     def __init__(self):
         self.loads, self.inside, self.most, self.fail = 0, 0, 0, False
         self.count = threading.Lock()
+        self.meet = None  # a barrier: each load waits inside for the other, so they overlap on a slow machine too
 
     def load(self):
         with self.count:
             self.loads += 1
             self.inside += 1
             self.most = max(self.most, self.inside)
-        time.sleep(0.05)
+        time.sleep(0.05) if self.meet is None else self.meet.wait(10)
         with self.count:
             alone, self.inside = self.most == 1, self.inside - 1
         if self.fail:
@@ -89,6 +90,7 @@ def test_the_search_and_the_build_each_with_a_model_of_their_own(library):
 def test_without_the_lock_the_two_loads_collide(library, monkeypatch):
     """The control: the stand-in fails as the library does, so the row above can go red."""
     monkeypatch.setattr(emb, "_model_load_lock", contextlib.nullcontext())
+    library.meet = threading.Barrier(2)
     got = _together(lambda: emb.LocalEmbeddings(device="cpu").embed(["a"]),
                     lambda: emb.LocalEmbeddings(device="cpu").embed(["b"]))
     assert library.most == 2 and any("NotImplementedError" in str(g) for g in got)

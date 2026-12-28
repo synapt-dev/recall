@@ -31,7 +31,7 @@ LINES = {
     "we restart Docker every night": ["Dockerを再起動", "なぜDockerを再起動したの", "Docker를 다시 시작"],
     "open storage.py first": ["storage.pyを開く", "打开storage.py文件"],
     "version 0.31 is out": ["0.31の変更点"],
-    "the 2026 budget": ["2026年の計画"],
+    "the 1987 budget": ["1987年の計画"],  # not the year of the chats: their dates are searched too
     "foo_bar is unused": ["foo_barを直す"],
     "the commit is pushed": ["commitów"],
     "it took 40 seconds": ["40µs"],
