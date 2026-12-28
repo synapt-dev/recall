@@ -826,19 +826,21 @@ def test_r10b_no_notice_when_compact_is_there(tmp_path, monkeypatch):
     assert _notice(tmp_path, monkeypatch, "startup|resume|clear|compact|fork") is None
 
 
-def test_r10c_the_notice_knows_the_hook_setup_itself_wrote(tmp_path):
+@pytest.mark.parametrize("executable", ["/opt/a folder/bin/synapt", r"C:\Users\A B\Scripts\synapt.EXE", r"C:\py\synapt.exe"])
+def test_r10c_the_notice_knows_the_hook_setup_itself_wrote(tmp_path, executable):
     """Setup writes synapt's absolute path, not the bare command: an old install of its own must get the line."""
     settings = tmp_path / ".claude" / "settings.json"
-    executable = str(tmp_path / "a folder" / "bin" / "synapt")
     with patch("synapt.recall.cli.Path.home", return_value=tmp_path):
         cli._install_global_hooks(executable)
-        assert executable in settings.read_text()
+        assert executable in json.dumps(json.loads(settings.read_text()), ensure_ascii=False).replace("\\\\", "\\")
         assert cli._compact_matcher_notice() is None
         old = settings.read_text().replace("|compact|", "|")
         settings.write_text(old)
         assert "synapt recall setup --install-hooks" in (cli._compact_matcher_notice() or "")
-        cli._install_global_hooks(executable)
+        cli._install_global_hooks(executable.replace("synapt", "new/synapt"))  # the same program, moved
         assert cli._compact_matcher_notice() is None
+        groups = json.loads(settings.read_text())["hooks"]["SessionStart"]
+        assert sum(len(g["hooks"]) for g in groups) == 1  # setup replaces its own entry, it does not add one
 
 
 # --- O: past the compaction before ------------------------------------------------------------------------

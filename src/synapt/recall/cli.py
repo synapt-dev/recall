@@ -4794,7 +4794,7 @@ class HookSettingsError(Exception):
 
 
 def _hook_tail(command: str) -> str:
-    """A hook command without its executable word, when that word is synapt (bare or an absolute path).
+    """A hook command without its executable word, when that word is synapt (bare or an absolute path, synapt.exe too).
 
     Matching hooks by this tail is what makes a hook written with one synapt path the SAME hook as one written
     with another, so re-installing from a different venv replaces the entry instead of adding a second.
@@ -4803,7 +4803,8 @@ def _hook_tail(command: str) -> str:
         words = shlex.split(command)
     except ValueError:
         return command
-    if words and os.path.basename(words[0]) == "synapt":
+    name = re.split(r"[\\/]", words[0])[-1] if words else ""
+    if name == "synapt" or name.lower() == "synapt.exe":  # setup on Windows writes ...\synapt.EXE
         return " ".join(words[1:])
     return command
 
