@@ -127,6 +127,9 @@ All notable changes to synapt are documented here.
   before, and so does a miss after a search by meaning, a search narrowed by a date bound (given
   or taken from the query) or `min_confidence`, and the grep hook's fast path. Facts that cannot be read leave the answer as it
   was, with a line that says so.
+- **The Claude Code and Codex plugins are now 0.3.1, so an update brings their new start hook.** The hook that
+  starts recall after a compaction is a file of the plugin, and Claude Code keeps the copy it has until the
+  plugin's version changes. A release now stops if a plugin's files changed and its version did not.
 
 ### Fixed
 - **A build after a first search makes the vectors at once.** With search by meaning installed, `synapt recall

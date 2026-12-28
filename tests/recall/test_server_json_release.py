@@ -37,6 +37,9 @@ def test_a_version_bump_moves_server_json_and_nothing_else_in_it(tmp_path):
     (tmp_path / "scripts").mkdir()
     (tmp_path / "src" / "synapt" / "recall").mkdir(parents=True)
     shutil.copy(ROOT / "scripts" / "bump-version.sh", tmp_path / "scripts" / "bump-version.sh")
+    shutil.copy(ROOT / "scripts" / "plugin_release.py", tmp_path / "scripts" / "plugin_release.py")
+    for part in ("claude-plugin", "codex-plugin", "tests/fixtures"):
+        shutil.copytree(ROOT / part, tmp_path / part)
     shutil.copy(ROOT / "pyproject.toml", tmp_path / "pyproject.toml")
     shutil.copy(ROOT / "server.json", tmp_path / "server.json")
     shutil.copy(ROOT / "src" / "synapt" / "recall" / "__init__.py", tmp_path / "src" / "synapt" / "recall" / "__init__.py")
