@@ -292,6 +292,12 @@ class EmbeddingProvider:
         return self.embed([text])[0]
 
 
+# One model is loaded at a time in this process. A search can start the build of the vectors in a thread and load the
+# model for its own question at the same moment, and two loads at once fail inside transformers. One lock for every
+# LocalEmbeddings, not one each: the search and the build may hold two of them.
+_model_load_lock = threading.Lock()
+
+
 class LocalEmbeddings(EmbeddingProvider):
     """Local embeddings via sentence-transformers. No network required.
 
@@ -320,8 +326,15 @@ class LocalEmbeddings(EmbeddingProvider):
         """Load the model on first use, not at init time.
 
         A load that raises is remembered for ``_retry_seconds()``: within that bound this raises EmbeddingUnavailable
-        at once instead of loading again, and the failure is logged once, here, not once per call.
+        at once instead of loading again, and the failure is logged once, here, not once per call. A caller that waited
+        for another's load finds the model, or that failure, and does not load again.
         """
+        if self._model is not None:
+            return
+        with _model_load_lock:
+            self._load_or_raise()
+
+    def _load_or_raise(self) -> None:
         if self._model is not None:
             return
         if self._failed_at is not None:
@@ -352,8 +365,9 @@ class LocalEmbeddings(EmbeddingProvider):
             if self._device is None:
                 self._device = _detect_device()
 
-            self._model = _load_cached_first(SentenceTransformer, self._model_name, device=self._device)
-            self._dim_cached = self._model.get_sentence_embedding_dimension()
+            model = _load_cached_first(SentenceTransformer, self._model_name, device=self._device)
+            self._dim_cached = model.get_sentence_embedding_dimension()
+            self._model = model  # last: a caller in another thread that sees the model reads the width with it
 
     @property
     def dim(self) -> int:
