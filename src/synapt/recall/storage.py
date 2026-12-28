@@ -19,10 +19,12 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import re
 import secrets
 import sqlite3
 import struct
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -3680,13 +3682,46 @@ class RecallDB:
             return None  # an unreadable claim holds nobody
         if now - stamp >= stale_after:
             return None  # its owner stopped heartbeating: treated as gone
+        place = self._process_place()
+        if place is not None and held.get("host") == place and self._owner_process_is_gone(owner):
+            return None  # a one-shot search that ended in the middle of its build, a server that was closed
         return owner, stamp
+
+    @staticmethod
+    def _process_place() -> str | None:
+        """Where a process number means the same process: this computer and, on Linux, this process namespace.
+
+        A sandboxed shell or a container can have the host's name and numbers of its own, so a build that runs
+        outside looks gone from inside. None when Linux does not say: then nobody asks, and a claim waits its time.
+        """
+        if not sys.platform.startswith("linux"):
+            return platform.node()
+        try:
+            return f"{platform.node()} {os.readlink('/proc/self/ns/pid')}"
+        except OSError:
+            return None
+
+    @staticmethod
+    def _owner_process_is_gone(owner: str) -> bool:
+        """True when *owner* names a process ("<pid>:<index>") and this place has none of that number."""
+        from synapt.recall.session_start import _pid_alive
+
+        pid = owner.partition(":")[0]
+        return pid.isdecimal() and not _pid_alive(int(pid))
+
+    def _write_embedding_claim(self, owner: str, now: float) -> None:
+        # The place, so that only where the process can be seen is it asked whether it is still there.
+        self._conn.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+            (self.EMBED_CLAIM_KEY, json.dumps({"owner": owner, "ts": now, "host": self._process_place()})),
+        )
 
     def claim_embedding_build(self, owner: str, stale_after: float, now: float | None = None) -> bool:
         """Take the store's single chunk-embedding build, atomically. False when a live owner holds it.
 
         BEGIN IMMEDIATE takes the write lock before the read, so two openers cannot both see "free".
-        A claim whose owner has not heartbeated for ``stale_after`` seconds is free (the owner died).
+        A claim whose owner has not heartbeated for ``stale_after`` seconds is free, and so is one whose process
+        is no longer there, when it ran where this one can see it (the owner died).
         """
         import time as _time
         now = _time.time() if now is None else now
@@ -3696,10 +3731,7 @@ class RecallDB:
             if held is not None and held[0] != owner:
                 self._conn.rollback()
                 return False
-            self._conn.execute(
-                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
-                (self.EMBED_CLAIM_KEY, json.dumps({"owner": owner, "ts": now})),
-            )
+            self._write_embedding_claim(owner, now)
             self._conn.commit()
             return True
         except BaseException:
@@ -3716,10 +3748,7 @@ class RecallDB:
             if held is None or held[0] != owner:
                 self._conn.rollback()
                 return False
-            self._conn.execute(
-                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
-                (self.EMBED_CLAIM_KEY, json.dumps({"owner": owner, "ts": now})),
-            )
+            self._write_embedding_claim(owner, now)
             self._conn.commit()
             return True
         except BaseException:

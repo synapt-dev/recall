@@ -973,14 +973,23 @@ def _wait_for_embeddings(index, poll: float = 2.0, say=print) -> None:
             from synapt.recall.core import EMBED_CLAIM_STALE_S
             total = index._embedding_progress[1]
             last = None
-            while index._db.embedding_build_claim(EMBED_CLAIM_STALE_S) is not None:
+            while True:
+                while index._db.embedding_build_claim(EMBED_CLAIM_STALE_S) is not None:
+                    done = index._db.embedded_chunk_count()
+                    if done != last:
+                        say(f"[build] Embeddings: {done} of {total} chunks (another process is building them)")
+                        last = done
+                    time.sleep(poll)
                 done = index._db.embedded_chunk_count()
-                if done != last:
-                    say(f"[build] Embeddings: {done} of {total} chunks (another process is building them)")
-                    last = done
-                time.sleep(poll)
-            say(f"[build] Embeddings: {index._db.embedded_chunk_count()} of {total} chunks")
-        return
+                if done >= total:
+                    say(f"[build] Embeddings: {done} of {total} chunks")
+                    return
+                # The other one ended before the work did: the rest is this build's. False: a third was quicker.
+                if index._start_embedding_thread(index._content_hash(), first=True):
+                    thread = index._embedding_build_thread
+                    break
+        else:
+            return
     last = None
     while thread.is_alive():
         thread.join(poll)
