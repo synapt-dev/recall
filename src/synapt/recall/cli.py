@@ -404,10 +404,11 @@ def _index_saved_facts(db, project_dir: Path | None) -> bool:
 
     True when there is a file of facts and it was compared.
     """
-    from synapt.recall.knowledge import _knowledge_path, index_saved_facts
+    from synapt.recall.knowledge import _knowledge_path, carry_corrections, index_saved_facts
 
     try:
         path = _knowledge_path(project_dir)
+        carry_corrections(path, project_index_dir(project_dir))
         added, damaged = index_saved_facts(db, path)
     except Exception as exc:
         print(f"  Saved facts: could not be compared with the index ({exc}). Run the build again.")
@@ -2028,7 +2029,7 @@ def _archive_and_build_locked(
     # Compact + dedup knowledge nodes
     try:
         from synapt.recall.knowledge import (
-            SetAsideFailed, dedup_knowledge_nodes, compact_knowledge, _knowledge_path,
+            SetAsideFailed, carry_corrections, dedup_knowledge_nodes, compact_knowledge, _knowledge_path,
             format_dedup_pairs, hidden_by_merge, set_aside_note,
         )
         # Always compact first — removes same-ID duplicates from append-only JSONL
@@ -2038,6 +2039,7 @@ def _archive_and_build_locked(
         lookalikes: list = []
         try:
             if kn_path.exists():
+                carry_corrections(kn_path, index_dir)  # before the merge, which copies the file over the index
                 with phase("knowledge: compact"):
                     compacted = compact_knowledge(kn_path, set_aside)
                 if compacted and set_aside:
@@ -5297,8 +5299,8 @@ def generate_startup_context(
 
     # 6. Knowledge nodes
     try:
-        from synapt.recall.knowledge import read_nodes, format_knowledge_for_session_start
-        kn_text = format_knowledge_for_session_start(read_nodes())
+        from synapt.recall.knowledge import _knowledge_path, format_knowledge_for_session_start, with_corrections
+        kn_text = format_knowledge_for_session_start(with_corrections(_knowledge_path(), project_index_dir(None)))
         if kn_text:
             lines.append(kn_text)
     except Exception:

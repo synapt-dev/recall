@@ -5,6 +5,11 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Changed
+- **A fact corrected in 0.25.2 or older stays corrected after an upgrade.** Those releases wrote a confirmed
+  correction to the search index only; the file of saved facts kept the old one. After an upgrade the session start
+  showed the old fact, and a consolidation, or a build that merged two facts, made it active again. The start now
+  takes the index's word where the file has nothing later, and a build or a consolidation writes the correction,
+  and the fact that replaced the old one, into the file. A fact saved again after its correction stays.
 - **After a compaction the session start shows what was said just before it.** The start used to do
   nothing after a compaction, so the agent woke with the client's summary alone and the person's last
   words, often the order being worked on, were out of its view. It now reads the client's own chat file
