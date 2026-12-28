@@ -921,7 +921,7 @@ def test_g1b_the_row_counts_what_was_left_out(tmp_path, monkeypatch, capsys):
     assert len(rows) == 1 and (rows[0]["person_in"], rows[0]["person_out"]) == (shown, 30 - shown)
 
 
-def test_g2_a_start_with_nothing_to_say_leaves_one_row_with_the_reason(tmp_path, monkeypatch, capsys):
+def test_g02_a_start_with_nothing_to_say_leaves_one_row_with_the_reason(tmp_path, monkeypatch, capsys):
     out = start(monkeypatch, capsys, write_chat(tmp_path / "chat.jsonl", [agent("AGENTLAST", 1)]))
     rows, _ = _log_rows()
     assert out == "" and len(rows) == 1
