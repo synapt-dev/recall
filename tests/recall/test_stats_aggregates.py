@@ -295,6 +295,8 @@ class TestShardedAggregateParity(unittest.TestCase):
         self.assertEqual(summary["chunk_count"], 1)
 
     def test_the_embeddings_line_names_the_provider(self):
+        from synapt.recall.embeddings import INSTALL_MEANING
+
         db = self._monolithic()
         db.save_embeddings({r[0]: [0.1] * 384 for r in db._conn.execute("SELECT rowid FROM chunks").fetchall()})
         db.close()
@@ -303,7 +305,8 @@ class TestShardedAggregateParity(unittest.TestCase):
             pass
 
         for provider, line in ((SomeEmbeddings(), "Embeddings: 1 of 1 chunks (SomeEmbeddings)\n"),
-                               (None, "Embeddings: 1 of 1 chunks\n")):
+                               (None, "Embeddings: 1 of 1 chunks. Nothing here can read them now; to search by meaning again, "
+                                      f"{INSTALL_MEANING}\n")):
             with mock.patch("synapt.recall.embeddings.get_embedding_provider", return_value=provider):
                 self.assertIn(line, self._tool())
 

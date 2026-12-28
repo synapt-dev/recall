@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 # Tokenizer (same as bm25._tokenize for consistency)
 # ---------------------------------------------------------------------------
 
-_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
+_TOKEN_RE = re.compile(r"\w+")
 
 
 def _tokenize(text: str) -> set[str]:

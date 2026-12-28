@@ -3,9 +3,15 @@
 R10 a build that started a background build does not return before the vectors are written.
 R11 recall_stats reports the vectors ON DISK: "Embeddings: N of M chunks", or "not built" plus the command,
     whatever embeddings flag its own load used (it loads without embeddings, so that flag said "not requested").
+R12 a claim whose process is gone holds nobody up, and a build that waited for another finishes what that one left.
 """
 
+import json
+import os
+import subprocess
+import sys
 import threading
+import time
 from unittest.mock import patch
 
 from synapt.recall import cli
@@ -143,3 +149,97 @@ def test_R10c_wait_for_embeddings_also_waits_for_another_process_building_the_st
     cli._wait_for_embeddings(index, poll=0.1, say=lines.append)
     assert db.embedded_chunk_count() == 3, (db.embedded_chunk_count(), lines)
     assert lines[-1] == "[build] Embeddings: 3 of 3 chunks", lines
+
+
+def _a_process_that_is_gone():
+    gone = subprocess.Popen([sys.executable, "-c", ""])
+    gone.wait()
+    return gone.pid
+
+
+def _ready():
+    gate = threading.Event()
+    gate.set()
+    return _Slow(gate)
+
+
+def test_R12_a_build_after_a_search_that_left_its_claim_builds_at_once(tmp_path):
+    """A one-shot search starts the first build in a thread, takes the claim and exits. The build after it waited out
+    the claim, five minutes, and then ended with no vector made."""
+    db = RecallDB(tmp_path / "recall.db")
+    chunks = _chunks()
+    db.save_chunks(chunks)
+    assert db.claim_embedding_build(f"{_a_process_that_is_gone()}:1", 300.0)
+    lines = []
+    with patch(_PROVIDER, return_value=_ready()):
+        index = TranscriptIndex(chunks, use_embeddings=True, cache_dir=tmp_path, db=db)
+        assert getattr(index, "_embedding_build_thread", None) is not None, "the dead search still holds the build"
+        cli._wait_for_embeddings(index, poll=0.05, say=lines.append)
+    assert db.embedded_chunk_count() == 3, lines
+
+
+def test_R12b_a_builder_that_ends_half_way_leaves_the_rest_to_the_one_waiting(tmp_path):
+    db = RecallDB(tmp_path / "recall.db")
+    chunks = _chunks()
+    db.save_chunks(chunks)
+    assert db.claim_embedding_build("other:1", 300.0)
+    lines = []
+
+    def other_ends_after_one():
+        other = RecallDB(tmp_path / "recall.db")
+        rowid = other._conn.execute("SELECT rowid FROM chunks").fetchone()[0]
+        other.save_embeddings({rowid: [0.3] * _DIM})
+        other.release_embedding_build("other:1")
+        other.close()
+
+    with patch(_PROVIDER, return_value=_ready()):
+        index = TranscriptIndex(chunks, use_embeddings=True, cache_dir=tmp_path, db=db)
+        assert getattr(index, "_embedding_build_thread", None) is None
+        threading.Timer(0.3, other_ends_after_one).start()
+        cli._wait_for_embeddings(index, poll=0.05, say=lines.append)
+    assert db.embedded_chunk_count() == 3, lines
+    assert lines[-1].startswith("[build] Embeddings: 3 of 3"), lines
+
+
+def test_R12c_only_a_process_of_this_computer_is_asked_for(tmp_path):
+    """A number from another computer that shares the store says nothing here; neither does a claim an older version
+    wrote, with no computer named; nor an owner that is no process. A process that runs keeps its claim."""
+    db = RecallDB(tmp_path / "recall.db")
+    gone = f"{_a_process_that_is_gone()}:1"
+    assert db.claim_embedding_build(gone, 300.0) and db.embedding_build_claim(300.0) is None
+    assert db.claim_embedding_build(f"{os.getpid()}:1", 300.0) and db.embedding_build_claim(300.0) is not None
+    db.release_embedding_build(f"{os.getpid()}:1")
+    assert db.claim_embedding_build("other:1", 300.0) and db.embedding_build_claim(300.0) is not None
+    db.release_embedding_build("other:1")
+    db.set_metadata(db.EMBED_CLAIM_KEY, json.dumps({"owner": gone, "ts": time.time()}))
+    assert db.embedding_build_claim(300.0) is not None, "a claim with no computer named waits for its time"
+    db.set_metadata(db.EMBED_CLAIM_KEY, json.dumps({"owner": gone, "ts": time.time(), "host": "another"}))
+    assert db.embedding_build_claim(300.0) is not None
+
+
+def test_R12d_a_sandbox_that_cannot_see_the_builder_leaves_its_claim(tmp_path, monkeypatch):
+    """A sandboxed shell on Linux has the host's name and process numbers of its own. A search in it took the claim of
+    a build that ran outside, and that build stopped half way."""
+    db = RecallDB(tmp_path / "recall.db")
+    gone = f"{_a_process_that_is_gone()}:1"
+    # Said here and not asked for: with the platform called linux, a Windows run would send this number a Ctrl-C.
+    monkeypatch.setattr("synapt.recall.session_start._pid_alive", lambda pid: False)
+    links = {"now": "pid:[4026531836]"}
+
+    def readlink(path, *a, **k):
+        assert path == "/proc/self/ns/pid"
+        if links["now"] is None:
+            raise OSError("not here")
+        return links["now"]
+
+    monkeypatch.setattr("synapt.recall.storage.sys.platform", "linux")
+    monkeypatch.setattr("synapt.recall.storage.os.readlink", readlink)
+    assert db.claim_embedding_build(gone, 300.0)
+    assert db.embedding_build_claim(300.0) is None, "control: where the process can be seen, its end frees the claim"
+    links["now"] = "pid:[4026532999]"
+    assert db.embedding_build_claim(300.0) is not None
+    assert not db.claim_embedding_build("2:1", 300.0)
+    links["now"] = None
+    assert db.embedding_build_claim(300.0) is not None, "a place that cannot be named asks nobody"
+    db.release_embedding_build(gone)
+    assert db.claim_embedding_build(gone, 300.0) and db.embedding_build_claim(300.0) is not None

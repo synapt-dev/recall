@@ -53,6 +53,9 @@ class EmbeddingUnavailable(KindOnlyError):
 
 # What a person can do about a failed load, since the line names only the error's kind.
 _LOAD_HINT = MODEL_FETCH_HINT
+# The one way to get search by meaning that reaches every kind of install: a plain `pip install` of the package it needs
+# goes past a uv tool or pipx install of synapt. Every message that names the repair uses these words.
+INSTALL_MEANING = 'install "synapt[all]" (several GB) the way you installed synapt (uv tool, pipx or pip)'
 _IMPORT_HINT = "sentence-transformers or a package it needs did not import: reinstall it."
 
 
@@ -289,6 +292,12 @@ class EmbeddingProvider:
         return self.embed([text])[0]
 
 
+# One model is loaded at a time in this process. A search can start the build of the vectors in a thread and load the
+# model for its own question at the same moment, and two loads at once fail inside transformers. One lock for every
+# LocalEmbeddings, not one each: the search and the build may hold two of them.
+_model_load_lock = threading.Lock()
+
+
 class LocalEmbeddings(EmbeddingProvider):
     """Local embeddings via sentence-transformers. No network required.
 
@@ -317,30 +326,34 @@ class LocalEmbeddings(EmbeddingProvider):
         """Load the model on first use, not at init time.
 
         A load that raises is remembered for ``_retry_seconds()``: within that bound this raises EmbeddingUnavailable
-        at once instead of loading again, and the failure is logged once, here, not once per call.
+        at once instead of loading again, and the failure is logged once, here, not once per call. A caller that waited
+        for another's load finds the model, or that failure, and does not load again.
         """
         if self._model is not None:
             return
-        if self._failed_at is not None:
-            age = _clock() - self._failed_at
+        with _model_load_lock:
+            if self._model is not None:
+                return
+            if self._failed_at is not None:
+                age = _clock() - self._failed_at
+                bound = _retry_seconds()
+                if age < bound:
+                    raise EmbeddingUnavailable(_load_failed_line(self._failed_reason, self._failed_hint, age, bound))
+            try:
+                self._load_model()
+                return
+            except Exception as exc:
+                self._failed_at = _clock()
+                self._failed_reason = type(exc).__name__  # its kind, never its text: see _load_failed_line
+                self._failed_hint = _load_hint(exc)
+            # Past the except block, so nothing raised from here on, _retry_seconds on a bad setting included, is
+            # chained to the library's error: its text, and a traceback's chain to it, would carry the address.
             bound = _retry_seconds()
-            if age < bound:
-                raise EmbeddingUnavailable(_load_failed_line(self._failed_reason, self._failed_hint, age, bound))
-        try:
-            self._load_model()
-            return
-        except Exception as exc:
-            self._failed_at = _clock()
-            self._failed_reason = type(exc).__name__  # its kind, never its text: see _load_failed_line
-            self._failed_hint = _load_hint(exc)
-        # Past the except block, so nothing raised from here on, _retry_seconds on a bad setting included, is chained
-        # to the library's error: its text, and a traceback's chain to it, would carry the address.
-        bound = _retry_seconds()
-        import logging
-        logging.getLogger(__name__).warning(
-            "embedding model %s did not load (%s); semantic search is off for %.0fs, keyword search continues. %s",
-            self._model_name, self._failed_reason, bound, self._failed_hint)
-        raise EmbeddingUnavailable(_load_failed_line(self._failed_reason, self._failed_hint, 0.0, bound)) from None
+            import logging
+            logging.getLogger(__name__).warning(
+                "embedding model %s did not load (%s); semantic search is off for %.0fs, keyword search continues. %s",
+                self._model_name, self._failed_reason, bound, self._failed_hint)
+            raise EmbeddingUnavailable(_load_failed_line(self._failed_reason, self._failed_hint, 0.0, bound)) from None
 
     def _load_model(self) -> None:
         if self._model is None:
@@ -349,8 +362,9 @@ class LocalEmbeddings(EmbeddingProvider):
             if self._device is None:
                 self._device = _detect_device()
 
-            self._model = _load_cached_first(SentenceTransformer, self._model_name, device=self._device)
-            self._dim_cached = self._model.get_sentence_embedding_dimension()
+            model = _load_cached_first(SentenceTransformer, self._model_name, device=self._device)
+            self._dim_cached = model.get_sentence_embedding_dimension()
+            self._model = model  # last: a caller in another thread that sees the model reads the width with it
 
     @property
     def dim(self) -> int:
@@ -836,8 +850,7 @@ def _resolve_provider(prefer_local: bool) -> Optional[EmbeddingProvider]:
         if _module_present("sentence_transformers"):
             return ChildEmbeddings() if _use_child_embedder else LocalEmbeddings()
         log.info(
-            "sentence-transformers not installed. "
-            "Install with: pip install sentence-transformers",
+            "sentence-transformers not installed. For search by meaning, " + INSTALL_MEANING,
             extra={NO_PROVIDER_NOTE: True},
         )
 
@@ -859,9 +872,8 @@ def _resolve_provider(prefer_local: bool) -> Optional[EmbeddingProvider]:
                 "Ollama embeddings model %r returns %d dimensions but this store "
                 "holds %d; REFUSING it so the store is never handed an "
                 "unwritable vector (search falls back to BM25 keyword matching). "
-                "Pull a %d-dimension model, or install sentence-transformers for "
-                "hybrid semantic search.",
-                provider.model, width, EMBEDDING_DIM, EMBEDDING_DIM,
+                "Pull a %d-dimension model, or %s.",
+                provider.model, width, EMBEDDING_DIM, EMBEDDING_DIM, INSTALL_MEANING,
             )
             _none_because[prefer_local] = "width"
             return None
@@ -872,8 +884,7 @@ def _resolve_provider(prefer_local: bool) -> Optional[EmbeddingProvider]:
 
     log.warning(
         "No embedding provider found — search will use BM25 only (keyword matching). "
-        "Install sentence-transformers for hybrid semantic search: "
-        "pip install sentence-transformers",
+        "For search by meaning, " + INSTALL_MEANING,
         extra={NO_PROVIDER_NOTE: True},
     )
     _none_because[prefer_local] = "absent"

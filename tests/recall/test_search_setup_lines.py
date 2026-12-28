@@ -24,7 +24,9 @@ from pathlib import Path
 import pytest
 
 from _store_text import store_steps
-from synapt.recall import cli
+from synapt.recall import cli, embeddings, server
+from synapt.recall.core import TranscriptChunk
+from synapt.recall.storage import RecallDB
 
 QUERY = "why not Postgres"
 UNREAD = ("Searching by words only: this store was also searchable by meaning, but nothing here can read its "
@@ -227,3 +229,28 @@ def test_the_mcp_servers_logging_is_unchanged(tmp_path):
     assert done.returncode == 0, done.stderr
     assert "No embedding provider found" in done.stderr, done.stderr
     assert UNREAD not in done.stderr
+
+
+def test_every_message_names_a_repair_that_reaches_the_install():
+    """`pip install sentence-transformers` goes past a uv tool or pipx install: the person follows it and nothing changes."""
+    folder = Path(embeddings.__file__).parent
+    told = [f"{f.name}:{n}" for f in sorted(folder.glob("*.py"))
+            for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1)
+            if "pip install sentence-transformers" in line and not line.lstrip().startswith("#")]
+    assert not told, told
+
+
+@pytest.mark.parametrize("vectors", [0, 1])
+def test_stats_with_nothing_to_read_vectors_says_what_to_install(tmp_path, monkeypatch, vectors):
+    """With no provider a build makes no vector, so `run a build` alone was no way out."""
+    db = RecallDB(tmp_path / "recall.db")
+    db.save_chunks([TranscriptChunk(id="c", session_id="s", timestamp="2026-01-01T10:00:00Z", turn_index=0,
+                                    user_text="where do owls nest", assistant_text="in the barn")])
+    if vectors:
+        db.save_embeddings({r[0]: [0.1] * 384 for r in db._conn.execute("SELECT rowid FROM chunks").fetchall()})
+    db.close()
+    monkeypatch.setattr(server, "project_index_dir", lambda *a, **k: tmp_path)
+    monkeypatch.setattr(embeddings, "get_embedding_provider", lambda *a, **k: None)
+    [line] = [row for row in server.recall_stats().splitlines() if row.startswith("Embeddings:")]
+    assert embeddings.INSTALL_MEANING in line
+    assert ("run `synapt recall build`" in line) is not bool(vectors)

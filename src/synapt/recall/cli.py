@@ -89,7 +89,7 @@ from synapt.recall.core import (
 from synapt.recall.chatgpt import parse_chatgpt_archive
 from synapt.recall.progress import ProgressLog, phase
 from synapt.recall.storage import _schema_reads_alone  # noqa: F401  (moved; cli callers and tests import it here)
-from synapt.recall.embeddings import NO_PROVIDER_NOTE, get_embedding_provider
+from synapt.recall.embeddings import INSTALL_MEANING, NO_PROVIDER_NOTE, get_embedding_provider
 from synapt.out_of_git import keep_out_of_git
 from synapt.recall.transcript_copy import CopyBudget
 from synapt.recall.journal import (
@@ -404,10 +404,11 @@ def _index_saved_facts(db, project_dir: Path | None) -> bool:
 
     True when there is a file of facts and it was compared.
     """
-    from synapt.recall.knowledge import _knowledge_path, index_saved_facts
+    from synapt.recall.knowledge import _knowledge_path, carry_corrections, index_saved_facts
 
     try:
         path = _knowledge_path(project_dir)
+        carry_corrections(path, project_index_dir(project_dir))
         added, damaged = index_saved_facts(db, path)
     except Exception as exc:
         print(f"  Saved facts: could not be compared with the index ({exc}). Run the build again.")
@@ -920,8 +921,7 @@ BUILDING_LINE = (
 # What `synapt init` says, once, when no embedding provider is at work. It stands
 # in place of the resolver's setup lines, which setup keeps off the terminal.
 WORDS_ONLY_SETUP_LINE = (
-    'Search looks for your words. For search by meaning, install "synapt[all]" '
-    "(several GB) the way you installed synapt (uv tool, pipx or pip)."
+    f"Search looks for your words. For search by meaning, {INSTALL_MEANING}."
 )
 
 # What `synapt recall search` says, once, when the store holds vectors and
@@ -929,8 +929,7 @@ WORDS_ONLY_SETUP_LINE = (
 VECTORS_UNREAD_LINE = (
     "Searching by words only: this store was also searchable by meaning, but "
     "nothing here can read its vectors now (sentence-transformers is not "
-    "installed and no Ollama model answers). To get it back: "
-    'install "synapt[all]" (several GB) the way you installed synapt (uv tool, pipx or pip), '
+    f"installed and no Ollama model answers). To get it back: {INSTALL_MEANING}, "
     "or start the Ollama model that made them."
 )
 
@@ -974,14 +973,23 @@ def _wait_for_embeddings(index, poll: float = 2.0, say=print) -> None:
             from synapt.recall.core import EMBED_CLAIM_STALE_S
             total = index._embedding_progress[1]
             last = None
-            while index._db.embedding_build_claim(EMBED_CLAIM_STALE_S) is not None:
+            while True:
+                while index._db.embedding_build_claim(EMBED_CLAIM_STALE_S) is not None:
+                    done = index._db.embedded_chunk_count()
+                    if done != last:
+                        say(f"[build] Embeddings: {done} of {total} chunks (another process is building them)")
+                        last = done
+                    time.sleep(poll)
                 done = index._db.embedded_chunk_count()
-                if done != last:
-                    say(f"[build] Embeddings: {done} of {total} chunks (another process is building them)")
-                    last = done
-                time.sleep(poll)
-            say(f"[build] Embeddings: {index._db.embedded_chunk_count()} of {total} chunks")
-        return
+                if done >= total:
+                    say(f"[build] Embeddings: {done} of {total} chunks")
+                    return
+                # The other one ended before the work did: the rest is this build's. False: a third was quicker.
+                if index._start_embedding_thread(index._content_hash(), first=True):
+                    thread = index._embedding_build_thread
+                    break
+        else:
+            return
     last = None
     while thread.is_alive():
         thread.join(poll)
@@ -2028,7 +2036,7 @@ def _archive_and_build_locked(
     # Compact + dedup knowledge nodes
     try:
         from synapt.recall.knowledge import (
-            SetAsideFailed, dedup_knowledge_nodes, compact_knowledge, _knowledge_path,
+            SetAsideFailed, carry_corrections, dedup_knowledge_nodes, compact_knowledge, _knowledge_path,
             format_dedup_pairs, hidden_by_merge, set_aside_note,
         )
         # Always compact first — removes same-ID duplicates from append-only JSONL
@@ -2038,6 +2046,7 @@ def _archive_and_build_locked(
         lookalikes: list = []
         try:
             if kn_path.exists():
+                carry_corrections(kn_path, index_dir)  # before the merge, which copies the file over the index
                 with phase("knowledge: compact"):
                     compacted = compact_knowledge(kn_path, set_aside)
                 if compacted and set_aside:
@@ -4794,7 +4803,7 @@ class HookSettingsError(Exception):
 
 
 def _hook_tail(command: str) -> str:
-    """A hook command without its executable word, when that word is synapt (bare or an absolute path).
+    """A hook command without its executable word, when that word is synapt (bare or an absolute path, synapt.exe too).
 
     Matching hooks by this tail is what makes a hook written with one synapt path the SAME hook as one written
     with another, so re-installing from a different venv replaces the entry instead of adding a second.
@@ -4803,7 +4812,8 @@ def _hook_tail(command: str) -> str:
         words = shlex.split(command)
     except ValueError:
         return command
-    if words and os.path.basename(words[0]) == "synapt":
+    name = re.split(r"[\\/]", words[0])[-1] if words else ""
+    if name == "synapt" or name.lower() == "synapt.exe":  # setup on Windows writes ...\synapt.EXE
         return " ".join(words[1:])
     return command
 
@@ -5296,8 +5306,8 @@ def generate_startup_context(
 
     # 6. Knowledge nodes
     try:
-        from synapt.recall.knowledge import read_nodes, format_knowledge_for_session_start
-        kn_text = format_knowledge_for_session_start(read_nodes())
+        from synapt.recall.knowledge import _knowledge_path, format_knowledge_for_session_start, with_corrections
+        kn_text = format_knowledge_for_session_start(with_corrections(_knowledge_path(), project_index_dir(None)))
         if kn_text:
             lines.append(kn_text)
     except Exception:
@@ -5638,6 +5648,7 @@ def _compact_matcher_notice() -> str | None:
     ``compact``. Re-running setup moves the command to the new matcher; a hook never edits the
     user's settings itself, so it only says so. Read only, and silent on anything it cannot read.
     """
+    tail = _hook_tail(str(_GLOBAL_HOOKS["SessionStart"]["command"]))  # setup writes synapt's absolute path
     try:
         settings = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8"))
         groups = settings.get("hooks", {}).get("SessionStart", [])
@@ -5645,7 +5656,7 @@ def _compact_matcher_notice() -> str | None:
             str(group.get("matcher") or "")
             for group in groups if isinstance(group, dict)
             for hook in group.get("hooks", []) or []
-            if isinstance(hook, dict) and hook.get("command") == _GLOBAL_HOOKS["SessionStart"]["command"]
+            if isinstance(hook, dict) and _hook_tail(str(hook.get("command", ""))) == tail
         ]
     except Exception:
         return None

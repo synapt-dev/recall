@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 import logging
 
 from synapt._models._utils import error_reason
-from synapt.recall.bm25 import _search_tokens, _tokenize
+from synapt.recall.bm25 import _search_tokens, _tokenize, a_to_z_part
 from synapt.recall.journal import extract_session_id, latest_transcript_path
 from synapt.recall.storage import _FTS_STOP_WORDS
 
@@ -621,9 +621,11 @@ def search_live_transcript(
     # "release ... release." are two words to _tokenize and one to _search_tokens: a chunk keeps the higher
     # score, so that none falls under min_score because the end of a sentence now counts as the same word.
     best: dict[int, float] = {}
+    # The same for a question of which one English word stands in the chunk and the rest is in another alphabet.
     for tokens in (_tokenize, _search_tokens):
-        for i, score in _score_chunks(chunks, tokens(query), tokens):
-            best[i] = max(score, best.get(i, 0.0))
+        for asked in dict.fromkeys((query, a_to_z_part(query))):
+            for i, score in _score_chunks(chunks, tokens(asked), tokens):
+                best[i] = max(score, best.get(i, 0.0))
     scored = sorted(best.items(), key=lambda t: (-t[1], -chunks[t[0]].byte_offset))
 
     # Apply min_score gate: suppress weakly-relevant live context so it does

@@ -44,7 +44,7 @@ logger = logging.getLogger("synapt.recall")
 from synapt.recall.bm25 import BM25, _search_tokens, _tokenize
 from synapt.recall.hybrid import augment_query_for_intent, extract_entities
 from synapt.recall.progress import ProgressLog, note, phase
-from synapt.recall.storage import RecallDB, _escape_fts_query, _escape_fts_tokens, _placed_after, _sentence_end_rows
+from synapt.recall.storage import RecallDB, _any_word_tokens, _escape_fts_query, _escape_fts_tokens, _placed_after, _sentence_end_rows
 from synapt.recall.vector_math import cosine_similarity
 from synapt.recall.sharded_db import ShardedRecallDB
 
@@ -1791,7 +1791,7 @@ class TranscriptIndex:
                         self._db.get_knowledge_embeddings()
                     ) if self._db is not None else False
                     if has_knowledge_embeddings:
-                        from synapt.recall.embeddings import get_embedding_provider
+                        from synapt.recall.embeddings import INSTALL_MEANING, get_embedding_provider
                         provider = get_embedding_provider()
                         if provider:
                             self._embed_provider = provider
@@ -1805,15 +1805,13 @@ class TranscriptIndex:
                             self._embedding_status = "unavailable"
                             self._vectors_unread = True
                             self._embedding_reason = (
-                                "No embedding provider found. "
-                                "Install sentence-transformers for semantic search: "
-                                "pip install sentence-transformers"
+                                f"No embedding provider found. For search by meaning, {INSTALL_MEANING}."
                             )
                     else:
                         self._embedding_status = "not built"
                         self._embedding_reason = NOT_BUILT_REASON
                 else:
-                    from synapt.recall.embeddings import get_embedding_provider
+                    from synapt.recall.embeddings import INSTALL_MEANING, get_embedding_provider
                     provider = get_embedding_provider()
                     if provider:
                         self._embed_provider = provider
@@ -1824,9 +1822,7 @@ class TranscriptIndex:
                         self._embedding_status = "unavailable"
                         self._vectors_unread = True
                         self._embedding_reason = (
-                            "No embedding provider found. "
-                            "Install sentence-transformers for semantic search: "
-                            "pip install sentence-transformers"
+                            f"No embedding provider found. For search by meaning, {INSTALL_MEANING}."
                         )
             except Exception as e:
                 # Its kind, not its text (SQLite's words pass, cut before a stored text they quote): the text can hold
@@ -3292,7 +3288,7 @@ class TranscriptIndex:
             )
 
         fts_results = words(query, max_chunks * 10)
-        if not fts_results and window is not None and len(_escape_fts_tokens(query)) > 1:
+        if not fts_results and window is not None and len(_any_word_tokens(query)) > 1:
             # all words may be found only outside the filter; then any word will do, as when they are found nowhere
             fts_results = raw(_escape_fts_query(query, use_or=True), max_chunks * 10)
         sentence_ends = _sentence_end_rows(raw, query, max_chunks * 10 - len(fts_results))
@@ -4186,9 +4182,11 @@ class TranscriptIndex:
             # Knowledge nodes are already distilled facts, so a single token
             # overlap (e.g. a person's name) is a meaningful signal.
             query_tokens = set(_search_tokens(query))
-            min_matches = max(1, round(len(query_tokens) * 0.2))
+            # Words with letters beyond a to z count when they match and do not raise the bar: a question may name one
+            # English word of a fact among many of its own.
+            min_matches = max(1, round(sum(map(str.isascii, query_tokens)) * 0.2))
             plain_tokens = set(_tokenize(query))
-            plain_min = max(1, round(len(plain_tokens) * 0.2))
+            plain_min = max(1, round(sum(map(str.isascii, plain_tokens)) * 0.2))
             # Coverage gate: with keyword hits present, only a strong
             # embedding match (>0.4) bypasses the token-overlap requirement —
             # the merged ranking has keyword context, so weak semantic extras

@@ -5,6 +5,11 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Changed
+- **A fact corrected in 0.25.2 or older stays corrected after an upgrade.** Those releases wrote a confirmed
+  correction to the search index only; the file of saved facts kept the old one. After an upgrade the session start
+  showed the old fact, and a consolidation, or a build that merged two facts, made it active again. The start now
+  takes the index's word where the file has nothing later, and a build or a consolidation writes the correction,
+  and the fact that replaced the old one, into the file. A fact saved again after its correction stays.
 - **After a compaction the session start shows what was said just before it.** The start used to do
   nothing after a compaction, so the agent woke with the client's summary alone and the person's last
   words, often the order being worked on, were out of its view. It now reads the client's own chat file
@@ -124,6 +129,12 @@ All notable changes to synapt are documented here.
   was, with a line that says so.
 
 ### Fixed
+- **A build after a first search makes the vectors at once.** With search by meaning installed, `synapt recall
+  search` on a new store starts the first vectors in the background and exits; the build after it waited five
+  minutes for a process that was gone, printed "0 of 60 chunks" and ended without making any. A claim on the
+  build now ends with its process when that ran on the same computer (on Linux, in the same process
+  namespace, so a search in a sandbox leaves a build outside alone), and a build that waited for another one
+  makes what that one left.
 - **A search after a build that was killed says the build did not finish, not "No results found."**
   A build killed from outside (out of memory, or ended by the system) could not say it stopped, and
   a search then answered "No results found." as if there were nothing to find. Now a search there
@@ -143,7 +154,16 @@ All notable changes to synapt are documented here.
   forgotten, retracted, superseded or contradicted, or with a state the tool does not know, is left
   out. Nothing in the store changes: a forgotten fact is still kept as forgotten, and a name it was
   listed under can be used for a new file.
+- **Messages about search by meaning name an install that works for a uv tool or pipx install too.** Three of them
+  said `pip install sentence-transformers`, which such an install never sees. Stats told a person with nothing
+  installed to run a build, which makes no vector there; it now says what to install first, and says when a store
+  holds vectors that nothing here can read.
 - **`synapt orient` prints the newest journal entry's decisions under DECIDED, not RULED OUT.** The JSON key `ruled_out` is unchanged.
+- **A search finds words in any alphabet, and words with accents.** The question was cut to the letters a to z
+  before it was asked, so "überweisung", "año", "ключ" or "مفتاح" found nothing, or a wrong piece of a word. The
+  whole word is asked for now, and an English word written against other letters ("Dockerを再起動") as well.
+  The index is the same, so no rebuild is needed. Languages written without spaces (Chinese, Japanese, Thai)
+  are still found only where spaces or signs stand around the word.
 - **The open pull request line at session start no longer has `gh` send a usage event.** On a branch,
   recall runs `gh pr list` to show the open pull request, and `gh` sends a usage event of its own
   unless it is turned off (`GH_TELEMETRY=false`, `DO_NOT_TRACK`, or `gh config set telemetry disabled`).

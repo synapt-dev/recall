@@ -42,6 +42,7 @@ from synapt.recall.journal import (
     _dedup_entries,
 )
 from synapt.recall.knowledge import (
+    carry_corrections,
     KnowledgeNode,
     SetAsideFailed,
     _knowledge_path,
@@ -4498,6 +4499,7 @@ def consolidate(
         return result
 
     # Load existing knowledge for context
+    carry_corrections(kn_path, project_index_dir(project_dir))
     existing_nodes = read_nodes(kn_path, status="active")
     decision_path = _dedup_decisions_path(project_dir)
 
@@ -5228,6 +5230,7 @@ def _sync_knowledge_to_db(project_dir: Path | None, kn_path: Path) -> None:
     try:
         from synapt.recall.knowledge import _store_locked
         from synapt.recall.storage import RecallDB
+        carry_corrections(kn_path, index_dir)
         with _store_locked(kn_path) as held:
             if held is None:
                 return
