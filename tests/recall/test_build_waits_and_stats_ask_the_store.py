@@ -222,6 +222,8 @@ def test_R12d_a_sandbox_that_cannot_see_the_builder_leaves_its_claim(tmp_path, m
     a build that ran outside, and that build stopped half way."""
     db = RecallDB(tmp_path / "recall.db")
     gone = f"{_a_process_that_is_gone()}:1"
+    # Said here and not asked for: with the platform called linux, a Windows run would send this number a Ctrl-C.
+    monkeypatch.setattr("synapt.recall.session_start._pid_alive", lambda pid: False)
     links = {"now": "pid:[4026531836]"}
 
     def readlink(path, *a, **k):
