@@ -495,6 +495,19 @@ def attachment(minute, second=0):
     return {"type": "attachment", "timestamp": _ts(minute, second), "attachment": {"type": "hook"}}
 
 
+def test_f5_the_first_message_is_there_however_the_short_answers_and_their_questions_fall(tmp_path):
+    """Chosen in one order and shown in another: a question put back for a short answer must not push it out."""
+    from synapt.recall import compact_start
+
+    for length in range(20, 260, 12):
+        rows = [person("FIRSTPURPOSE the work", 0)]
+        for i in range(1, 100):
+            rows += [agent(f"Shall I do {'x' * length} number {i}?", i), person(f"SHORT{i} yes", i, 30)]
+        out = compact_start.render_before_compaction(str(write_chat(tmp_path / f"{length}.jsonl", rows)))
+        assert "FIRSTPURPOSE the work" in out and "SHORT99 yes" in out, length
+        assert chars(out) < CLIENT_HOOK_LIMIT_CHARS
+
+
 def _chat_with_new_boundary(tmp_path):
     return write_chat(tmp_path / "chat.jsonl", [
         person("OLDWORD before the previous compaction", 1),
@@ -811,6 +824,23 @@ def test_r10b_startup_notice_when_compact_is_missing(tmp_path, monkeypatch):
 
 def test_r10b_no_notice_when_compact_is_there(tmp_path, monkeypatch):
     assert _notice(tmp_path, monkeypatch, "startup|resume|clear|compact|fork") is None
+
+
+@pytest.mark.parametrize("executable", ["/opt/a folder/bin/synapt", r"C:\Users\A B\Scripts\synapt.EXE", r"C:\py\synapt.exe"])
+def test_r10c_the_notice_knows_the_hook_setup_itself_wrote(tmp_path, executable):
+    """Setup writes synapt's absolute path, not the bare command: an old install of its own must get the line."""
+    settings = tmp_path / ".claude" / "settings.json"
+    with patch("synapt.recall.cli.Path.home", return_value=tmp_path):
+        cli._install_global_hooks(executable)
+        assert executable in json.dumps(json.loads(settings.read_text()), ensure_ascii=False).replace("\\\\", "\\")
+        assert cli._compact_matcher_notice() is None
+        old = settings.read_text().replace("|compact|", "|")
+        settings.write_text(old)
+        assert "synapt recall setup --install-hooks" in (cli._compact_matcher_notice() or "")
+        cli._install_global_hooks(executable.replace("synapt", "new/synapt"))  # the same program, moved
+        assert cli._compact_matcher_notice() is None
+        groups = json.loads(settings.read_text())["hooks"]["SessionStart"]
+        assert sum(len(g["hooks"]) for g in groups) == 1  # setup replaces its own entry, it does not add one
 
 
 # --- O: past the compaction before ------------------------------------------------------------------------

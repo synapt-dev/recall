@@ -4794,7 +4794,7 @@ class HookSettingsError(Exception):
 
 
 def _hook_tail(command: str) -> str:
-    """A hook command without its executable word, when that word is synapt (bare or an absolute path).
+    """A hook command without its executable word, when that word is synapt (bare or an absolute path, synapt.exe too).
 
     Matching hooks by this tail is what makes a hook written with one synapt path the SAME hook as one written
     with another, so re-installing from a different venv replaces the entry instead of adding a second.
@@ -4803,7 +4803,8 @@ def _hook_tail(command: str) -> str:
         words = shlex.split(command)
     except ValueError:
         return command
-    if words and os.path.basename(words[0]) == "synapt":
+    name = re.split(r"[\\/]", words[0])[-1] if words else ""
+    if name == "synapt" or name.lower() == "synapt.exe":  # setup on Windows writes ...\synapt.EXE
         return " ".join(words[1:])
     return command
 
@@ -5638,6 +5639,7 @@ def _compact_matcher_notice() -> str | None:
     ``compact``. Re-running setup moves the command to the new matcher; a hook never edits the
     user's settings itself, so it only says so. Read only, and silent on anything it cannot read.
     """
+    tail = _hook_tail(str(_GLOBAL_HOOKS["SessionStart"]["command"]))  # setup writes synapt's absolute path
     try:
         settings = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8"))
         groups = settings.get("hooks", {}).get("SessionStart", [])
@@ -5645,7 +5647,7 @@ def _compact_matcher_notice() -> str | None:
             str(group.get("matcher") or "")
             for group in groups if isinstance(group, dict)
             for hook in group.get("hooks", []) or []
-            if isinstance(hook, dict) and hook.get("command") == _GLOBAL_HOOKS["SessionStart"]["command"]
+            if isinstance(hook, dict) and _hook_tail(str(hook.get("command", ""))) == tail
         ]
     except Exception:
         return None
