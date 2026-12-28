@@ -13,9 +13,10 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import stat
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -422,6 +423,87 @@ def index_saved_facts(db, path: Path) -> tuple[int, int]:
             if changed:
                 db.save_knowledge_nodes(changed)
     return len(changed), damaged
+
+
+def _index_words(index_dir: Path) -> dict[str, dict]:
+    """Each fact that another replaced, and the one that replaced it, as the index has them, by id.
+
+    The index is opened to read only: the session start asks here, and it writes nothing.
+    """
+    from synapt.recall.sharding import live_store_path
+    from synapt.recall.storage import RecallDB
+
+    path = live_store_path(index_dir)
+    if not path.exists():
+        return {}
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = [RecallDB._knowledge_dict_from_row(r) for r in conn.execute(
+            "WITH replaced AS (SELECT id, superseded_by FROM knowledge "
+            "WHERE status = 'contradicted' AND superseded_by != '') SELECT * FROM knowledge "
+            "WHERE id IN (SELECT id FROM replaced UNION SELECT superseded_by FROM replaced)")]
+    return {r["id"]: r for r in rows}
+
+
+def _corrections(facts: dict[str, KnowledgeNode], words: dict[str, dict]) -> list[KnowledgeNode]:
+    """The records *facts*, a file's, lacks of the corrections in *words*, an index's.
+
+    Up to 0.25.2 a confirmed correction went into the index only. The file kept the old fact as active and never got
+    the new one, so whatever read the file, or copied it over the index, brought the old fact back as true. A fact
+    is taken as corrected when the index has its successor, and the file holds nothing later about it: one the
+    person saved again after the correction stays. The text is the file's, the word on it the index's.
+    """
+    found: dict[str, KnowledgeNode] = {}
+    for word in words.values():
+        fact = facts.get(word["id"])
+        if (word["status"] != "contradicted" or word["superseded_by"] not in words or fact is None
+                or fact.status != "active" or _is_later(fact.updated_at, word["updated_at"])):
+            continue
+        kept = {k: word[k] for k in ("status", "superseded_by", "contradiction_note", "valid_until", "updated_at",
+                                     "lineage_id")}
+        found[fact.id] = KnowledgeNode.from_dict({**fact.to_dict(), **kept})
+        after = word["superseded_by"]                  # the new fact, and what replaced that one in its turn
+        while after in words and after not in facts and after not in found:
+            found[after] = KnowledgeNode.from_dict(words[after])
+            after = words[after]["superseded_by"]
+    return list(found.values())
+
+
+def _only_in_index(path: Path, nodes: list[KnowledgeNode], index_dir: Path) -> list[KnowledgeNode]:
+    """:func:`_corrections` of *nodes*, the facts read from *path*. An index that cannot be read has none."""
+    try:
+        words = _index_words(index_dir)
+        facts = {n.id: n for n in nodes}
+        if not _corrections(facts, words):
+            return []
+        # A fact left out because its newest line is damaged is no gap to fill: the index may hold an older word on it.
+        for gone in left_out(path).keys() - facts.keys():
+            words.pop(gone, None)
+        return _corrections(facts, words)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        logger.debug("The index could not be asked for corrections: %s", exc)
+        return []
+
+
+def with_corrections(path: Path, index_dir: Path) -> list[KnowledgeNode]:
+    """The facts of the file at *path*, with the corrections only the index has. Nothing is written."""
+    nodes = read_nodes(path)
+    return list({n.id: n for n in [*nodes, *_only_in_index(path, nodes, index_dir)]}.values())
+
+
+def carry_corrections(path: Path, index_dir: Path) -> int:
+    """Write the corrections only the index has into the file at *path*. Returns how many records were added.
+
+    To be called before the file is copied over the index or its facts are compared, and outside the file's lock:
+    each record is appended under it.
+    """
+    if not path.exists():
+        return 0
+    found = _only_in_index(path, read_nodes(path), index_dir)
+    # The new fact first: a stop in between leaves both, never neither.
+    for node in sorted(found, key=lambda n: n.status == "contradicted"):
+        append_node(node, path)
+    return len(found)
 
 
 _warned: set[tuple[str, int]] = set()
