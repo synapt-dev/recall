@@ -601,6 +601,8 @@ It then lists, by id only, the facts a build set aside because a later fact took
 with its confidence, tags, sessions, turns and dates, and
 `--drop <id>` removes the last saved copy of one (the session transcript it came from may still hold its words). They are kept in
 `.synapt/recall/knowledge-set-aside.jsonl`, which is never exported and which `synapt recall redact` reaches too.
+Last, it lists superseded or contradicted facts with no record that the tool put them down, with their words;
+consolidate will not write these back by itself, and `--restore <id>` brings one back.
 
 File history and timelines are MCP tools your agent calls:
 
