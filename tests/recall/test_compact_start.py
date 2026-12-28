@@ -495,6 +495,19 @@ def attachment(minute, second=0):
     return {"type": "attachment", "timestamp": _ts(minute, second), "attachment": {"type": "hook"}}
 
 
+def test_f5_the_first_message_is_there_however_the_short_answers_and_their_questions_fall(tmp_path):
+    """Chosen in one order and shown in another: a question put back for a short answer must not push it out."""
+    from synapt.recall import compact_start
+
+    for length in range(20, 260, 12):
+        rows = [person("FIRSTPURPOSE the work", 0)]
+        for i in range(1, 100):
+            rows += [agent(f"Shall I do {'x' * length} number {i}?", i), person(f"SHORT{i} yes", i, 30)]
+        out = compact_start.render_before_compaction(str(write_chat(tmp_path / f"{length}.jsonl", rows)))
+        assert "FIRSTPURPOSE the work" in out and "SHORT99 yes" in out, length
+        assert chars(out) < CLIENT_HOOK_LIMIT_CHARS
+
+
 def _chat_with_new_boundary(tmp_path):
     return write_chat(tmp_path / "chat.jsonl", [
         person("OLDWORD before the previous compaction", 1),

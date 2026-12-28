@@ -348,10 +348,10 @@ def render(found: BeforeCompaction, path: str, limit: int) -> str:
         # between. Shown newest first all the same, so the first message stands last.
         place = {id(s): i for i, s in enumerate(people)}
         order = [people[0], *([] if first is people[0] else [first]), *(s for s in people[1:] if s is not first)]
-        taken = order[:len(_fill(order, path, person_room, first))]
-        taken.sort(key=lambda s: place.get(id(s), len(people)))
-        person_blocks = _fill(taken, path, person_room, first)
-        shown_people = sum(1 for s in taken if id(s) in place)
+        filled = _fill(order, path, person_room, first)
+        taken = sorted(zip(order, filled), key=lambda pair: place.get(id(pair[0]), len(people)))
+        person_blocks = [block for _, block in taken]
+        shown_people = sum(1 for s, _ in taken if id(s) in place)
     agent_room = room - sum(chars(b) + 1 for b in person_blocks)
     agent_blocks = _fill(agents, path, agent_room)
     parts = [_top_line(people, person_blocks, path, first), ""]
