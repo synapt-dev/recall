@@ -49,6 +49,8 @@ def answers(tmp_path_factory):
         for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "SYNAPT_RECALL_ROOT", "GRIPSPACE_ROOT"):
             patch.delenv(name, raising=False)
         patch.chdir(project)
+        # Words alone: with a model installed the first search starts making vectors, and later questions get both.
+        patch.setattr("synapt.recall.embeddings.get_embedding_provider", lambda *a, **k: None)
         clear_config_cache()
         folder = home / ".claude" / "projects" / project_slug(project.resolve())
         folder.mkdir(parents=True)
