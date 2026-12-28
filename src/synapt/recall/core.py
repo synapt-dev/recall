@@ -1791,7 +1791,7 @@ class TranscriptIndex:
                         self._db.get_knowledge_embeddings()
                     ) if self._db is not None else False
                     if has_knowledge_embeddings:
-                        from synapt.recall.embeddings import get_embedding_provider
+                        from synapt.recall.embeddings import INSTALL_MEANING, get_embedding_provider
                         provider = get_embedding_provider()
                         if provider:
                             self._embed_provider = provider
@@ -1805,15 +1805,13 @@ class TranscriptIndex:
                             self._embedding_status = "unavailable"
                             self._vectors_unread = True
                             self._embedding_reason = (
-                                "No embedding provider found. "
-                                "Install sentence-transformers for semantic search: "
-                                "pip install sentence-transformers"
+                                f"No embedding provider found. For search by meaning, {INSTALL_MEANING}."
                             )
                     else:
                         self._embedding_status = "not built"
                         self._embedding_reason = NOT_BUILT_REASON
                 else:
-                    from synapt.recall.embeddings import get_embedding_provider
+                    from synapt.recall.embeddings import INSTALL_MEANING, get_embedding_provider
                     provider = get_embedding_provider()
                     if provider:
                         self._embed_provider = provider
@@ -1824,9 +1822,7 @@ class TranscriptIndex:
                         self._embedding_status = "unavailable"
                         self._vectors_unread = True
                         self._embedding_reason = (
-                            "No embedding provider found. "
-                            "Install sentence-transformers for semantic search: "
-                            "pip install sentence-transformers"
+                            f"No embedding provider found. For search by meaning, {INSTALL_MEANING}."
                         )
             except Exception as e:
                 # Its kind, not its text (SQLite's words pass, cut before a stored text they quote): the text can hold

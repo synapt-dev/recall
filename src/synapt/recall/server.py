@@ -2872,6 +2872,12 @@ def recall_stats() -> str:
         if embedded is not None and waiting and not total_chunks:
             lines.append(f"Embeddings: none yet{waiting}")
         elif embedded is not None and total_chunks:
+            from synapt.recall.embeddings import INSTALL_MEANING, get_embedding_provider
+
+            # Naming the provider loads no local model; it says whether search can use these embeddings.
+            provider = None
+            with contextlib.suppress(Exception):
+                provider = get_embedding_provider()
             if embedded == 0:
                 from synapt.recall.core import EMBED_CLAIM_STALE_S
 
@@ -2880,21 +2886,21 @@ def recall_stats() -> str:
                     building = db.embedding_build_claim(EMBED_CLAIM_STALE_S) is not None
                 if building:
                     lines.append(f"Embeddings: building, 0 of {total_chunks} chunks{waiting}")
+                elif provider is None:
+                    lines.append(
+                        f"Embeddings: not built (0 of {total_chunks} chunks{waiting}); search is keyword-only. "
+                        f"For search by meaning, {INSTALL_MEANING}, then run `synapt recall build`."
+                    )
                 else:
                     lines.append(
                         f"Embeddings: not built (0 of {total_chunks} chunks{waiting}); search is keyword-only. "
                         "Run `synapt recall build` (it waits until done) to build them."
                     )
             else:
-                # Naming the provider loads no local model; it says whether search can use these embeddings.
-                provider = None
-                with contextlib.suppress(Exception):
-                    from synapt.recall.embeddings import get_embedding_provider
-
-                    provider = get_embedding_provider()
-                provider_name = type(provider).__name__ if provider else None
-                suffix = f" ({provider_name})" if provider_name else ""
-                lines.append(f"Embeddings: {embedded} of {total_chunks} chunks{suffix}{waiting}")
+                name = f" ({type(provider).__name__})" if provider else ""
+                unread = ("" if provider else
+                          f". Nothing here can read them now; to search by meaning again, {INSTALL_MEANING}")
+                lines.append(f"Embeddings: {embedded} of {total_chunks} chunks{name}{waiting}{unread}")
         elif stats.get("embeddings_active"):
             lines.append(f"Embeddings: active ({stats.get('embedding_provider', 'unknown')})")
         elif index is not None and index._embedding_status == "unavailable":
