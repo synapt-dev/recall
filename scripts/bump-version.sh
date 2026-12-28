@@ -54,6 +54,10 @@ if [ "$NEW" = "$CURRENT" ]; then
     exit 0
 fi
 
+# A plugin whose files changed needs a higher version of its own, or its users keep the old files. Checked before
+# anything is written.
+python3 -I "$SCRIPT_DIR/plugin_release.py" check
+
 echo "Bumping: $CURRENT → $NEW"
 echo ""
 
@@ -81,6 +85,10 @@ with open(path, "w", encoding="utf-8") as fh:
 PY
 echo "  ✓ server.json"
 
+# tests/fixtures/plugin-release.json (what this release ships of the two plugins)
+python3 -I "$SCRIPT_DIR/plugin_release.py" record "$NEW"
+echo "  ✓ tests/fixtures/plugin-release.json"
+
 # --- Verify ---
 VERIFY_PYPROJECT=$(grep '^version = ' "$PYPROJECT" | head -1 | sed 's/version = "\(.*\)"/\1/')
 VERIFY_INIT=$(grep '__version__' "$INIT_PY" | sed 's/__version__ = "\(.*\)"/\1/' | tr -d ' ')
@@ -99,7 +107,7 @@ echo ""
 echo "Version bumped to $NEW"
 echo ""
 echo "Next steps:"
-echo "  gr add pyproject.toml src/synapt/recall/__init__.py server.json"
+echo "  gr add pyproject.toml src/synapt/recall/__init__.py server.json tests/fixtures/plugin-release.json"
 echo "  gr commit -m \"chore: bump version to $NEW\""
 echo "  git tag v$NEW"
 echo "  gr push -u && git push --tags"
