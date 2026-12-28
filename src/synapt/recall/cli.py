@@ -89,7 +89,7 @@ from synapt.recall.core import (
 from synapt.recall.chatgpt import parse_chatgpt_archive
 from synapt.recall.progress import ProgressLog, phase
 from synapt.recall.storage import _schema_reads_alone  # noqa: F401  (moved; cli callers and tests import it here)
-from synapt.recall.embeddings import NO_PROVIDER_NOTE, get_embedding_provider
+from synapt.recall.embeddings import INSTALL_MEANING, NO_PROVIDER_NOTE, get_embedding_provider
 from synapt.out_of_git import keep_out_of_git
 from synapt.recall.transcript_copy import CopyBudget
 from synapt.recall.journal import (
@@ -921,8 +921,7 @@ BUILDING_LINE = (
 # What `synapt init` says, once, when no embedding provider is at work. It stands
 # in place of the resolver's setup lines, which setup keeps off the terminal.
 WORDS_ONLY_SETUP_LINE = (
-    'Search looks for your words. For search by meaning, install "synapt[all]" '
-    "(several GB) the way you installed synapt (uv tool, pipx or pip)."
+    f"Search looks for your words. For search by meaning, {INSTALL_MEANING}."
 )
 
 # What `synapt recall search` says, once, when the store holds vectors and
@@ -930,8 +929,7 @@ WORDS_ONLY_SETUP_LINE = (
 VECTORS_UNREAD_LINE = (
     "Searching by words only: this store was also searchable by meaning, but "
     "nothing here can read its vectors now (sentence-transformers is not "
-    "installed and no Ollama model answers). To get it back: "
-    'install "synapt[all]" (several GB) the way you installed synapt (uv tool, pipx or pip), '
+    f"installed and no Ollama model answers). To get it back: {INSTALL_MEANING}, "
     "or start the Ollama model that made them."
 )
 

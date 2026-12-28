@@ -148,6 +148,10 @@ All notable changes to synapt are documented here.
   forgotten, retracted, superseded or contradicted, or with a state the tool does not know, is left
   out. Nothing in the store changes: a forgotten fact is still kept as forgotten, and a name it was
   listed under can be used for a new file.
+- **Messages about search by meaning name an install that works for a uv tool or pipx install too.** Three of them
+  said `pip install sentence-transformers`, which such an install never sees. Stats told a person with nothing
+  installed to run a build, which makes no vector there; it now says what to install first, and says when a store
+  holds vectors that nothing here can read.
 - **`synapt orient` prints the newest journal entry's decisions under DECIDED, not RULED OUT.** The JSON key `ruled_out` is unchanged.
 - **A search finds words in any alphabet, and words with accents.** The question was cut to the letters a to z
   before it was asked, so "überweisung", "año", "ключ" or "مفتاح" found nothing, or a wrong piece of a word. The

@@ -53,6 +53,9 @@ class EmbeddingUnavailable(KindOnlyError):
 
 # What a person can do about a failed load, since the line names only the error's kind.
 _LOAD_HINT = MODEL_FETCH_HINT
+# The one way to get search by meaning that reaches every kind of install: a plain `pip install` of the package it needs
+# goes past a uv tool or pipx install of synapt. Every message that names the repair uses these words.
+INSTALL_MEANING = 'install "synapt[all]" (several GB) the way you installed synapt (uv tool, pipx or pip)'
 _IMPORT_HINT = "sentence-transformers or a package it needs did not import: reinstall it."
 
 
@@ -836,8 +839,7 @@ def _resolve_provider(prefer_local: bool) -> Optional[EmbeddingProvider]:
         if _module_present("sentence_transformers"):
             return ChildEmbeddings() if _use_child_embedder else LocalEmbeddings()
         log.info(
-            "sentence-transformers not installed. "
-            "Install with: pip install sentence-transformers",
+            "sentence-transformers not installed. For search by meaning, " + INSTALL_MEANING,
             extra={NO_PROVIDER_NOTE: True},
         )
 
@@ -859,9 +861,8 @@ def _resolve_provider(prefer_local: bool) -> Optional[EmbeddingProvider]:
                 "Ollama embeddings model %r returns %d dimensions but this store "
                 "holds %d; REFUSING it so the store is never handed an "
                 "unwritable vector (search falls back to BM25 keyword matching). "
-                "Pull a %d-dimension model, or install sentence-transformers for "
-                "hybrid semantic search.",
-                provider.model, width, EMBEDDING_DIM, EMBEDDING_DIM,
+                "Pull a %d-dimension model, or %s.",
+                provider.model, width, EMBEDDING_DIM, EMBEDDING_DIM, INSTALL_MEANING,
             )
             _none_because[prefer_local] = "width"
             return None
@@ -872,8 +873,7 @@ def _resolve_provider(prefer_local: bool) -> Optional[EmbeddingProvider]:
 
     log.warning(
         "No embedding provider found — search will use BM25 only (keyword matching). "
-        "Install sentence-transformers for hybrid semantic search: "
-        "pip install sentence-transformers",
+        "For search by meaning, " + INSTALL_MEANING,
         extra={NO_PROVIDER_NOTE: True},
     )
     _none_because[prefer_local] = "absent"
