@@ -118,7 +118,8 @@ All notable changes to synapt are documented here.
 - **A build after a first search makes the vectors at once.** With search by meaning installed, `synapt recall
   search` on a new store starts the first vectors in the background and exits; the build after it waited five
   minutes for a process that was gone, printed "0 of 60 chunks" and ended without making any. A claim on the
-  build now ends with its process when that ran on the same computer, and a build that waited for another one
+  build now ends with its process when that ran on the same computer (on Linux, in the same process
+  namespace, so a search in a sandbox leaves a build outside alone), and a build that waited for another one
   makes what that one left.
 - **A search after a build that was killed says the build did not finish, not "No results found."**
   A build killed from outside (out of memory, or ended by the system) could not say it stopped, and

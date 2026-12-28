@@ -215,3 +215,29 @@ def test_R12c_only_a_process_of_this_computer_is_asked_for(tmp_path):
     assert db.embedding_build_claim(300.0) is not None, "a claim with no computer named waits for its time"
     db.set_metadata(db.EMBED_CLAIM_KEY, json.dumps({"owner": gone, "ts": time.time(), "host": "another"}))
     assert db.embedding_build_claim(300.0) is not None
+
+
+def test_R12d_a_sandbox_that_cannot_see_the_builder_leaves_its_claim(tmp_path, monkeypatch):
+    """A sandboxed shell on Linux has the host's name and process numbers of its own. A search in it took the claim of
+    a build that ran outside, and that build stopped half way."""
+    db = RecallDB(tmp_path / "recall.db")
+    gone = f"{_a_process_that_is_gone()}:1"
+    links = {"now": "pid:[4026531836]"}
+
+    def readlink(path, *a, **k):
+        assert path == "/proc/self/ns/pid"
+        if links["now"] is None:
+            raise OSError("not here")
+        return links["now"]
+
+    monkeypatch.setattr("synapt.recall.storage.sys.platform", "linux")
+    monkeypatch.setattr("synapt.recall.storage.os.readlink", readlink)
+    assert db.claim_embedding_build(gone, 300.0)
+    assert db.embedding_build_claim(300.0) is None, "control: where the process can be seen, its end frees the claim"
+    links["now"] = "pid:[4026532999]"
+    assert db.embedding_build_claim(300.0) is not None
+    assert not db.claim_embedding_build("2:1", 300.0)
+    links["now"] = None
+    assert db.embedding_build_claim(300.0) is not None, "a place that cannot be named asks nobody"
+    db.release_embedding_build(gone)
+    assert db.claim_embedding_build(gone, 300.0) and db.embedding_build_claim(300.0) is not None
