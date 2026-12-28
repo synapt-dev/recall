@@ -1421,12 +1421,14 @@ def recall_search(
 
     live_budget = min(500, max_tokens // 3)
     live_result = ""
-    if live_budget > 0 and not before:
+    # The running chat counts as one session for max_sessions, the newest.
+    if live_budget > 0 and not before and (max_sessions is None or max_sessions >= 1):
         live_result = search_live_transcript(
             query,
             index=index,
             max_chunks=min(3, max_chunks),
             max_tokens=live_budget,
+            after=after,
         )
     # Reserve budget for indexed search.  Floor is min(500, max_tokens) so
     # indexed search always gets a meaningful allocation without exceeding the

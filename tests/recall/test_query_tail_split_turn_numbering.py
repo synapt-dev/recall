@@ -695,6 +695,26 @@ def test_W3_build_lock_held_elsewhere_nothing_left_to_read_answers_as_dev(make, 
         assert asked == [], "a file over the bound is no reason to ask for the build lock"
 
 
+def test_W5_a_search_starts_the_heal_under_the_old_wall_when_its_own_second_is_spent(make, monkeypatch):
+    store = make()
+    store.drift(upto=2)
+    store.write(STEPS[2])
+    assert store.cursor()["turn_numbers_proven"] == 0
+    monkeypatch.delenv("SYNAPT_QUERY_FRESHNESS_WALL_SECONDS", raising=False)
+    clock = Clock(monkeypatch)
+    real = query_freshness._heal_fits
+
+    def fits(size, policy):
+        # Asked before the build lock: the lock, the store's opening and the prefix spend two seconds after it.
+        clock.now += 2.0
+        return real(size, policy)
+
+    monkeypatch.setattr(query_freshness, "_heal_fits", fits)
+    store.refresh(policy=None)
+    assert store.cursor()["turn_numbers_proven"] == 1
+    store.assert_numbers()
+
+
 def test_W4_one_catchup_call_starts_no_heal_once_the_wall_is_past(make, monkeypatch):
     stores = [make(), make(name=f"{SID}-b", sid=f"{SID}-b")]
     for store in stores:

@@ -63,7 +63,9 @@ DEFAULT_QUERY_FRESHNESS = {
     "byte_trigger": 4 * 1024 * 1024,
     "step_bytes": 4 * 1024 * 1024,
     "byte_cap": 32 * 1024 * 1024,
-    "wall_seconds": 5.0,
+    # Somebody waits on this refresh's search: each refresh makes at least one step, and what it does not
+    # reach the search reads from the chat's end. A build and the catch-up keep their own limits.
+    "wall_seconds": 1.0,
 }
 
 # Reverse lookup: config key → env var name
