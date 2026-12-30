@@ -10,12 +10,8 @@ All notable changes to synapt are documented here.
   concise search then loaded every chunk vector as well, though it searches only saved facts
   and topic summaries. Both now wait for the first search that needs the chunk vectors: any
   depth but concise, a search limited to the newest sessions, and the cross-session links.
-  On made-up stores of 30,000 chunks with the disk cache empty, on a test machine whose disk
-  reads about 130 MB a second, a concise search went from 4.94 to 0.69 seconds on a store
-  that was never split (319 MB), and from 2.94 to 0.75 seconds on one split into 3 shards
-  and published (284 MB read). The wait moves; it does not go away. The first plain search
-  after a concise one now pays it: 4.20 and 2.35 seconds on those stores, against 0.13 on
-  both before. A plain search on its own takes as long as before. A store whose text changed now
+  The wait moves; it does not go away. The first plain search after a concise one now pays it.
+  A plain search on its own takes as long as before. A store whose text changed now
   starts its rebuild at the first search that needs the chunk vectors, not when it opens, so
   new or edited chunks are searched by meaning only after the first plain search has started
   that rebuild. A store with no chunk vectors yet still starts its first build when it opens.
@@ -24,10 +20,16 @@ All notable changes to synapt are documented here.
   answer, with the model it already holds, and the next concise search finds them by
   meaning. A fill that fails is tried once more by a later concise search, and its last
   warning says recall will not try again until the store is opened anew. A store that
-  already holds such facts is healed the same way. On the stores above
-  with 10 such facts, the next concise search took 0.12 and 0.13 seconds, against 0.05
-  on both before: it reads the facts' vectors again. When the check or a fill fails, the log
+  already holds such facts is healed the same way. After a fill, the next concise search reads the facts' vectors again. When the check or a fill fails, the log
   names the kind of error, or the column SQLite could not read, and never a stored turn's words.
+- **`synapt recall consolidate` gets to its end on a large store.** At 8,000 saved facts each new fact embedded all
+  the old ones again, and the last step compared every pair one by one for over 20 minutes, so a run with a time
+  limit was stopped before it saved its merges, while the decision log already named them. The old facts are now
+  embedded once a run, only facts that say the same words are compared, and the log is written after the merges are
+  saved. The same facts merge as before, and a full build still lists the look-alikes;
+  it is only faster where numpy is installed.
+- **`synapt recall consolidate --list-merges`** writes the merges the next run would make to `merge-list.json` beside
+  the saved facts, with the call that brings each one back, and changes nothing.
 - **A fact corrected in 0.25.2 or older stays corrected after an upgrade.** Those releases wrote a confirmed
   correction to the search index only; the file of saved facts kept the old one. After an upgrade the session start
   showed the old fact, and a consolidation, or a build that merged two facts, made it active again. The start now
