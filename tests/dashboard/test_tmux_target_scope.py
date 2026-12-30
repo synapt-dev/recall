@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocketDisconnect
 
 import synapt.dashboard.app as dashboard
@@ -38,7 +39,7 @@ def _must_not_run(calls: list[list[str]]):
 def test_missing_scope_refuses_input_before_tmux(monkeypatch):
     calls: list[list[str]] = []
     monkeypatch.setattr(dashboard.subprocess, "run", _must_not_run(calls))
-    client = TestClient(dashboard.create_app())
+    client = TestClient(dashboard.create_app(), base_url="http://127.0.0.1:8420")
 
     response = client.post("/api/agent/alpha/input", data={"text": "hello"})
 
@@ -51,7 +52,7 @@ def test_missing_scope_does_not_read_tmux_for_agent_status(monkeypatch):
     monkeypatch.setattr(dashboard, "channel_agents_json", lambda: [])
     monkeypatch.setattr(dashboard, "_resolve_org_id", lambda _value: None)
     monkeypatch.setattr(dashboard.subprocess, "run", _must_not_run(calls))
-    client = TestClient(dashboard.create_app())
+    client = TestClient(dashboard.create_app(), base_url="http://127.0.0.1:8420")
 
     response = client.get("/api/agents")
 
@@ -70,7 +71,7 @@ def test_agent_status_reads_only_the_bound_tmux_session(monkeypatch):
         return SimpleNamespace(returncode=0, stdout="alpha\n")
 
     monkeypatch.setattr(dashboard.subprocess, "run", list_bound_session)
-    client = TestClient(dashboard.create_app(tmux_session="workspace-session"))
+    client = TestClient(dashboard.create_app(tmux_session="workspace-session"), base_url="http://127.0.0.1:8420")
 
     response = client.get("/api/agents")
 
@@ -96,7 +97,7 @@ def test_foreign_registry_target_refuses_input_before_tmux(monkeypatch, tmp_path
     calls: list[list[str]] = []
     _registry_world(monkeypatch, tmp_path, target="foreign-session:alpha")
     monkeypatch.setattr(dashboard.subprocess, "run", _must_not_run(calls))
-    client = TestClient(dashboard.create_app(tmux_session="workspace-session"))
+    client = TestClient(dashboard.create_app(tmux_session="workspace-session"), base_url="http://127.0.0.1:8420")
 
     response = client.post("/api/agent/alpha/input", data={"text": "hello"})
 
@@ -112,7 +113,7 @@ def test_route_rechecks_a_broken_resolver_before_tmux(monkeypatch):
         lambda _name, *, tmux_session: "foreign-session:alpha",
     )
     monkeypatch.setattr(dashboard.subprocess, "run", _must_not_run(calls))
-    client = TestClient(dashboard.create_app(tmux_session="workspace-session"))
+    client = TestClient(dashboard.create_app(tmux_session="workspace-session"), base_url="http://127.0.0.1:8420")
 
     response = client.post("/api/agent/alpha/input", data={"text": "hello"})
 
@@ -129,7 +130,7 @@ def test_matching_registry_target_reaches_tmux(monkeypatch, tmp_path):
         return SimpleNamespace(returncode=0, stderr=b"")
 
     monkeypatch.setattr(dashboard.subprocess, "run", succeed)
-    client = TestClient(dashboard.create_app(tmux_session="workspace-session"))
+    client = TestClient(dashboard.create_app(tmux_session="workspace-session"), base_url="http://127.0.0.1:8420")
 
     response = client.post("/api/agent/alpha/input", data={"text": "hello"})
 
@@ -153,7 +154,7 @@ def test_every_http_tmux_surface_refuses_a_foreign_target_before_tmux(
     calls: list[list[str]] = []
     _registry_world(monkeypatch, tmp_path, target="foreign-session:alpha")
     monkeypatch.setattr(dashboard.subprocess, "run", _must_not_run(calls))
-    client = TestClient(dashboard.create_app(tmux_session="workspace-session"))
+    client = TestClient(dashboard.create_app(tmux_session="workspace-session"), base_url="http://127.0.0.1:8420")
 
     response = getattr(client, method)(path, **kwargs)
 
@@ -161,17 +162,20 @@ def test_every_http_tmux_surface_refuses_a_foreign_target_before_tmux(
     assert calls == []
 
 
-def test_websocket_refuses_a_foreign_target_before_tmux(monkeypatch, tmp_path):
+def test_no_websocket_route_can_reach_tmux(monkeypatch, tmp_path):
+    # The terminal page and its websocket bridge are gone; no websocket route
+    # is left that could type into a pane.
     calls: list[list[str]] = []
-    _registry_world(monkeypatch, tmp_path, target="foreign-session:alpha")
+    _registry_world(monkeypatch, tmp_path, target="workspace-session:alpha")
     monkeypatch.setattr(dashboard.subprocess, "run", _must_not_run(calls))
-    client = TestClient(dashboard.create_app(tmux_session="workspace-session"))
+    app = dashboard.create_app(tmux_session="workspace-session")
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
 
-    with pytest.raises(WebSocketDisconnect) as refused:
-        with client.websocket_connect("/ws/terminal/alpha"):
+    assert [r.path for r in app.routes if isinstance(r, WebSocketRoute)] == []
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("ws://127.0.0.1:8420/ws/terminal/alpha"):
             pass
 
-    assert refused.value.code == 1008
     assert calls == []
 
 
@@ -202,7 +206,7 @@ def test_invalid_scope_refuses_before_tmux(
 ):
     calls: list[list[str]] = []
     monkeypatch.setattr(dashboard.subprocess, "run", _must_not_run(calls))
-    client = TestClient(dashboard.create_app(tmux_session=session))
+    client = TestClient(dashboard.create_app(tmux_session=session), base_url="http://127.0.0.1:8420")
 
     assert getattr(client, method)(path, **kwargs).status_code == refusal
     assert calls == []
@@ -224,7 +228,7 @@ def test_create_app_constructs_with_and_without_a_session():
 def test_memento_say_refuses_without_bound_session(monkeypatch):
     calls: list[list[str]] = []
     monkeypatch.setattr(dashboard.subprocess, "run", _must_not_run(calls))
-    client = TestClient(dashboard.create_app())
+    client = TestClient(dashboard.create_app(), base_url="http://127.0.0.1:8420")
 
     response = client.post("/memento/say/opus", data={"text": "hi"})
 
@@ -235,7 +239,7 @@ def test_memento_say_refuses_without_bound_session(monkeypatch):
 def test_memento_pane_never_reaches_tmux_without_bound_session(monkeypatch):
     calls: list[list[str]] = []
     monkeypatch.setattr(dashboard.subprocess, "run", _must_not_run(calls))
-    client = TestClient(dashboard.create_app())
+    client = TestClient(dashboard.create_app(), base_url="http://127.0.0.1:8420")
 
     response = client.get("/memento/pane/opus")
 
@@ -251,7 +255,7 @@ def test_memento_targets_derive_from_the_bound_session(monkeypatch):
         return SimpleNamespace(returncode=0, stdout="", stderr=b"")
 
     monkeypatch.setattr(dashboard.subprocess, "run", succeed)
-    client = TestClient(dashboard.create_app(tmux_session="workspace-session"))
+    client = TestClient(dashboard.create_app(tmux_session="workspace-session"), base_url="http://127.0.0.1:8420")
 
     response = client.post("/memento/say/opus", data={"text": "hi"})
 

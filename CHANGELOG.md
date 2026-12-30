@@ -5,6 +5,124 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Changed
+- **A concise search answers its first search after a rest much sooner.** Opening a store
+  read the text of every chunk at once, to see whether its vectors were still current, and a
+  concise search then loaded every chunk vector as well, though it searches only saved facts
+  and topic summaries. Both now wait for the first search that needs the chunk vectors: any
+  depth but concise, a search limited to the newest sessions, and the cross-session links.
+  On made-up stores of 30,000 chunks with the disk cache empty, on a test machine whose disk
+  reads about 130 MB a second, a concise search went from 4.94 to 0.69 seconds on a store
+  that was never split (319 MB), and from 2.94 to 0.75 seconds on one split into 3 shards
+  and published (284 MB read). The wait moves; it does not go away. The first plain search
+  after a concise one now pays it: 4.20 and 2.35 seconds on those stores, against 0.13 on
+  both before. A plain search on its own takes as long as before. A store whose text changed now
+  starts its rebuild at the first search that needs the chunk vectors, not when it opens, so
+  new or edited chunks are searched by meaning only after the first plain search has started
+  that rebuild. A store with no chunk vectors yet still starts its first build when it opens.
+  Saved facts with no vector (left by consolidation, an import, or a save while no model was
+  there) no longer wait for that rebuild: the first concise search fills them in beside its
+  answer, with the model it already holds, and the next concise search finds them by
+  meaning. A fill that fails is tried once more by a later concise search, and its last
+  warning says recall will not try again until the store is opened anew. A store that
+  already holds such facts is healed the same way. On the stores above
+  with 10 such facts, the next concise search took 0.12 and 0.13 seconds, against 0.05
+  on both before: it reads the facts' vectors again. When the check or a fill fails, the log
+  names the kind of error, or the column SQLite could not read, and never a stored turn's words.
+- **A fact corrected in 0.25.2 or older stays corrected after an upgrade.** Those releases wrote a confirmed
+  correction to the search index only; the file of saved facts kept the old one. After an upgrade the session start
+  showed the old fact, and a consolidation, or a build that merged two facts, made it active again. The start now
+  takes the index's word where the file has nothing later, and a build or a consolidation writes the correction,
+  and the fact that replaced the old one, into the file. A fact saved again after its correction stays.
+- **After a compaction the session start shows what was said just before it.** The start used to do
+  nothing after a compaction, so the agent woke with the client's summary alone and the person's last
+  words, often the order being worked on, were out of its view. It now reads the client's own chat file
+  from its end, past the compactions before (the person's words from before them have been through
+  two summaries; an older summary or block is not the person's words), under a first line that says whose
+  words these are, names the chat file, and says they are a record of what was said and not a new order
+  ("word for word" only when no message of the person shown is cut or had a secret removed). A short
+  message of the person, under 80 characters, comes with the agent's last sentence before it, marked as
+  the agent's, so that "yes, the second one" keeps its question. It is chosen by what the client loses: on
+  Claude Code the person's own words first, newest first, each with its time (when they do not all fit,
+  the chat's first message, which says what the work was for, comes right after the newest), then the
+  agent's answers
+  without the very last one, which the client keeps; on Codex, which keeps the person's words itself, only
+  the agent's answers. A long message is cut with a mark naming the chat file. It stays inside the
+  client's limit (10,000 characters for Claude Code, 3,000 for Codex), and the last lines say how many of
+  the person's messages and the agent's answers are left out, and where the chat file is. Secrets are
+  masked as in the transcript copies; nothing new is saved. The policy `off` silences it. Each such
+  start leaves one row in the run log: when, the chat id, the client, how many of the person's words and
+  of the agent's answers went in and were left out, and the characters; or the reason there was nothing
+  (`off` among them), or that it failed. Never the chat's text. The hook and
+  both plugins now run on `compact`; an install made before says so in one line at the start until
+  `synapt recall setup --install-hooks` is run again.
+- **The hook before a compaction works from where the session started.** It took its project from the
+  folder the shell was in, so after a `cd` into a subfolder it rebuilt nothing and left no trace. It now
+  takes `CLAUDE_PROJECT_DIR`, else the folder the client names, leaves a row even when there is nothing to
+  rebuild, and prints its progress on stderr: Claude Code hands this hook's stdout to its summarizer as
+  instructions.
+- **The session start fits what Claude Code puts before the model.** Claude Code takes up to 10,000
+  characters of a hook's output whole; over that it saves the output to a file, shows the model the first
+  2,000 characters and does not ask it to read the rest. The wake allowed itself 24,000 bytes, so a long
+  start lost its facts, reminders and open steps without a word, and a one-time reminder in the lost part
+  was taken out as shown. The wake now counts as the client does (UTF-16 units: "é" is one character, an
+  emoji outside the basic plane is two) and stays under 9,000, leaving room for the line printed after
+  it. The latest journal entry, where the open steps are, and the reminders take their room first; the
+  other sources share what remains in the order they print, a cut names the tool that gives the rest
+  (`recall_journal`, `recall_channel`, `recall_remind list`, ...) and a source left no room is named at
+  the end. Reminders are counted in characters as well as items, and a one-time reminder is taken out only
+  when it stood whole in the part the client shows; one that did not fit is there at the next start. A
+  reminder too long for the reminders' room is printed as its beginning and `(cut; recall_remind list)`,
+  and the list goes on past it; those that fit whole take their places first, one-time ones before sticky
+  ones, so long ones, never shown whole and never taken out, cannot keep a short one behind them from
+  showing. A reminder of several lines is printed whole or counted as cut, never as its first line alone.
+  `recall startup --compact` keeps its 24,000 budget.
+- **A search finds what was said a few minutes ago in a long running chat.** The search parsed the whole
+  running chat on every call and then threw the work away when the index held any part of it, so on a
+  large chat it took more than a minute and missed the newest words. It now asks the store up to which byte
+  it holds the chat and reads only the end after that byte, newest first, under a size and a time limit,
+  and opens the turns holding the most of your words first; when a limit leaves something out, the block
+  says so. Lines added to a turn the index already
+  holds are shown on their own and marked as such. The refresh before a search now has one second instead
+  of five (the environment setting still overrides), takes at least one step, and no longer hashes the part
+  it already indexed again on each search.
+- **Consolidation chooses the journal entries it sends by a list of what runs took, not by time.** It
+  used to send what was newer than the time of the last run, so an entry enriched or written later with
+  an older time was passed over, and `import --merge` dropped that time, so the next run sent the whole
+  journal to the model again. The store now lists the entries a run took, an entry like no other among
+  them: it is passed by and does not become a fact by a plain run, as before; `--force` looks at all
+  again. A merge keeps what either store took and sends what neither took. A run that makes no fact at
+  all does not move the time and lists none of its new entries, so the next run sends them again, as
+  before; only a group that had failed before and now went through is listed.
+  `import` says what waits and how many the next plain run sends at most (new entries go once there are
+  three, entries of failed groups whatever the number), a run says how many it takes, and the
+  `recall_consolidate` tool sends nothing above 50 entries until it is called with `confirm=true`; its
+  answer tells the agent to ask its user first and give them the count. The first run after the update
+  writes the list at once, also when nothing is new: what the old time passed, in the journal of every
+  worktree of the store, counts as taken, so a run in one worktree does not send another worktree's old
+  entries. Entries an earlier version passed over stay passed over: `synapt recall consolidate --force`
+  takes them, and sends the whole journal to the consolidation model once, which costs what a first
+  consolidation of that journal costs. A damaged note of failed groups is read as none and logged; it
+  stopped `synapt recall consolidate` before. A group that failed in one worktree keeps its place and its
+  count when a run in another worktree comes between. An older recall that runs on the same store meanwhile,
+  as after an update while an old server is still up, moves the time and not the list, so the next run
+  sends what the older one took once more; that costs one sending and loses nothing.
+- **Installing synapt with pip no longer forces one exact version of the `mcp` package.** It asked for
+  `mcp[cli]==1.28.1`, so installing it beside another tool that needs a different `mcp` 1.x failed to
+  resolve. It now takes any `mcp` from 1.21.1 up to, not including, 2.0. The released binary
+  still carries the locked 1.28.1. The floor is 1.21.1 because 1.21.0 fails at import with current
+  pydantic.
+- **`synapt recall search` shows the answer without lines about setup before it.** A search no
+  longer prints the content profile, "sentence-transformers not installed", "Ollama embeddings
+  unavailable" or "No embedding provider found"; it shows warnings and up, and the other commands
+  (`build`, `init`, `setup` and the rest) still show their progress. When the store holds vectors
+  and nothing here can read them now, so search runs on words alone where it also ran on meaning,
+  search says so in one line on stderr, with how to get it back. An Ollama model of the wrong width,
+  embeddings that fail to load and a failed hybrid search still warn as before. Search's stdout is
+  unchanged.
+- **`synapt init` says once, in one line, when search will look for your words only**, and how
+  to add search by meaning: install `"synapt[all]"` (several GB) the way you installed synapt (uv
+  tool, pipx or pip). It says nothing about it when an embedding provider is at work. The line takes the place of
+  the setup lines about the same; `synapt recall stats` still reports it when asked.
 - **Recall started in a subfolder of a git checkout now uses the checkout's store.** It takes the
   nearest store on the way up to the checkout's top, or makes one at the top, and no longer makes a
   store of its own in the subfolder. A store you already have in a subfolder stays where it is and
@@ -20,8 +138,75 @@ All notable changes to synapt are documented here.
   `recall_code`'s `repo_root`) is used as before. `import --path` into a subfolder of a checkout
   is now refused, and the refusal prints the two commands that work. A journal write that makes a
   store now keeps it out of git.
+- **A keyword miss on a store with saved facts says so, and lists them when they fit.** `recall_quick`
+  and `recall_search` used to answer "0 sessions across 0 chunks" over a store with fifty saved facts,
+  and `recall_quick` added "Proceeding fresh is reasonable" and a hint to save the fact again. When
+  the search matched by words alone and missed, both now say how many saved facts exist and that the
+  answer may be saved in other words, then list every fact that stands or is in question and whose
+  end date has not passed, newest first, one line each, when the lines come to 4000 characters or
+  fewer; above that they give the count and ask for other words. `recall_quick` drops the two lines.
+  A store whose only facts are in question, which said the index was empty, now lists them. A store
+  with no saved fact, or only facts that were put down or have passed their end date, answers as
+  before, and so does a miss after a search by meaning, a search narrowed by a date bound (given
+  or taken from the query) or `min_confidence`, and the grep hook's fast path. Facts that cannot be read leave the answer as it
+  was, with a line that says so.
+- **The Claude Code and Codex plugins are now 0.3.1, so an update brings their new start hook.** The hook that
+  starts recall after a compaction is a file of the plugin, and Claude Code keeps the copy it has until the
+  plugin's version changes. A release now stops if a plugin's files changed and its version did not.
 
 ### Fixed
+- **A build after a first search makes the vectors at once.** With search by meaning installed, `synapt recall
+  search` on a new store starts the first vectors in the background and exits; the build after it waited five
+  minutes for a process that was gone, printed "0 of 60 chunks" and ended without making any. A claim on the
+  build now ends with its process when that ran on the same computer (on Linux, in the same process
+  namespace, so a search in a sandbox leaves a build outside alone), and a build that waited for another one
+  makes what that one left.
+- **A search after a build that was killed says the build did not finish, not "No results found."**
+  A build killed from outside (out of memory, or ended by the system) could not say it stopped, and
+  a search then answered "No results found." as if there were nothing to find. Now a search there
+  says "The last index build did not finish, so nothing was saved to search yet. Run `synapt init`
+  again to finish it.", or, when part of the index was saved, gives the results and says on stderr
+  that the index may be missing recent chats or topic groups. MCP searches say the same above the
+  freshness line. While a build is running over an empty index, a search says so. The next
+  `synapt init` says it builds on what the last build left, and `synapt init` now builds
+  incrementally, so a second init reads only what changed; `synapt recall build --full` reads
+  everything again. A second `synapt init` or `synapt recall build` that finds nothing new now
+  builds the embeddings when a provider was installed since the first, as it says it does; before,
+  it said "building them now" and built none.
+- **A fact you had recall forget is no longer listed by the Anthropic memory tool.** A later session
+  of the memory tool still listed a forgotten fact under a file name made of its first words, and
+  opened it whole; a fact replaced by a correction, or merged into another, was listed the same way.
+  The memory tool now lists only facts that stand, and facts in question (contested); a fact
+  forgotten, retracted, superseded or contradicted, or with a state the tool does not know, is left
+  out. Nothing in the store changes: a forgotten fact is still kept as forgotten, and a name it was
+  listed under can be used for a new file.
+- **Messages about search by meaning name an install that works for a uv tool or pipx install too.** Three of them
+  said `pip install sentence-transformers`, which such an install never sees. Stats told a person with nothing
+  installed to run a build, which makes no vector there; it now says what to install first, and says when a store
+  holds vectors that nothing here can read.
+- **`synapt orient` prints the newest journal entry's decisions under DECIDED, not RULED OUT.** The JSON key `ruled_out` is unchanged.
+- **A search finds words in any alphabet, and words with accents.** The question was cut to the letters a to z
+  before it was asked, so "überweisung", "año", "ключ" or "مفتاح" found nothing, or a wrong piece of a word. The
+  whole word is asked for now, and an English word written against other letters ("Dockerを再起動") as well.
+  The index is the same, so no rebuild is needed. Languages written without spaces (Chinese, Japanese, Thai)
+  are still found only where spaces or signs stand around the word.
+- **The open pull request line at session start no longer has `gh` send a usage event.** On a branch,
+  recall runs `gh pr list` to show the open pull request, and `gh` sends a usage event of its own
+  unless it is turned off (`GH_TELEMETRY=false`, `DO_NOT_TRACK`, or `gh config set telemetry disabled`).
+  recall now sets `GH_TELEMETRY=false` for that one call and hands on the rest of your environment as it is. If you set `GH_TELEMETRY` yourself, your value is used.
+- **A journal entry you write by hand is found in a project with no chats.** `recall build` stopped with
+  "no transcripts found" when the project had no chat transcripts and no saved facts, so an entry written
+  with `recall journal --write` was never indexed and search said there was no index; the build now runs
+  when any worktree's journal has an entry. An entry written in another worktree of the same project is
+  also read by a build run from any of them, where before it was read only when that worktree had chats
+  archived. A journal line that cannot be read is skipped and named by its number, and the rest is built.
+- **A tool call with a word it does not use now says so and does nothing.** Notes sent to
+  `recall_journal` without `action="write"` were dropped and an old entry came back as if all was well;
+  `recall_remind(action="clear", text=...)` cleared every reminder, sticky ones too; and
+  `recall_save(retract=true, content=...)` hid the fact and dropped the new words. Each now answers with
+  an error that names the word and the call to send instead, and nothing is read, written or cleared.
+  A field sent at its default (empty, null or false) passes as before, and `reminder_id=""` on clear
+  still clears nothing.
 - **After one section of a memory file is edited, recall keeps finding your memory files.** When Claude
   edited one section of a memory file with two headings, the next start of recall could no longer index
   the memory files, and nothing in any of them was found from then on; the one sign was a line on stderr,
@@ -31,6 +216,176 @@ All notable changes to synapt are documented here.
   now takes out a replaced or removed section instead of marking it. A store that already has this fault
   stays stuck until the first start with this version and heals at that start, with nothing for you to do: the sections marked deleted by
   an earlier version are taken out before the memory files are indexed again.
+- **A date recall cannot read is refused, not guessed.** `after` and `before` (in `recall_search`,
+  `recall_files`, `recall_sessions`, `recall_timeline`, `synapt recall search` and `synapt recall sessions`)
+  were compared as text and never checked: `before=yesterday` kept everything and `after=yesterday` nothing,
+  `12/26/2026` was read by its month, a time with an offset was read as if it were UTC, and a turn stored at
+  `12:00:00.000Z` fell outside `after=...T12:00:00Z`. Now you write a day as `2026-12-26` or a time as
+  `2026-12-26T14:00:00Z` (an offset such as `-06:00`, a fraction of a second or a space for the T is fine; no zone
+  means UTC). Anything else, also `yesterday`, `today` or `2026-02-30`, gets one line saying it is not a date recall
+  can read and that nothing was searched, and the commands exit non-zero. `after` counts from that day on, the day
+  itself included; `before` up to that day, the day itself not included; days are UTC. A blank value is left out, so a
+  question that says "last week" still sets the dates when `after=""` is passed. The dashboard refuses a `since` it
+  cannot read instead of showing every message since 1970.
+- **Confirming a queued contradiction no longer closes it with the approved words written
+  nowhere.** consolidate queues a contradiction against a fact it has written to
+  `knowledge.jsonl`, and copies that file into the index only at its end. A confirm before
+  then, while consolidate was still running or after it was stopped with Ctrl-C, found no old
+  fact in the index, wrote nothing, closed the entry as confirmed and answered "old node
+  superseded"; consolidate then copied the old fact into the index as active. The confirm now
+  takes the old fact from `knowledge.jsonl` and makes the change there first, then in the
+  index, and closes the entry last, so a confirm stopped part way leaves the entry pending
+  and confirming it again finishes the change. Where neither store holds the old fact, the
+  entry stays pending and the answer says that nothing was changed; it names ids and states,
+  never the words of either fact. A store that already met this keeps the entry closed as
+  confirmed and the old fact active, until you make the change yourself. The approved words
+  are still in that entry, in the `new_content` column of the `pending_contradictions` table
+  of `.synapt/recall/index/recall.db` (`index.db` in a split store); no command of recall
+  lists a closed entry or confirms it again. Give them, with the old fact's id, to
+  `recall_contradict` with `action="correct"` and `new_content`, once a sync or a finished
+  consolidate has brought the old fact into the index. The sync that copies `knowledge.jsonl`
+  into the index now holds the lock every save to that file takes, from its read to the end of
+  its index write, so a save that lands while it runs, a confirm or any other, waits and is
+  written to both stores after it, where before the sync wrote over the index what it had read
+  before the save. A store this already happened to, with the old fact replaced in
+  `knowledge.jsonl` and still active in the index, is put right by the next sync, which
+  consolidate runs when it has new entries to read; until then search still shows the old fact.
+- **Forgetting a fact no longer says its words back.** `recall_contradict` with `forget`
+  answered "Content was:" and the first hundred characters of the fact, and that answer
+  goes into the session transcript, which recall archives and searches. It now names the
+  fact's id and that it is archived; a sentence about a damaged line follows only when one
+  still hides the fact. A fact you forgot before stays archived in `knowledge.jsonl` and
+  the index, as before, but its words stay where the old answer put them: in the
+  transcript of that session and in recall's archived copy of it, where a search can still
+  find them. This change does not take them out, and no recall command does:
+  `synapt recall redact` takes a value out of `knowledge.jsonl` and the index and can
+  count the transcript chunks that still hold it, but leaves saved transcripts as they are.
+- **The code index carries its parsers.** Until now the parsers were fetched from GitHub at first use, and
+  behind a firewall the code search found nothing. The `code-index` extra now installs tree-sitter with one
+  package per language (tree-sitter-python, -javascript, -typescript, -rust, -go) in place of
+  tree-sitter-language-pack. A language whose parser is missing or does not load is named in the answer with
+  the reason and what to install, and its files are left unindexed so a later run picks them up. After an
+  upgrade, install again with the extra you already have, for example `uv tool install "synapt[all]"` or
+  `uv tool install "synapt[code-index]"`, to get the five packages; `uv tool install` drops an extra you do
+  not name.
+- **A `.tsx` file gives its names and imports to the code index.** It was parsed, but nothing in it was
+  recorded, so its functions, classes and imports never came back. A file the index has already seen is
+  read again only when it changes; to have every `.tsx` file read now, delete `code_index.db` in that
+  repository's recall data folder and search again (the answer for a single repository prints its path).
+- **The memory sync counts a file as synced only when the save says it wrote it, not when its
+  reply holds the word "saved".** A save that failed answers "Knowledge save failed:" with the
+  error, and when that error named a path holding "saved" (a folder `saved-work`), as it does
+  when the store cannot be written, the sync counted the file as synced and said "complete"
+  while the store did not have it. The other way round, a re-sync of a file whose update got
+  its vector answered "updated ... embedded for vector search", with no "saved" in it, and the
+  sync called that good file an error. The save now hands the sync what it did, and the sync
+  counts by that; any other answer is an error that names the file and the first line of the
+  reply. What `recall_save` says is unchanged, word for word. If a sync of yours said
+  "complete" while the store could not be written, the files it could not write are not in
+  your store, or the store holds their older text: nothing records them as synced, so the next
+  sync that can write the store takes them up by itself, and until then search does not see
+  them, or sees the older text.
+- **A saved fact that another fact's id stood over is set aside, not deleted, when the store is
+  tidied.** Two long facts that begin with the same words could get the same id, and the
+  later one stood in place of the first. The first one's words stayed in
+  `.synapt/recall/knowledge.jsonl` only until the next tidy of that file, which removed them
+  for good and called them a "stale version". The file is tidied when a build indexes
+  something new (one you run with `synapt recall build`, one your agent's build tool starts, or
+  the one the hook runs as your agent compacts its context), when you import an archive with
+  `--merge`, and when facts that say the same words are merged (in a build, or after
+  `synapt recall consolidate`). An import with `--merge` could also bring a fact with the id of
+  one of yours, and yours was gone. From this release on, each of those first copies the earlier
+  fact, cleaned of anything that looks like a secret, to
+  `.synapt/recall/knowledge-set-aside.jsonl`, and the build names it by id, never by its
+  words. `synapt recall hidden` lists them by id only; `--show <id>` prints the words, dates and
+  status of one and changes nothing, `--restore <id>` brings one back as a fact of its own,
+  with the confidence, tags, sessions, turns and dates it was saved with, and
+  `--drop <id>` removes the last saved copy of one. The session transcript it came from may
+  still be in the store and hold its words; `--drop` does not look there. A fact that was retracted, forgotten or
+  replaced is kept with that status and is not offered back. If that file cannot be written,
+  the tidy does not run, `knowledge.jsonl` stays as it was, and the build or the import says
+  so in one line; `synapt recall consolidate` keeps what it made and says so in its log.
+  `synapt recall redact` reaches the file too, in the words and the tags of a fact there, and
+  names the id a fact it rewrote comes back under now. It is never exported, and an import that
+  replaces the store keeps it. `synapt recall stats` and the closing lines of a build name a
+  line of it that recall cannot read, as they do for the other store files. On Linux and macOS
+  only you can read it; on Windows it has the rights of its folder, and since the store is
+  rewritten in place there, a stop in the middle of a tidy can cut `knowledge.jsonl` short, as
+  before, though the set-aside file is written first.
+  What stays as it is: a fact tidied away before this release is in no file of the store any
+  more, and nothing brings it back. Its words may still be in the session transcript it came
+  from, in a copy of the store kept by an earlier import, or in an archive you exported; recall
+  does not look there by itself. Two such facts still share an id; until that is fixed, each
+  new pair is set aside at its next tidy. When an archive brings a fact with the id of one of
+  yours and yours was changed last, yours stays and the archive's is not added; it is still in the
+  archive. An older version of a fact you changed can stand in
+  the list too, if the change was made by a release that kept no date for it; read it with
+  `--show`, then drop it, or leave it.
+- **consolidate no longer writes back a fact you put down because your notes say it again.** A
+  fact you retracted, forgot, corrected or turned down in a review stays as you left it when a later
+  run finds its words in your notes, in any capitals. The run prints one line for it, such as
+  `Left alone, retracted: <id>. To bring it back: recall_save(node_id="<id>", content=<the fact>, ...)`,
+  with the id and none of the words; the decision log and the tool's reply say the same. This is
+  asked before the content filters, which print the words they turn away. A fact the tool put down
+  itself (the contradict consolidate makes with no index, the containment mark of older versions)
+  may still come back: its decision-log line now names the revision that mark wrote, and the
+  collection pass now writes that line too. A superseded or contradicted fact with no such line,
+  including one whose log was lost, stays down and is listed by `synapt recall hidden` in a part of
+  its own, "Put down, by whom is not recorded"; `--restore` takes its id. The build still counts
+  only the facts an older merge hid. `recall_save(..., restore_retracted=true)` now brings back a
+  forgotten fact as it does a retracted one; an update used to keep it hidden and answer "updated".
+  A fact an earlier run already brought back stays active until you retract it again.
+- **A reminder is taken out of the file only after it was written out.** `remind --pending`
+  and the session start took the pending reminders out of `reminders.json` first and printed
+  after, so a print that failed (a closed pipe, or with `--pending` a terminal whose code page
+  has no sign for a letter in a reminder) lost every reminder it was about to show, and the
+  session start also took out the reminders past the eight it shows. Now the reminders are
+  read, printed, and marked after the print by id in a file read again, so a reminder another
+  session added meanwhile stays; a once-only reminder still goes after it is shown and a sticky
+  one still counts up. The session start leaves the reminders it withheld in the file for a
+  later start; with eight or more sticky ones ahead of it a once-only reminder is not reached
+  there, and `remind --pending` shows it. `--pending` prints a letter the terminal cannot show
+  as its escape (such as `\U0001f680`). Reminders a failed print or the clip already took out cannot be brought back.
+  As it stays: the MCP tool's `recall_remind` with `pending` takes them out when it answers, as
+  before, and two sessions starting at the same moment can still show one reminder in both
+  or lose one that was added between them, until that is mended on its own. A start that is
+  stopped between its print and its mark shows those reminders once more next time.
+- **Confirming a queued contradiction after its fact was corrected no longer leaves two current
+  facts.** The confirm superseded the old fact again, so the correction and the queued words both
+  stood; after a retract or a forget it brought the taken-back fact back as replaced. A confirm now
+  first reads where the old fact's line ends, in `knowledge.jsonl` and the index, and writes nothing
+  when that fact no longer stands: the entry stays pending and the answer names the fact that
+  stands now and the one call that replaces it, `recall_contradict(action="resolve",
+  contradiction_id=..., resolution="confirmed", old_node_id=...)`. With `resolve`, `old_node_id` is
+  taken only when it names the active fact at the end of the old fact's line, and the confirm then
+  supersedes that fact; an empty `old_node_id` counts as left out, as it does in a dismiss. When
+  the fact that stands already says the queued words, the entry closes as confirmed with nothing
+  written, if `old_node_id` is left out or names that fact; any other
+  `old_node_id` writes nothing, the entry stays pending, and the answer says a confirm without it
+  closes the entry. A taken-back, contested or lost line is refused with the way
+  to close the entry, unless a confirm that stopped had already written the queued words; then
+  the confirm without `old_node_id` settles it (a contested fact once its pair is settled). If
+  confirm and dismiss each sent you to the other for such an entry, the same confirm now gets you
+  out. Dismiss and `list` say what became of the old fact, and neither prints the
+  words of a fact that no longer stands. A store that already has two current facts from this
+  keeps both until you settle them: `recall_contradict(action="correct", old_node_id=<the one to
+  drop>, successor_node_id=<the one to keep>)`.
+- **A failed tool call and the freshness line under a search no longer show a text taken from the
+  store or from a library.** SQLite refuses a stored text that is not UTF-8 with an error that quotes the
+  whole text, and a library that cannot parse a proxy address puts the address in its error. The reply of a
+  failed tool call, a plugin tool's too, now shows such an error by its kind: SQLite's own words are kept, cut
+  before a quoted text (`OperationalError: Could not decode to UTF-8 column 'session_id'`, `database is
+  locked`), a missing package keeps its name and says to install it, and any other error gives its kind and
+  "call the tool again in a moment". The receipt of a failed build, which `recall_build_status` reads out in
+  later sessions too, and the reply of a failed `recall_save` say the same. Shown whole as before:
+  recall's own refusals (a bad `RECALL_QUICK_BUDGET_S` and the other settings, a root variable that names no
+  folder, a start in the home folder with no workspace, an import that stopped half way, a store that is locked
+  or damaged, the memory sync's account) and the account of a call's wrong arguments. A setting that is no
+  number is refused in the setting's words. The freshness reasons and the catchup line keep the kind with
+  SQLite's words or recall's own words, and the kind alone otherwise; the answer above the line is unchanged.
+  A damaged row stays damaged; logs, transcripts and build receipts that already hold such a text are not
+  touched. Still
+  open: the handlers inside tools, the command line's tracebacks, and logs.
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is
   concerned; a store in one file has no `CURRENT` and was never affected. In a split store, recall keeps
@@ -43,6 +398,27 @@ All notable changes to synapt are documented here.
   already has this fault now heals at the first question, with no build: the cached overviews are kept
   under a new version number, and an entry written before this change is not read again. What stays is
   an unused row in index.db until its generation is collected.
+- **A search with `after=`, `before=`, `agent_id=` or `depth="summary"` finds what they allow, and shows
+  nothing they leave out, at full depth and in `depth="concise"`.** With enough nearer lines outside the
+  dates, of another agent, or of raw turns before one journal line, the line you asked for was lost and the
+  answer could be empty although it was there; a topic was found and shown by the words of all its turns,
+  so old topics filled a concise answer under `after=` and a new topic showed its old turns; and on a
+  store split into shards a search asked for every row lost its last one. The filters now make one set of allowed lines before the best are taken, by
+  words, by meaning, by a name in the question, by a word at the end of a sentence, with or without the
+  database and with `max_sessions`; a stored link follows only lines in that set. A topic is found and
+  ranked by its lines in the set only and is left out when it has none; when some of its lines are outside,
+  its stored heading and summary are not shown, since they were written from those lines too, and its
+  dates, count and words come from the lines inside. In concise, a line in no topic shows as its turn, cut
+  short. Saved facts keep their date rule: with dates, a fact from chats outside them is left out, and
+  one with no known date is kept; `max_sessions` leaves no fact out. A fact's old source turn is no longer
+  shown as a result. An empty answer says in one line what the search was limited to: the dates, the agent,
+  journal entries only, the newest sessions of how many. With no dates it adds that saved facts are always
+  searched; with dates, that saved facts from outside them were left out, when some were. Searches without
+  these filters give the same answer as before.
+- **With `after=`, `before=` or `agent_id=`, the turns shown beside a hit come from what the filters allow.**
+  A turn from outside the dates or of another agent was still shown as a neighbour from `context=`, as the
+  "User previously asked" line over a hit, and as the source snippet of a saved fact; those turns are now left
+  out, and whether the saved fact comes is not changed. Searches without these filters give the same answer as before.
 - **`synapt recall stats` names each store file with lines recall cannot read.** A line
   the reader of its file passes over was skipped without a word. Stats now says, per
   file, how many lines and which: `journal.jsonl: 1 line can't be read (line 2); it is
@@ -74,29 +450,74 @@ All notable changes to synapt are documented here.
   says "correct an active node". The same words again (or the same successor) still finish
   a correction that stopped part way. Not covered: confirming a queued contradiction whose
   old fact was replaced meanwhile still goes through and leaves two current facts.
-- **A concise search answers its first search after a rest much sooner.** Opening a store
-  read the text of every chunk at once, to see whether its vectors were still current, and a
-  concise search then loaded every chunk vector as well, though it searches only saved facts
-  and topic summaries. Both now wait for the first search that needs the chunk vectors: any
-  depth but concise, a search limited to the newest sessions, and the cross-session links.
-  On made-up stores of 30,000 chunks with the disk cache empty, on a test machine whose disk
-  reads about 130 MB a second, a concise search went from 4.94 to 0.69 seconds on a store
-  that was never split (319 MB), and from 2.94 to 0.75 seconds on one split into 3 shards
-  and published (284 MB read). The wait moves; it does not go away. The first plain search
-  after a concise one now pays it: 4.20 and 2.35 seconds on those stores, against 0.13 on
-  both before. A plain search on its own takes as long as before. A store whose text changed now
-  starts its rebuild at the first search that needs the chunk vectors, not when it opens, so
-  new or edited chunks are searched by meaning only after the first plain search has started
-  that rebuild. A store with no chunk vectors yet still starts its first build when it opens.
-  Saved facts with no vector (left by consolidation, an import, or a save while no model was
-  there) no longer wait for that rebuild: the first concise search fills them in beside its
-  answer, with the model it already holds, and the next concise search finds them by
-  meaning. A fill that fails is tried once more by a later concise search, and its last
-  warning says recall will not try again until the store is opened anew. A store that
-  already holds such facts is healed the same way. On the stores above
-  with 10 such facts, the next concise search took 0.12 and 0.13 seconds, against 0.05
-  on both before: it reads the facts' vectors again. When the check or a fill fails, the log
-  names the kind of error, or the column SQLite could not read, and never a stored turn's words.
+- CrewAI: forgetting records older than a date with no other condition deleted every record,
+  recent ones too. A delete now takes a record only when every condition it is given holds, so
+  recent records stay. What an earlier forget took by mistake is gone from the CrewAI file; recall
+  kept it, marked retracted, and does not bring it back by itself.
+- CrewAI: the storage file dropped each record's embedding when it was written, so search gave
+  every record the same score and did not rank. Embeddings are kept now, and search ranks by them.
+  Records saved before this version have no embedding in the file and stay unranked until they are
+  saved again.
+- CrewAI: a delete given an empty list of record ids or of categories, or an empty metadata
+  filter, deleted every record. An empty condition now deletes none.
+- CrewAI: a delete or search given several categories took only records that had all of them. It
+  now takes a record with any of them, as CrewAI's own store does.
+- CrewAI: records whose times carried a time zone beside records whose times did not made a save,
+  a forget by date or a scope summary fail. A time without a zone is now read as UTC and the two
+  compare.
+- CrewAI: when recall refused a save or a delete, nothing said so. A save now keeps every record
+  in the CrewAI file, as before, and logs a warning that names each record recall did not take and
+  why, for example a text over its 4000 characters. A delete that recall refuses raises with
+  recall's reason and the file stays as it was. A delete of a record recall no longer holds still
+  succeeds. A delete that recall could write to its file but not to its index, so that search
+  could still show the fact, raises too; the same delete again finishes it.
+- CrewAI: a scope took its neighbour, so a delete or search of `/a` also took `/ab`. A scope now
+  takes itself and the scopes below it (`/a/b`) only, which narrows search the same way.
+- CrewAI: the extra asked for crewai 1.4.0 or later, but 1.4.0 has no storage backend and the
+  later versions we tried below 1.15.4 do not install beside recall. It now asks for 1.15.4 or
+  later.
+- CrewAI: counts were wrong in two ways. The summary of a scope counted its neighbour too, so the
+  record count and categories of `/a` also took in the records of `/ab`; and a count of records or
+  of categories stopped at 200, so a store of 500 records said 200. A scope summary now counts
+  only the scope and the scopes below it, and every count goes over all its records.
+
+## [0.31.2] - 2026-12-27
+
+### Security
+- **The dashboard answers only its own page.** It has no login and listens on your machine, so
+  until now a page on any other site, open in the same browser, could post to it (a channel line,
+  a join, and with `--tmux-session` keys typed into an agent's pane), open its websocket, or reach
+  it under a name of its own pointed at 127.0.0.1 and read what it shows. It now refuses a request
+  addressed to a host name other than an IP address or `localhost` (400), one sent from a page on
+  another site or another port, or from a page with no origin (403), and a change the browser marks
+  as sent by another site (403). curl and scripts, which send none of these headers, work as
+  before, and a link from another page still opens the dashboard. If you open the dashboard by a
+  machine name or through a proxy, start it with `--allow-host NAME` (repeatable); opening it by
+  its LAN address or through a forwarded port on localhost needs nothing.
+- **A dashboard address loaded by another site is refused when the browser marks it so.** A page
+  elsewhere could load a dashboard address as a picture or a script, which ran the request without
+  reading the answer; any request the browser marks as sent by another site is now refused (403),
+  except a person opening the dashboard's pages (`/`, `/console`, `/memento`) from a link. A
+  browser sends that mark only to an https address or to this machine (`localhost`, 127.0.0.1), so
+  over plain http to a LAN address or a machine name it may send none, and such a load is not
+  refused. The Leonard Test on `/memento` now asks the model only when the dashboard's own page
+  asks; any other request gets the fixed questions, as `?smart=0` gives.
+- **No other site can show the dashboard inside a frame.** Its pages and answers now tell the browser that
+  only the dashboard's own pages may frame it, so a page elsewhere cannot lay it under its own and
+  lead your clicks onto it.
+- **With `--host` set to another address than this machine, anyone on that network can still use
+  the dashboard**, since it has no login; these checks stop other sites in your browser, not other
+  people. Do not do that on a network you do not trust.
+- **The dashboard draws every name as text.** A channel, org, project or member name holding
+  HTML could run as script in the dashboard's page; such names are now shown as they are written.
+- **Attachments that are not pictures download instead of opening in the dashboard.** png, jpg,
+  jpeg, gif and webp are shown in the page as before; any other file, a text file, svg and bmp
+  included, is now saved as a download when you open it.
+- **The dashboard keeps to the channel store.** An org or project it is asked for must already be a
+  folder in the store; one that is not there is answered with 404 and no folder is made. Channel
+  and agent names holding a slash, a backslash or `..` are refused.
+- **The dashboard's `/terminal` page is gone.** Nothing linked to it; the agent panel's pop-out
+  window does the same work.
 
 ## [0.31.1] - 2026-12-26
 

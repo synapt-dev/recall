@@ -65,6 +65,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from synapt._models._utils import error_reason
 from synapt.recall._transcript_line import read_entry
 from synapt.recall.core import (
     atomic_json_write,
@@ -74,6 +75,7 @@ from synapt.recall.core import (
     project_data_dir,
     project_index_dir,
     working_folder,
+    _WorkingFolder,
     project_archive_dir,
     separator_slug,
     project_transcript_dir,
@@ -87,10 +89,11 @@ from synapt.recall.core import (
 from synapt.recall.chatgpt import parse_chatgpt_archive
 from synapt.recall.progress import ProgressLog, phase
 from synapt.recall.storage import _schema_reads_alone  # noqa: F401  (moved; cli callers and tests import it here)
-from synapt.recall.embeddings import get_embedding_provider
+from synapt.recall.embeddings import INSTALL_MEANING, NO_PROVIDER_NOTE, get_embedding_provider
 from synapt.out_of_git import keep_out_of_git
 from synapt.recall.transcript_copy import CopyBudget
 from synapt.recall.journal import (
+    MIN_NEW_ENTRIES,
     latest_transcript_path,
     extract_session_id,
     _journal_path,
@@ -401,10 +404,11 @@ def _index_saved_facts(db, project_dir: Path | None) -> bool:
 
     True when there is a file of facts and it was compared.
     """
-    from synapt.recall.knowledge import _knowledge_path, index_saved_facts
+    from synapt.recall.knowledge import _knowledge_path, carry_corrections, index_saved_facts
 
     try:
         path = _knowledge_path(project_dir)
+        carry_corrections(path, project_index_dir(project_dir))
         added, damaged = index_saved_facts(db, path)
     except Exception as exc:
         print(f"  Saved facts: could not be compared with the index ({exc}). Run the build again.")
@@ -779,11 +783,11 @@ def _build_journal_files(project_dir: Path) -> list[Path]:
 
     local_journal = _journal_path(project_dir)
     files = [local_journal]
-    for wt_archive in all_worktree_archive_dirs(project_dir):
-        # Archive dir is <main>/.synapt/recall/worktrees/<name>/transcripts/;
-        # the journal sits beside it at .../<name>/journal.jsonl
-        wt_journal = wt_archive.parent / "journal.jsonl"
-        if wt_journal.resolve() != local_journal.resolve() and wt_journal.exists():
+    # Every <main>/.synapt/recall/worktrees/<name>/journal.jsonl, whether or not
+    # that worktree has archived transcripts beside it: a journal written by
+    # hand in a worktree with no chats is still that worktree's journal.
+    for wt_journal in sorted((project_data_dir(project_dir) / "worktrees").glob("*/journal.jsonl")):
+        if wt_journal.resolve() != local_journal.resolve() and wt_journal.is_file():
             files.append(wt_journal)
     return files
 
@@ -914,6 +918,31 @@ BUILDING_LINE = (
 )
 
 
+# What `synapt init` says, once, when no embedding provider is at work. It stands
+# in place of the resolver's setup lines, which setup keeps off the terminal.
+WORDS_ONLY_SETUP_LINE = (
+    f"Search looks for your words. For search by meaning, {INSTALL_MEANING}."
+)
+
+# What `synapt recall search` says, once, when the store holds vectors and
+# neither sentence-transformers nor Ollama is here to read them.
+VECTORS_UNREAD_LINE = (
+    "Searching by words only: this store was also searchable by meaning, but "
+    "nothing here can read its vectors now (sentence-transformers is not "
+    f"installed and no Ollama model answers). To get it back: {INSTALL_MEANING}, "
+    "or start the Ollama model that made them."
+)
+
+
+def _provider_at_work() -> bool:
+    """Whether an embedding provider resolves here; a resolver that raises counts as none."""
+    from synapt.recall.embeddings import get_embedding_provider
+    try:
+        return get_embedding_provider() is not None
+    except Exception:
+        return False
+
+
 def _no_embeddings_line() -> str:
     """What to say before a build on a store with no chunk embeddings.
 
@@ -944,14 +973,23 @@ def _wait_for_embeddings(index, poll: float = 2.0, say=print) -> None:
             from synapt.recall.core import EMBED_CLAIM_STALE_S
             total = index._embedding_progress[1]
             last = None
-            while index._db.embedding_build_claim(EMBED_CLAIM_STALE_S) is not None:
+            while True:
+                while index._db.embedding_build_claim(EMBED_CLAIM_STALE_S) is not None:
+                    done = index._db.embedded_chunk_count()
+                    if done != last:
+                        say(f"[build] Embeddings: {done} of {total} chunks (another process is building them)")
+                        last = done
+                    time.sleep(poll)
                 done = index._db.embedded_chunk_count()
-                if done != last:
-                    say(f"[build] Embeddings: {done} of {total} chunks (another process is building them)")
-                    last = done
-                time.sleep(poll)
-            say(f"[build] Embeddings: {index._db.embedded_chunk_count()} of {total} chunks")
-        return
+                if done >= total:
+                    say(f"[build] Embeddings: {done} of {total} chunks")
+                    return
+                # The other one ended before the work did: the rest is this build's. False: a third was quicker.
+                if index._start_embedding_thread(index._content_hash(), first=True):
+                    thread = index._embedding_build_thread
+                    break
+        else:
+            return
     last = None
     while thread.is_alive():
         thread.join(poll)
@@ -1040,6 +1078,74 @@ BUILD_NOT_FINISHED = {
     ),
 }
 
+#: Written beside the build lock when a build takes it, and removed only when that build's save stands
+#: or it found nothing to save. A build killed from outside removes nothing, and one that fails or is
+#: stopped before its save leaves it, so the file outlives them: that is how a later search or init
+#: knows the last build did not finish, when no line of the build could say so.
+BUILD_RUNNING_FILENAME = "build.running"
+
+
+def _mark_build_running(data_dir: Path) -> None:
+    """Leave the marker for the build that holds the lock. Never raises: the build does not depend on it."""
+    try:
+        (data_dir / BUILD_RUNNING_FILENAME).write_text(f"pid {os.getpid()}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _clear_build_running(data_dir: Path) -> None:
+    """Remove the marker, before the lock is released, so the next build's own marker is never removed."""
+    try:
+        (data_dir / BUILD_RUNNING_FILENAME).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _build_lock_held(data_dir: Path) -> bool:
+    """Whether a process holds the build lock now. Asks without writing the holder's stamp."""
+    from synapt.recall._filelock import lock_exclusive_nb, unlock
+
+    try:
+        fd = os.open(str(data_dir / "build.lock"), os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        lock_exclusive_nb(fd)
+    except OSError:
+        return True
+    else:
+        unlock(fd)
+        return False
+    finally:
+        os.close(fd)
+
+
+def unfinished_build_line(index_dir: Path) -> str:
+    """One sentence when the last build of this index did not finish, else "". Never raises.
+
+    A marker with the lock held is a build still running. A marker with the lock free is a build
+    that died holding it: the kernel releases a lock, but nothing removes the marker.
+    """
+    try:
+        data_dir = Path(index_dir).parent
+        if not (data_dir / BUILD_RUNNING_FILENAME).exists():
+            return ""
+        saved = _has_saved_chunks(Path(index_dir))
+        if _build_lock_held(data_dir):
+            # Said only over an empty index: over a saved one, the search answers from what is saved.
+            return "" if saved else "A build of this index is running now; search again when it has finished."
+        if saved:
+            return (
+                "The last index build did not finish, so this index may be missing recent chats or "
+                "topic groups. Run `synapt init` again to finish it."
+            )
+        return (
+            "The last index build did not finish, so nothing was saved to search yet. Run `synapt init` "
+            "again to finish it."
+        )
+    except Exception:  # noqa: BLE001 -- a notice must never break the search it is attached to
+        return ""
+
 
 def _archive_and_build(
     project_dir: Path,
@@ -1091,6 +1197,9 @@ def _archive_and_build(
         print(f"  Warning: another build is in progress (timed out waiting for lock; {_build_lock_busy_message(data_dir)})")
         return None
 
+    _mark_build_running(data_dir)
+    # Set only when a save stands or there was nothing to save; an error or a stop before the save leaves the marker.
+    finished = False
     saved: list[bool] = []
     watchdog: "_PressureWatchdog | None" = None
     try:
@@ -1127,6 +1236,7 @@ def _archive_and_build(
             # every build/rebuild/setup/precompact/catchup/MCP build passes through here
             from synapt.recall.build_deferrals import record_build
             record_build(data_dir)
+        finished = True
         return built
     except BuildStoppedByPressure:
         # NOT a completed build: `record_build` is deliberately not called, because a
@@ -1143,6 +1253,7 @@ def _archive_and_build(
                 kept = read_current_generation(index_dir) != live_before
             except OSError:
                 unsure = True
+        finished = kept and not unsure
         if unsure:
             phase_name = "stopped_unsure_save"
         elif kept:
@@ -1160,6 +1271,8 @@ def _archive_and_build(
             progress(phase_name)
         return None
     finally:
+        if finished:
+            _clear_build_running(data_dir)
         _release_build_lock(lock_fd)
 
 
@@ -1388,7 +1501,8 @@ def _archive_and_build_locked(
         print("  Up to date: no transcript, channel or journal input changed")
         print("  Skipped: parse, enrich, index (archive scanned; nothing new)")
         _index_saved_facts(db, project_dir)
-        return TranscriptIndex.load(index_dir)
+        # Loaded with the caller's word on embeddings, so a store with none starts them here as a full build does.
+        return TranscriptIndex.load(index_dir, use_embeddings=use_embeddings)
 
     # Step 4: Load existing data for incremental builds
     incremental_manifest = None
@@ -1922,24 +2036,34 @@ def _archive_and_build_locked(
     # Compact + dedup knowledge nodes
     try:
         from synapt.recall.knowledge import (
-            dedup_knowledge_nodes, compact_knowledge, _knowledge_path,
-            format_dedup_pairs, hidden_by_merge,
+            SetAsideFailed, carry_corrections, dedup_knowledge_nodes, compact_knowledge, _knowledge_path,
+            format_dedup_pairs, hidden_by_merge, set_aside_note,
         )
         # Always compact first — removes same-ID duplicates from append-only JSONL
         kn_path = _knowledge_path(project_dir)
-        if kn_path.exists():
-            with phase("knowledge: compact"):
-                compacted = compact_knowledge(kn_path)
-            if compacted:
-                print(f"  Knowledge compact: removed {compacted} stale version(s)")
-        # Then merge semantically similar nodes (different IDs, same content)
+        set_aside: list = []
         merged_pairs: list = []
         lookalikes: list = []
-        with phase("knowledge: dedup"):
-            merged = dedup_knowledge_nodes(
-                threshold=0.7, project_dir=project_dir,
-                merged_pairs=merged_pairs, lookalikes=lookalikes,
-            )
+        try:
+            if kn_path.exists():
+                carry_corrections(kn_path, index_dir)  # before the merge, which copies the file over the index
+                with phase("knowledge: compact"):
+                    compacted = compact_knowledge(kn_path, set_aside)
+                if compacted and set_aside:
+                    print(f"  Knowledge compact: removed {compacted} line(s); among them earlier facts, set aside below")
+                elif compacted:
+                    print(f"  Knowledge compact: removed {compacted} stale version(s)")
+            # Then merge semantically similar nodes (different IDs, same content)
+            with phase("knowledge: dedup"):
+                merged = dedup_knowledge_nodes(
+                    threshold=0.7, project_dir=project_dir,
+                    merged_pairs=merged_pairs, lookalikes=lookalikes, set_aside=set_aside,
+                )
+        except SetAsideFailed as exc:
+            print(f"  Knowledge compact: NOT DONE, your saved facts are as they were: {exc}")
+            merged = 0
+        if set_aside:
+            print(f"  {set_aside_note(set_aside, kn_path)}")
         if merged or lookalikes:
             _print_facts_on_any_terminal()
         if merged:
@@ -2203,9 +2327,12 @@ def cmd_build(args: argparse.Namespace) -> None:
         elif (
             not all_worktree_archive_dirs(project) and not _has_buildable_transcripts(project)
             and not _knowledge_path(project).exists()
+            and not any(f.is_file() and f.stat().st_size for f in _build_journal_files(project))
         ):
-            # No live Claude transcripts, no archived transcripts, AND no
-            # discoverable Codex sessions for this project — nothing to build.
+            # No live Claude transcripts, no archived transcripts, no
+            # discoverable Codex sessions, no saved facts AND no journal entry
+            # for this project — nothing to build. A journal written by hand
+            # in a folder with no chats is read by the build like any other.
             #
             # The Codex arm is the one this guard was missing. `_archive_and_build`
             # runs `archive_codex_transcripts` unconditionally, so a codex-only
@@ -2318,6 +2445,17 @@ def cmd_why(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _read_date_bounds(args: argparse.Namespace) -> None:
+    """Read --after/--before before anything is searched; an unreadable date exits 2."""
+    from synapt.recall.date_bound import DateBoundError, read_bounds
+
+    try:
+        args.after, args.before = read_bounds(args.after, args.before)
+    except DateBoundError as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(2)
+
+
 def cmd_search(args: argparse.Namespace) -> None:
     """Search the transcript index."""
     import time
@@ -2326,6 +2464,7 @@ def cmd_search(args: argparse.Namespace) -> None:
 
     profile = getattr(args, "profile", False)
 
+    _read_date_bounds(args)
     index_dir = _resolve_index_dir(args)
     if (
         not (index_dir / "recall.db").exists()
@@ -2363,10 +2502,19 @@ def cmd_search(args: argparse.Namespace) -> None:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
+    # The store held vectors and nothing reads them now: search fell from meaning
+    # to words, so say so once. A provider refused for its width says it itself.
+    from synapt.recall.embeddings import no_provider_because
+    if getattr(index, "_vectors_unread", False) and no_provider_because() == "absent":
+        print(VECTORS_UNREAD_LINE, file=sys.stderr)
+
+    unfinished = unfinished_build_line(index_dir)
     if result:
         print(result)
+        if unfinished:
+            print(f"Note: {unfinished}", file=sys.stderr)
     else:
-        print("No results found.")
+        print(f"No results found. {unfinished}" if unfinished else "No results found.")
 
     if profile:
         t_total = t_search - t0
@@ -2906,30 +3054,129 @@ def _onnx_model_available(model_name: str) -> bool:
         return False
 
 
+def _set_aside_part() -> None:
+    """The part of ``recall hidden`` for facts a rewrite of the store set aside: ids and counts, never their words."""
+    from synapt.recall.knowledge import set_aside_facts
+
+    entries = set_aside_facts()
+    offered = [e for e in entries if e["status"] == "active"]
+    print("Set aside by a build, because a later fact took the id:")
+    if not offered:
+        print("  none to bring back.")
+    for e in offered:
+        made = e.get("created_at") if isinstance(e.get("created_at"), str) else ""
+        made = f"  made {made[:10]}" if re.fullmatch(r"\d{4}-\d\d-\d\d", made[:10]) else ""
+        print(f"  {e['new_id']}{made}  {len(e['text'])} chars  (its id {e['id']} now holds another fact)")
+    if len(entries) > len(offered):
+        print(f"  {len(entries) - len(offered)} more kept with the status they had (retracted, forgotten or replaced); "
+              "not offered back.")
+    if offered:
+        print("  Read one: synapt recall hidden --show <id>. Bring one back: synapt recall hidden --restore <id>. "
+              "Let one go: synapt recall hidden --drop <id>")
+        print("  One of these can be an older version of a fact you changed, if it was changed before recall kept "
+              "the date a fact was made. Read it with --show; if it is, drop it, or leave it.")
+
+
+def _show_set_aside(new_id: str) -> bool:
+    """--show for a fact a rewrite set aside: its words, dates and status; nothing changes. False when no entry has
+    exactly that id."""
+    from synapt.recall.knowledge import set_aside_facts
+
+    entry = next((e for e in set_aside_facts() if e["new_id"] == new_id), None)
+    if entry is None:
+        return False
+    dates = []
+    for name, said in (("created_at", "made"), ("set_aside_at", "set aside")):
+        value = entry.get(name)
+        if isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\d", value[:10]):
+            dates.append(f"{said} {value[:10]}")
+    _print_facts_on_any_terminal()
+    print(f"{new_id}  status {entry['status']}  {'  '.join(dates) or 'no date kept'}  (its id was {entry['id']})")
+    print(entry["text"])
+    tags = [t for t in entry.get("tags") or () if isinstance(t, str)] if isinstance(entry.get("tags"), list) else []
+    if tags:
+        from synapt.recall.scrub import scrub_text
+
+        print(f"tags: {', '.join(scrub_text(t) for t in tags)}")
+    print("Nothing was changed: the fact is still set aside.")
+    return True
+
+
+def _restore_set_aside(new_id: str) -> bool:
+    """--restore for a fact a rewrite set aside. False when no set-aside fact has that id; exits on a refusal."""
+    from synapt.recall.knowledge import restore_set_aside
+
+    done, entry = restore_set_aside(new_id)
+    if done == "unknown":
+        return False
+    if done == "refused":
+        print(f"Not brought back: {new_id} was set aside with the status {entry['status']}, not as an active fact. "
+              f"Drop it with: synapt recall hidden --drop {new_id}", file=sys.stderr)
+        sys.exit(5)
+    if done == "taken":
+        print(f"Not brought back: another fact now holds the id {new_id}. The set-aside fact is kept.", file=sys.stderr)
+        sys.exit(5)
+    _print_facts_on_any_terminal()
+    if done == "already":
+        print(f"Already back as {new_id}: {entry['text']}")
+    else:
+        print(f"Brought back {new_id}; search shows it again: {entry['text']}")
+    return True
+
+
 def cmd_hidden(args: argparse.Namespace) -> None:
-    """List facts an older dedup hid although their words differ, or bring ONE back.
+    """List facts an older dedup hid although their words differ, facts a rewrite set aside, and facts put down by
+    someone not recorded that consolidate leaves alone; or bring ONE back.
 
-    Exit 0: listed, or the fact is back. 4: --restore named an id that is not in the list.
+    Exit 0: listed, shown, or the fact is back, or dropped. 4: --show, --restore or --drop named an id that is in no
+    part of the list. 5: --restore named a set-aside fact that was not active, or whose id another fact holds now.
+    --drop removes the last saved copy of the fact; the session transcript it came from may still hold its words.
     """
-    from synapt.recall.knowledge import hidden_by_merge, restore_hidden
+    from synapt.recall.knowledge import drop_set_aside, hidden_by_merge, put_down_unrecorded, restore_hidden
 
+    if args.show:
+        if not _show_set_aside(args.show):
+            print(f"Not in the list of facts set aside: {args.show}; give the whole id the list shows",
+                  file=sys.stderr)
+            sys.exit(4)
+        return
+    if args.drop:
+        if not drop_set_aside(args.drop):
+            print(f"Not in the list of facts set aside: {args.drop}; nothing was changed", file=sys.stderr)
+            sys.exit(4)
+        print(f"Dropped {args.drop}: the last saved copy of this fact is gone from this store. The session "
+              "transcript it came from may still be in the store and hold its words.")
+        return
+    if args.restore and _restore_set_aside(args.restore):
+        return
     if args.restore:
         if not restore_hidden(args.restore):
             print(f"Not in the list of hidden facts: {args.restore}", file=sys.stderr)
             sys.exit(4)
         print(f"Brought back {args.restore}; search shows it again.")
         return
+    _set_aside_part()
     hidden = hidden_by_merge()
+    put_down = put_down_unrecorded()
     _print_facts_on_any_terminal()
-    if not hidden:
-        print("No facts hidden by a merge whose words differ.")
+    if not hidden and not put_down:
+        print("No facts hidden by a merge whose words differ, and none put down by someone not recorded.")
         return
-    for node, hider, standing in hidden:
-        print(f"{node.id}  {node.content}")
-        print(f"    hidden by {hider.id}  {hider.content}")
-        if standing.id != hider.id:
-            print(f"    which stands under {standing.id}  {standing.content}")
-    print(f"{len(hidden)} fact(s). Bring one back: synapt recall hidden --restore <id>")
+    if hidden:
+        print("Hidden by an older merge although the words differ:")
+        for node, hider, standing in hidden:
+            print(f"{node.id}  {node.content}")
+            print(f"    hidden by {hider.id}  {hider.content}")
+            if standing.id != hider.id:
+                print(f"    which stands under {standing.id}  {standing.content}")
+    if put_down:
+        print("Put down, by whom is not recorded:")
+        print("    consolidate will not write these back by itself, even when your notes say them again.")
+        for node, replaced_by in put_down:
+            print(f"{node.id}  {node.status}  {node.content}")
+            if replaced_by is not None:
+                print(f"    replaced by {replaced_by.id}  {replaced_by.content}")
+    print(f"{len(hidden) + len(put_down)} fact(s). Bring one back: synapt recall hidden --restore <id>")
 
 
 def cmd_redact(args: argparse.Namespace) -> None:
@@ -2970,6 +3217,10 @@ def cmd_redact(args: argparse.Namespace) -> None:
         f"in the index tables: {res.db_left}, in knowledge_fts: {res.fts_left}, in the masked backup "
         f"({res.backup_dir}): {res.backup_left}"
     )
+    if res.set_aside_file is not None:
+        print(f"redact: left in the facts a build set aside ({res.set_aside_file}): {res.set_aside_left}")
+    for old, new in res.set_aside_renamed:
+        print(f"redact: the set-aside fact {old} is now {new}; use that id with 'synapt recall hidden'")
     print(
         f"redact: NOT touched by this command: transcript chunks still holding the value: {res.chunks_left} "
         "(-1 = not measured); other stores and their backups were not opened."
@@ -3129,6 +3380,7 @@ def cmd_sessions(args: argparse.Namespace) -> None:
     """List recent sessions with date, turn count, and first message."""
     from synapt.recall.sharding import is_sharded
 
+    _read_date_bounds(args)
     index_dir = _resolve_index_dir(args)
     if (
         not (index_dir / "recall.db").exists()
@@ -3708,6 +3960,11 @@ def cmd_import(args: argparse.Namespace) -> None:
     )
     for line in import_notes(summary):
         print(f"  {line}")
+    from synapt.recall.consolidate import entries_waiting, waiting_line
+
+    waiting = waiting_line(entries_waiting(project))
+    if waiting:
+        print(f"  {waiting}")
 
 
 def _find_live_transcript(project: Path, session_id: str) -> Path | None:
@@ -4126,6 +4383,13 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
     )
     if result.groups_set_aside:
         print(f"[consolidate] {set_aside_detail(result)}")
+    from synapt.recall.consolidate import taking_line
+
+    for line in (result.taken_note, taking_line(result) if not args.dry_run else ""):
+        if line:
+            print(f"[consolidate] {line}")
+    if result.taken_changed:
+        print(f"[consolidate] {result.taken_changed} taken before have new words since; they are not sent again.")
 
     if args.dry_run:
         if result.clusters_found:
@@ -4161,6 +4425,8 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
         print(f"\n[consolidate] Done! Knowledge nodes: {', '.join(parts)}.")
     else:
         print(f"\n[consolidate] No knowledge extracted from {result.entries_processed} entries.")
+    for line in result.left_alone:
+        print(f"[consolidate] {line}")
 
     # What the content filters turned away. Diagnostics, so stderr; stdout above is unchanged.
     if result.nodes_rejected:
@@ -4179,7 +4445,8 @@ def cmd_remind(args: argparse.Namespace) -> None:
         add_reminder,
         clear_and_say,
         read_reminders,
-        pop_pending,
+        get_pending,
+        mark_written,
         format_for_session_start,
         said_for_failure,
         unread_sentence,
@@ -4187,13 +4454,19 @@ def cmd_remind(args: argparse.Namespace) -> None:
 
     if args.pending:
         try:
-            pending = pop_pending()  # Single load-save cycle
+            pending = get_pending()
         except (RemindersUnreadable, OSError) as exc:
             print(f"Reminders: {said_for_failure(exc)}")  # one line, exit 0: a hook runs this
             return
         if not pending:
             return  # Silent — no reminders (hook context)
-        print(format_for_session_start(pending))
+        _print_facts_on_any_terminal()
+        text = format_for_session_start(pending)
+        print(text, flush=True)
+        try:  # only what was written out is shown; a print that failed took nothing out
+            mark_written(pending, text)
+        except (RemindersUnreadable, OSError) as exc:
+            print(f"Reminders: {said_for_failure(exc)}", file=sys.stderr)
         return
 
     if args.list:
@@ -4513,7 +4786,7 @@ _GLOBAL_HOOKS: dict[str, dict[str, str | int]] = {
     "SessionStart": {
         "command": "synapt recall hook session-start",
         "timeout": 60,
-        "matcher": "startup|resume|clear|fork",
+        "matcher": "startup|resume|clear|compact|fork",
     },
     "SessionEnd": {"command": "synapt recall checkpoint --event-json -", "timeout": 3},
     "PreCompact": {"command": "synapt recall hook precompact", "timeout": 300},
@@ -4530,7 +4803,7 @@ class HookSettingsError(Exception):
 
 
 def _hook_tail(command: str) -> str:
-    """A hook command without its executable word, when that word is synapt (bare or an absolute path).
+    """A hook command without its executable word, when that word is synapt (bare or an absolute path, synapt.exe too).
 
     Matching hooks by this tail is what makes a hook written with one synapt path the SAME hook as one written
     with another, so re-installing from a different venv replaces the entry instead of adding a second.
@@ -4539,7 +4812,8 @@ def _hook_tail(command: str) -> str:
         words = shlex.split(command)
     except ValueError:
         return command
-    if words and os.path.basename(words[0]) == "synapt":
+    name = re.split(r"[\\/]", words[0])[-1] if words else ""
+    if name == "synapt" or name.lower() == "synapt.exe":  # setup on Windows writes ...\synapt.EXE
         return " ".join(words[1:])
     return command
 
@@ -4773,6 +5047,7 @@ def generate_startup_context(
     *,
     include_continuity: bool = True,
     current_session_id: str | None = None,
+    reminders_to_mark: list | None = None,
 ) -> list[str]:
     """Generate startup context lines for any tool (Claude, Codex, etc.).
 
@@ -4790,6 +5065,9 @@ def generate_startup_context(
     and cmd_startup (Codex / tool-agnostic startup). Side effects like
     background indexing, archiving, and enrichment are NOT included here;
     those belong in cmd_hook which runs inside Claude's hook lifecycle.
+
+    With *reminders_to_mark* the pending reminders are read, not taken out: they are put in that list, for the
+    caller to mark with reminders.mark_written once its text is written out. Without it they are taken out here.
     """
     continuity_lines: list[str] = []
     lines: list[str] = []
@@ -4832,10 +5110,14 @@ def generate_startup_context(
         branch = _get_branch(str(project))
         if branch and branch not in ("main", "master"):
             import subprocess as _sp
+            # gh sends a usage event of its own unless it is turned off; the
+            # person did not ask for one here. A value they set themselves stays.
+            gh_env = dict(os.environ)
+            gh_env.setdefault("GH_TELEMETRY", "false")
             pr_result = _sp.run(
                 ["gh", "pr", "list", "--head", branch, "--state", "open",
                  "--json", "number,title,reviews,url", "--limit", "1"],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, timeout=10, env=gh_env,
             )
             if pr_result.returncode == 0 and pr_result.stdout.strip() not in ("", "[]"):
                 import json as _json
@@ -5024,8 +5306,8 @@ def generate_startup_context(
 
     # 6. Knowledge nodes
     try:
-        from synapt.recall.knowledge import read_nodes, format_knowledge_for_session_start
-        kn_text = format_knowledge_for_session_start(read_nodes())
+        from synapt.recall.knowledge import _knowledge_path, format_knowledge_for_session_start, with_corrections
+        kn_text = format_knowledge_for_session_start(with_corrections(_knowledge_path(), project_index_dir(None)))
         if kn_text:
             lines.append(kn_text)
     except Exception:
@@ -5034,10 +5316,14 @@ def generate_startup_context(
     # 7. Pending reminders
     try:
         from synapt.recall.reminders import (
-            RemindersUnreadable, pop_pending, said_for_failure, format_for_session_start as fmt_reminders,
+            RemindersUnreadable, get_pending, pop_pending, said_for_failure, format_for_session_start as fmt_reminders,
         )
         try:
-            pending = pop_pending()
+            if reminders_to_mark is None:
+                pending = pop_pending()
+            else:
+                pending = get_pending()
+                reminders_to_mark.extend(pending)
         except (RemindersUnreadable, OSError) as exc:
             pending = []
             lines.append(f"Reminders: {said_for_failure(exc)}")
@@ -5249,7 +5535,9 @@ def cmd_startup(args: argparse.Namespace) -> None:
         or os.environ.get("SYNAPT_SESSION_ID")
         or None
     )
-    context_lines = generate_startup_context(project, current_session_id=current_session_id)
+    reminders: list = []
+    context_lines = generate_startup_context(project, current_session_id=current_session_id,
+                                             reminders_to_mark=reminders)
 
     if not context_lines:
         if getattr(args, "json", False):
@@ -5258,15 +5546,17 @@ def cmd_startup(args: argparse.Namespace) -> None:
 
     if getattr(args, "json", False):
         import json
-        print(json.dumps({"context": "\n".join(context_lines)}, indent=2))
+        written = "\n".join(context_lines)  # looked through for the reminders before JSON escapes their letters
+        print(json.dumps({"context": written}, indent=2), flush=True)
     elif getattr(args, "compact", False):
         # The compact form is embedded directly into a runtime prompt. Give it
-        # the same source-aware byte budget as SessionStart before flattening;
+        # a source-aware budget before flattening: its own 24,000, as its
+        # runtime never had the limit a Claude Code hook has;
         # flattening an unbounded context merely turns the overflow into one
         # enormous logical line and can bury the current assignment.
         from synapt.recall.session_start import render_wake, WAKE_BUDGET_BYTES
 
-        rendered = render_wake(context_lines, source="startup")
+        rendered = render_wake(context_lines, source="startup", budget=WAKE_BUDGET_BYTES)
         parts = [line.strip() for line in rendered.splitlines() if line.strip()]
         compact = " | ".join(parts)
         # ``render_wake`` budgets its newline-delimited bytes. Replacing every
@@ -5282,10 +5572,17 @@ def cmd_startup(args: argparse.Namespace) -> None:
                 .rstrip()
                 + suffix
             )
-        print(compact)
+        written = compact
+        print(written, flush=True)
     else:
-        for line in context_lines:
-            print(line)
+        written = "\n".join(context_lines)
+        print(written, flush=True)
+    # As the hook: only a reminder in what was written out is shown.
+    try:
+        from synapt.recall.reminders import mark_written
+        mark_written(reminders, written)
+    except Exception:
+        pass
 
 
 def cmd_grep_intercept(args: argparse.Namespace) -> None:
@@ -5344,6 +5641,32 @@ def _session_start_continuity_allowed(source: str) -> bool:
     return True
 
 
+def _compact_matcher_notice() -> str | None:
+    """One line when the installed SessionStart hook does not run after a compaction, else None.
+
+    Installs made before the start after a compaction showed anything carry a matcher without
+    ``compact``. Re-running setup moves the command to the new matcher; a hook never edits the
+    user's settings itself, so it only says so. Read only, and silent on anything it cannot read.
+    """
+    tail = _hook_tail(str(_GLOBAL_HOOKS["SessionStart"]["command"]))  # setup writes synapt's absolute path
+    try:
+        settings = json.loads((Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        groups = settings.get("hooks", {}).get("SessionStart", [])
+        ours = [
+            str(group.get("matcher") or "")
+            for group in groups if isinstance(group, dict)
+            for hook in group.get("hooks", []) or []
+            if isinstance(hook, dict) and _hook_tail(str(hook.get("command", ""))) == tail
+        ]
+    except Exception:
+        return None
+    # An empty matcher runs on every source, compact included.
+    if not ours or any(m == "" or "compact" in m.split("|") for m in ours):
+        return None
+    return ("INFO: after a compaction the session start does not run, so what was said just before it "
+            "is not shown; to fix: synapt recall setup --install-hooks")
+
+
 def _spawn_session_start_catchup(project: Path) -> bool:
     """Start the one detached maintenance worker, if transcripts exist."""
     import subprocess
@@ -5382,9 +5705,7 @@ def cmd_hook(args: argparse.Namespace) -> None:
     if event == "session-start":
         source = str(payload.get("source") or "startup").strip().lower()
         if source == "compact":
-            # The runtime already carried the live context across compaction.
-            # Do not resolve recall state, render a wake, log a run, or start
-            # deferred resume maintenance for this SessionStart.
+            _compact_start_hook(payload)
             return
 
     include_continuity = True
@@ -5405,7 +5726,9 @@ def cmd_hook(args: argparse.Namespace) -> None:
         # NOTHING. A timed-out hook's output is discarded, not truncated, and
         # no signal anywhere said so. Every O(n) job now lives in `catchup`,
         # spawned detached; this branch prints from existing state only.
-        from synapt.recall.session_start import HookRun, render_wake
+        from synapt.recall.session_start import (
+            CLIENT_HOOK_LIMIT_CHARS, WAKE_BUDGET_CHARS, HookRun, chars, client_shown, render_wake,
+        )
 
         source = str(payload.get("source") or "startup").strip().lower()
         run = HookRun("session-start", source)
@@ -5472,6 +5795,11 @@ def cmd_hook(args: argparse.Namespace) -> None:
             except Exception:
                 pass
 
+        with run.phase("compact_matcher_notice"):
+            notice = _compact_matcher_notice()
+            if notice:
+                banners.append(notice)
+
         with run.phase("earlier_store_notice"):
             try:
                 from synapt.recall.core import _import_leftovers, _is_initialized_store
@@ -5495,34 +5823,50 @@ def cmd_hook(args: argparse.Namespace) -> None:
 
         # 3. Surface startup context from EXISTING state (shared with
         #    cmd_startup for Codex parity) ...
+        reminders: list = []
         with run.phase("context"):
             lines = generate_startup_context(
                 project,
                 include_continuity=include_continuity,
                 current_session_id=str(payload.get("session_id") or "") or None,
+                reminders_to_mark=reminders,
             )
-
-        # 4. ... rendered inside the byte budget, head line first, full text
-        #    on disk with a pointer. The harness previews ~2 KB of this.
-        with run.phase("render"):
-            text = render_wake(lines, source=source, run=run,
-                               warning=warning, banners=banners)
-        sys.stdout.write(text)
 
         # 5. Dev-loop activation prompt — deterministic hook replaces
         #    unreliable skill auto-activation (~20%). The agent reads this
         #    system reminder as its startup instruction; it does not start
-        #    a monitoring loop.
-        extra = 0
+        #    a monitoring loop. It is printed after the wake on the same
+        #    stdout, which the client measures whole, so the wake leaves it room.
+        after = ""
         try:
             prompt = _dev_loop_activation_prompt(project)
             if prompt:
-                print(f"\n{prompt}")
-                extra = len(prompt.encode("utf-8")) + 1
+                after = f"\n{prompt}\n"
         except Exception:
             pass  # Loop activation is non-critical
+        budget = min(WAKE_BUDGET_CHARS, CLIENT_HOOK_LIMIT_CHARS - chars(after))
+        if budget < WAKE_BUDGET_CHARS // 2:  # a prompt that long would starve the wake, which matters more
+            after, budget = "", WAKE_BUDGET_CHARS
 
-        run.finish(output_bytes=len(text.encode("utf-8")) + extra)
+        # 4. ... rendered inside the character budget, head line first, full
+        #    text on disk with a pointer.
+        with run.phase("render"):
+            text = render_wake(lines, source=source, run=run,
+                               warning=warning, banners=banners, budget=budget)
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        if after:
+            sys.stdout.write(after)
+            sys.stdout.flush()
+        # Only a reminder in the part the client shows is shown: one the clip withheld, or one past a preview,
+        # stays for the next session.
+        try:
+            from synapt.recall.reminders import mark_written
+            mark_written(reminders, client_shown(text + after))
+        except Exception:
+            pass
+
+        run.finish(output_bytes=len(text.encode("utf-8")) + len(after.encode("utf-8")))
 
     elif event == "session-end":
         # 1. Archive transcripts locally
@@ -5540,98 +5884,12 @@ def cmd_hook(args: argparse.Namespace) -> None:
             pass  # Channel is non-critical
 
     elif event == "precompact":
-        # Rebuild with sync
-        project = working_folder()
-        # The run record: one `started` row and one `completed` (or `failed`) row in hook-runs.jsonl, carrying
-        # what the memory gate said, the phase timings and the process peak RSS. Before this a precompact that
-        # PASSED the gate left no trace at all (only a refusal wrote a row, to build-deferrals.jsonl), so "did the
-        # gate run on that hook, and how large did it get" could not be answered. It changes nothing the hook does
-        # or prints: a previous run that never finished is recorded on the new row, not printed.
-        from synapt.recall.session_start import HookRun
-        run = None
-        _previous_unfinished = None
-        gate_fields: dict = {}
-        try:
-            if project_transcript_dirs(project):
-                # The record sits in the PROJECT's store, beside build-deferrals.jsonl and the index, so the
-                # three evidence files of one run stay together. HookRun's default path is the ambient one
-                # (SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT first), which can name a different store than the
-                # project this hook runs in. A run with nothing to rebuild leaves no row, as before.
-                run = HookRun("precompact", "hook", log_path=project_data_dir(project) / "hook-runs.jsonl")
-                _previous_unfinished = run.begin()
-                precompact_index_dir = project_index_dir(project)
-                # recall#1123 hardening: same invariant assertion as cmd_build --
-                # index_dir is derived FROM project here, so a live refusal would
-                # mean a future change gave this branch its own ambient index
-                # resolution.
-                _refuse_if_index_disagrees_with_source(args, precompact_index_dir, project)
-                _configure_codex_cwd_cache(precompact_index_dir)
-                # The rebuild is the memory consumer here (measured at 1.58 GB in 2.5
-                # minutes, which took free+inactive to 3.63 GB and held off another
-                # build), so it is gated on host memory and limited to one host-wide,
-                # the same way cmd_catchup gates its tail. The journal write below is
-                # deliberately OUTSIDE both gates: crash-recovery state is why this
-                # hook exists, so it must survive a refusal.
-                with run.phase("gate"):
-                    verdict, numbers = _host_memory_verdict()
-                gate_fields["gate_verdict"], gate_fields["gate_numbers"] = verdict, numbers
-                if verdict == "refuse":
-                    # The origin travels on the REFUSE line, and only there: a deferred user needs
-                    # to know WHERE to change the number, and a pass has nothing to change. It is
-                    # the NOTE when there is one, because a REJECTED setting returns source
-                    # "default", so printing the source alone would tell the reader the least at
-                    # exactly the moment they need the most.
-                    _floor, _source, _note = _resolve_build_min_free_gb()
-                    print(f"[precompact] rebuild skipped: memory gate REFUSE ({numbers}; "
-                          f"{_note or f'floor from {_source}'})",
-                          file=sys.stderr)
-                    from synapt.recall.build_deferrals import record_deferral
-                    record_deferral(project_data_dir(project), "precompact", numbers)
-                else:
-                    if verdict == "cannot_measure":
-                        print(f"[precompact] memory gate could not measure ({numbers}); "
-                              "rebuilding, because an unreadable instrument is not a "
-                              "memory verdict", file=sys.stderr)
-                    with run.phase("lock"):
-                        host_fd = _acquire_build_lock(
-                            _host_synapt_dir(), timeout=0, name=_HOST_BUILD_LOCK
-                        )
-                    if host_fd is None:
-                        print(f"[precompact] rebuild skipped: {_HOST_BUILD_LOCK} is held "
-                              f"({_build_lock_busy_message(_host_synapt_dir(), name=_HOST_BUILD_LOCK)})",
-                              file=sys.stderr)
-                    else:
-                        try:
-                            with run.phase("build"):
-                                final_index = _archive_and_build(
-                                    project, use_embeddings=False, incremental=True,
-                                    copy_budget=(budget := CopyBudget()),
-                                )
-                                if final_index:
-                                    stats = final_index.stats()
-                                    print(f"synapt: rebuilt index ({stats['chunk_count']} chunks)",
-                                          file=sys.stderr)
-                                _say_what_waits(budget)
-                                _sync_after_rebuild(project)
-                        finally:
-                            _release_build_lock(host_fd)
-                # Write an interim journal entry so mid-session state is captured
-                # even when SessionEnd never fires (crash, kill, etc.).
-                with run.phase("journal"):
-                    _precompact_journal_write(project)
-
-            # Heartbeat to keep presence alive
-            try:
-                from synapt.recall.channel import channel_heartbeat
-                channel_heartbeat()
-            except Exception:
-                pass  # Channel is non-critical
-        except BaseException as exc:
-            if run is not None:
-                run.fail(exc, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
-            raise
-        if run is not None:
-            run.finish(output_bytes=0, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
+        # The project is where the session started (CLAUDE_PROJECT_DIR), else the payload's folder; the
+        # process folder follows a `cd`, and from a subfolder the hook used to rebuild nothing and leave no row.
+        # Everything it prints goes to stderr: the client hands PreCompact stdout to its summarizer as
+        # instructions.
+        with contextlib.redirect_stdout(sys.stderr):
+            _precompact_hook(args, payload)
 
     elif event == "check-directives":
         # Fast path: check for unread directives targeted at this agent.
@@ -5644,6 +5902,162 @@ def cmd_hook(args: argparse.Namespace) -> None:
                 print(output)
         except Exception:
             pass  # Never block a tool call for channel issues
+
+
+def _compact_start_hook(payload: dict) -> None:
+    """The start after a compaction: what was said before it, and one row in the run log.
+
+    The runtime carried its summary across the compaction, not the words. Show what was said before it,
+    read back from the client's own chat file, and nothing else: no recall state, no wake, no
+    maintenance. The policy "off" silences it. Each start leaves exactly one row (counts, or the reason
+    there was nothing, or that it failed; never the chat's text), because "did it run, and what did it
+    give" could not be answered from any file.
+    """
+    import time
+
+    from synapt.recall.session_start import _append_record, _now_iso, chars, hook_run_log_path
+
+    t0 = time.monotonic()
+    codex = _detect_startup_tool({}) == "codex"
+    row: dict = {"chat_id": str(payload.get("session_id") or ""), "client": "codex" if codex else "claude"}
+    text = ""
+    try:
+        transcript = str(payload.get("transcript_path") or "")
+        from synapt.recall.config import load_config
+        if load_config().get_session_start_continuity() == "off":
+            row["reason"] = "off"
+        elif not transcript:
+            row["reason"] = "no_chat_path"
+        else:
+            from synapt.recall.compact_start import before_compaction
+            text, counts = before_compaction(transcript, codex=codex)
+            row.update(counts)
+    except Exception as exc:
+        print(f"[session-start] could not read the chat file: {exc.__class__.__name__}", file=sys.stderr)
+        row.update(status="failed", error=exc.__class__.__name__)
+    sys.stdout.write(text)
+    sys.stdout.flush()
+    row.setdefault("status", "nothing" if row.get("reason") else "completed")
+    row.update(chars=chars(text), total_s=round(time.monotonic() - t0, 3))
+    try:
+        _append_record(hook_run_log_path(), {"event": "session-start", "source": "compact",
+                                             "status": row.pop("status"), "finished": _now_iso(),
+                                             "pid": os.getpid(), **row})
+    except Exception as exc:  # the block is out already; a log that refuses is said, and the start ends well
+        print(f"[session-start] no run row written: {exc.__class__.__name__}", file=sys.stderr)
+
+
+def _precompact_project(payload: dict) -> Path:
+    """The folder a PreCompact hook works for: where the session started, else the payload's, else this one."""
+    for named in (os.environ.get("CLAUDE_PROJECT_DIR"), payload.get("cwd")):
+        if named and Path(str(named)).is_dir():
+            return _WorkingFolder(Path(str(named))).resolve()
+    return working_folder()
+
+
+def _precompact_hook(args: argparse.Namespace, payload: dict) -> None:
+    """The PreCompact rebuild, gated on host memory, then the interim journal write."""
+    project = _precompact_project(payload)
+    # The run record: one `started` row and one `completed` (or `failed`) row in hook-runs.jsonl, carrying
+    # what the memory gate said, the phase timings and the process peak RSS. Before this a precompact that
+    # PASSED the gate left no trace at all (only a refusal wrote a row, to build-deferrals.jsonl), so "did the
+    # gate run on that hook, and how large did it get" could not be answered. It changes nothing the hook does
+    # or prints: a previous run that never finished is recorded on the new row, not printed.
+    from synapt.recall.session_start import HookRun
+    run = None
+    _previous_unfinished = None
+    gate_fields: dict = {}
+    try:
+        if project_transcript_dirs(project):
+            # The record sits in the PROJECT's store, beside build-deferrals.jsonl and the index, so the
+            # three evidence files of one run stay together. HookRun's default path is the ambient one
+            # (SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT first), which can name a different store than the
+            # project this hook runs in. A run with nothing to rebuild leaves no row, as before.
+            run = HookRun("precompact", "hook", log_path=project_data_dir(project) / "hook-runs.jsonl")
+            _previous_unfinished = run.begin()
+            precompact_index_dir = project_index_dir(project)
+            # recall#1123 hardening: same invariant assertion as cmd_build --
+            # index_dir is derived FROM project here, so a live refusal would
+            # mean a future change gave this branch its own ambient index
+            # resolution.
+            _refuse_if_index_disagrees_with_source(args, precompact_index_dir, project)
+            _configure_codex_cwd_cache(precompact_index_dir)
+            # The rebuild is the memory consumer here (measured at 1.58 GB in 2.5
+            # minutes, which took free+inactive to 3.63 GB and held off another
+            # build), so it is gated on host memory and limited to one host-wide,
+            # the same way cmd_catchup gates its tail. The journal write below is
+            # deliberately OUTSIDE both gates: crash-recovery state is why this
+            # hook exists, so it must survive a refusal.
+            with run.phase("gate"):
+                verdict, numbers = _host_memory_verdict()
+            gate_fields["gate_verdict"], gate_fields["gate_numbers"] = verdict, numbers
+            if verdict == "refuse":
+                # The origin travels on the REFUSE line, and only there: a deferred user needs
+                # to know WHERE to change the number, and a pass has nothing to change. It is
+                # the NOTE when there is one, because a REJECTED setting returns source
+                # "default", so printing the source alone would tell the reader the least at
+                # exactly the moment they need the most.
+                _floor, _source, _note = _resolve_build_min_free_gb()
+                print(f"[precompact] rebuild skipped: memory gate REFUSE ({numbers}; "
+                      f"{_note or f'floor from {_source}'})",
+                      file=sys.stderr)
+                from synapt.recall.build_deferrals import record_deferral
+                record_deferral(project_data_dir(project), "precompact", numbers)
+            else:
+                if verdict == "cannot_measure":
+                    print(f"[precompact] memory gate could not measure ({numbers}); "
+                          "rebuilding, because an unreadable instrument is not a "
+                          "memory verdict", file=sys.stderr)
+                with run.phase("lock"):
+                    host_fd = _acquire_build_lock(
+                        _host_synapt_dir(), timeout=0, name=_HOST_BUILD_LOCK
+                    )
+                if host_fd is None:
+                    print(f"[precompact] rebuild skipped: {_HOST_BUILD_LOCK} is held "
+                          f"({_build_lock_busy_message(_host_synapt_dir(), name=_HOST_BUILD_LOCK)})",
+                          file=sys.stderr)
+                else:
+                    try:
+                        with run.phase("build"):
+                            final_index = _archive_and_build(
+                                project, use_embeddings=False, incremental=True,
+                                copy_budget=(budget := CopyBudget()),
+                            )
+                            if final_index:
+                                stats = final_index.stats()
+                                print(f"synapt: rebuilt index ({stats['chunk_count']} chunks)",
+                                      file=sys.stderr)
+                            _say_what_waits(budget)
+                            _sync_after_rebuild(project)
+                    finally:
+                        _release_build_lock(host_fd)
+            # Write an interim journal entry so mid-session state is captured
+            # even when SessionEnd never fires (crash, kill, etc.).
+            with run.phase("journal"):
+                _precompact_journal_write(project)
+        else:
+            # Nothing to rebuild is an answer, and it is said: a line and a row, never a silent exit.
+            print(f"[precompact] no transcripts for {project}; nothing rebuilt", file=sys.stderr)
+            try:
+                run = HookRun("precompact", "hook", log_path=project_data_dir(project) / "hook-runs.jsonl")
+                _previous_unfinished = run.begin()
+                gate_fields["skipped"] = "no_transcripts"
+            except Exception as exc:  # a store that refuses here is said, and the hook still ends well
+                run = None
+                print(f"[precompact] no run row written: {exc}", file=sys.stderr)
+
+        # Heartbeat to keep presence alive
+        try:
+            from synapt.recall.channel import channel_heartbeat
+            channel_heartbeat()
+        except Exception:
+            pass  # Channel is non-critical
+    except BaseException as exc:
+        if run is not None:
+            run.fail(exc, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
+        raise
+    if run is not None:
+        run.finish(output_bytes=0, extra=_precompact_record_fields(gate_fields, _previous_unfinished))
 
 
 def _precompact_record_fields(gate_fields: dict, previous_unfinished: "str | None") -> dict:
@@ -5849,17 +6263,26 @@ def cmd_setup(args: argparse.Namespace) -> None:
             except (OSError, sqlite3.Error) as e:
                 print(f"  Could not create an empty index at {index_dir} ({e}); "
                       f"run 'synapt recall build' once there are transcripts.")
+        if not args.no_embeddings and not _provider_at_work():
+            print(f"  {WORDS_ONLY_SETUP_LINE}")
     else:
         use_emb = not args.no_embeddings
-        if use_emb and not _store_has_embeddings(project):
+        if use_emb and not _provider_at_work():
+            print(f"  {WORDS_ONLY_SETUP_LINE}")
+        elif use_emb and not _store_has_embeddings(project):
             print(f"  {_no_embeddings_line()}")
         elif use_emb:
             print("  Computing embeddings ...")
 
+        data_dir = project_data_dir(project)
+        if (data_dir / BUILD_RUNNING_FILENAME).exists() and not _build_lock_held(data_dir):
+            print("  The last build here did not finish; this one builds on what it left.")
         phases: list[str] = []
+        # Incremental, so a second init reads only what changed and keeps what the last build saved.
         final_index = _archive_and_build(
             project,
             use_embeddings=use_emb,
+            incremental=True,
             progress=phases.append,
         )
 
@@ -6685,7 +7108,8 @@ def cmd_catchup(args: argparse.Namespace) -> None:
                 for result in catchup_oversize_transcripts(project, project_index_dir(project)):
                     print(f"[catchup] oversize: {format_query_freshness(result)}", file=sys.stderr)
             except Exception as exc:
-                print(f"[catchup] oversize catchup step failed: {type(exc).__name__}: {exc}",
+                # Its kind with SQLite's words or one of ours only: an error's text can quote a stored text.
+                print(f"[catchup] oversize catchup step failed: {error_reason(exc, ': ')}",
                       file=sys.stderr)
             subprocess.run(
                 [sys.executable, "-m", "synapt.recall.cli", "enrich", "--max-entries", "1"],
@@ -6821,8 +7245,8 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     search_parser.add_argument("--max-chunks", type=int, default=5, help="Max chunks to return")
     search_parser.add_argument("--max-tokens", type=int, default=None, help="Token budget (default: from config, or 500)")
     search_parser.add_argument("--max-sessions", type=int, default=None, help="Progressive: only search N recent sessions")
-    search_parser.add_argument("--after", default=None, help="Only results after this date (ISO 8601, e.g. 2026-02-28)")
-    search_parser.add_argument("--before", default=None, help="Only results before this date (ISO 8601, e.g. 2026-03-01)")
+    search_parser.add_argument("--after", default=None, help="From this day on, the day itself included (2026-12-26 or 2026-12-26T14:00:00Z). Days are UTC.")
+    search_parser.add_argument("--before", default=None, help="Up to this day, the day itself not included (2026-12-26 or 2026-12-26T14:00:00Z). Days are UTC.")
     search_parser.add_argument("--profile", action="store_true", help="Show per-phase timing breakdown")
     search_parser.add_argument(
         "--no-detect-contradictions", action="store_true",
@@ -6899,22 +7323,36 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
 
     hidden_parser = subparsers.add_parser(
         "hidden",
-        help="List saved facts an earlier build hid although their words differ",
+        help="List saved facts an earlier build hid although their words differ, and facts put down by someone "
+             "not recorded",
         description="List the saved facts an earlier build hid because another fact looked like them, although "
-                    "their words differ. Each is shown with its id and the fact that hid it. Nothing is changed "
-                    "unless you give --restore.",
+                    "their words differ. Each is shown with its id and the fact that hid it. Then list, by id "
+                    "only, the facts a build set aside because a later fact took their id; --show prints the "
+                    "words of one. A last part lists superseded or contradicted facts with no record that the "
+                    "tool put them down; consolidate will not write these back by itself. Nothing is changed "
+                    "unless you give --restore or --drop.",
     )
-    hidden_parser.add_argument(
+    hidden_what = hidden_parser.add_mutually_exclusive_group()
+    hidden_what.add_argument(
+        "--show", metavar="ID", default=None,
+        help="Print the words, dates and status of the one set-aside fact with this full id; nothing changes",
+    )
+    hidden_what.add_argument(
         "--restore", metavar="ID", default=None,
-        help="Bring back the one listed fact with this id; nothing else changes",
+        help="Bring back the one listed fact with this id, from any part; nothing else changes",
+    )
+    hidden_what.add_argument(
+        "--drop", metavar="ID", default=None,
+        help="Remove the last saved copy of the one set-aside fact with this full id; nothing else changes. The "
+             "session transcript it came from may still hold its words",
     )
 
     # Sessions
     sessions_parser = subparsers.add_parser("sessions", help="List recent sessions with summaries")
     sessions_parser.add_argument("--index", default=None, help="Index directory (default: per-project)")
     sessions_parser.add_argument("--max-sessions", type=int, default=20, help="Max sessions to list (default: 20)")
-    sessions_parser.add_argument("--after", default=None, help="Only sessions after this date (ISO 8601)")
-    sessions_parser.add_argument("--before", default=None, help="Only sessions before this date (ISO 8601)")
+    sessions_parser.add_argument("--after", default=None, help="From this day on, the day itself included (2026-12-26 or 2026-12-26T14:00:00Z). Days are UTC.")
+    sessions_parser.add_argument("--before", default=None, help="Up to this day, the day itself not included (2026-12-26 or 2026-12-26T14:00:00Z). Days are UTC.")
 
     # Resume (session tail — pick up after an unclean stop)
     resume_parser = subparsers.add_parser(
@@ -6932,7 +7370,7 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
                                help="Session id the transcript gap excludes as live "
                                     "(default: $CLAUDE_CODE_SESSION_ID; with neither, none is excluded)")
 
-    # Orient (the wake card: goal, next, carried, ruled out, constraints, from the user's own record)
+    # Orient (the wake card: goal, next, carried, decided, constraints, from the user's own record)
     orient_parser = subparsers.add_parser(
         "orient", help="Get oriented: a short wake card from your own journal and feedback memories"
     )
@@ -7023,8 +7461,9 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
                                      help="Show what would be consolidated without doing it")
     consolidate_parser.add_argument("--force", action="store_true",
                                      help="Reprocess all entries, ignoring last consolidation timestamp")
-    consolidate_parser.add_argument("--min-entries", type=int, default=3,
-                                     help="Minimum enriched entries to trigger consolidation (default: 3)")
+    consolidate_parser.add_argument("--min-entries", type=int, default=MIN_NEW_ENTRIES,
+                                     help=f"Minimum new enriched entries to trigger consolidation "
+                                          f"(default: {MIN_NEW_ENTRIES})")
     consolidate_parser.add_argument("--show", action="store_true",
                                      help="Show existing knowledge nodes")
     consolidate_parser.add_argument("--adapter-path", default="",
@@ -7224,20 +7663,30 @@ def _entered_prog() -> str:
     return "synapt-recall" if entered.split(".")[0] == "synapt-recall" else "synapt recall"
 
 
-def main():
-    # Configure logging so build progress is visible on stderr.
-    # Only set up if no handlers exist yet (avoid duplicate output when
-    # called from the MCP server, which configures its own logging).
-    if not logging.getLogger("synapt").handlers:
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(message)s",
-            stream=sys.stderr,
-        )
+def _hide_no_provider_notes(record: logging.LogRecord) -> bool:
+    """A handler filter: drop the setup records that say no embedding provider was found."""
+    return not getattr(record, NO_PROVIDER_NOTE, False)
 
+
+def main():
     parser = make_parser(_entered_prog())
 
     args = parser.parse_args()
+
+    # Configure logging so build progress is visible on stderr. A search
+    # shows warnings and up: its INFO lines are setup, not the answer.
+    # Only set up if no handlers exist yet (avoid duplicate output when
+    # called from the MCP server, which configures its own logging).
+    if not logging.getLogger("synapt").handlers and not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.WARNING if args.command == "search" else logging.INFO,
+            format="%(message)s",
+            stream=sys.stderr,
+        )
+        # Search and setup say the no-provider news in one line of their own.
+        if args.command in ("search", "setup"):
+            for handler in logging.getLogger().handlers:
+                handler.addFilter(_hide_no_provider_notes)
 
     if args.command == "maintain":
         cmd_maintain(args)

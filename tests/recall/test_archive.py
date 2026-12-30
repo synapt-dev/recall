@@ -1729,13 +1729,15 @@ def test_import_with_no_mode_refuses_a_store_that_holds_data(tmp_path, monkeypat
     assert (store / "index").is_symlink() is (holds == "a linked index")
 
 
-@pytest.mark.parametrize("has", ["no store", "settings only"])
+@pytest.mark.parametrize("has", ["no store", "settings only", "a dead build's marker"])
 def test_import_with_no_mode_fills_a_store_without_data(tmp_path, has):
     dest = tmp_path / "dest"
     dest.mkdir()
     store = dest / ".synapt" / "recall"
     if has == "settings only":
         _store_with(dest, {**OURS, "build.lock": ""})
+    elif has == "a dead build's marker":
+        _store_with(dest, {"build.lock": "", "build.running": "pid 1\n"})
     summary = import_recall_archive(dest, _archive_with(tmp_path, {}))
     assert summary["mode"] == "replace" and summary["kept_store"] is None
     assert (store / "reminders.json").exists()

@@ -345,16 +345,20 @@ def _replace_file(path: Path, text: str) -> None:
 
 
 @pytest.mark.parametrize("how", ["rewritten", "replaced"])
-def test_session_refresh_stopped_before_its_first_write_keeps_what_was_there(project, monkeypatch, how):
+def test_session_refresh_with_its_time_spent_makes_one_whole_step(project, monkeypatch, how):
+    # A search's refresh makes one step even when its time is spent before it: the old rows go in the same
+    # write as that step's new ones, so no old row and no turn twice is left between two searches.
     path = _session_indexed(project)
-    old = _state(project)
     (_rewrite if how == "rewritten" else _replace_file)(path, _turns("NEWWORD", 130))
 
     with monkeypatch.context() as patched:
         patched.setattr(qf, "time", _StepClock())
-        result = _refresh(project, _session_policy(wall_seconds=1e-9))
+        result = _refresh(project, _session_policy(wall_seconds=1e-9, step_bytes=20_000))
     assert (result.state, result.reason) == (QueryFreshnessState.PARTIAL, "wall_cap")
-    assert _state(project) == old
+    assert 0 < result.indexed_now_bytes <= 20_000
+    one = _state(project)
+    assert one["OLDWORD"] == 0 and 0 < one["NEWWORD"] < 130
+    assert one["turns"] == list(range(len(one["turns"])))
 
     assert _refresh(project).state is QueryFreshnessState.REFRESHED
     new = _state(project)

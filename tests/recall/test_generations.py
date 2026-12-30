@@ -97,81 +97,221 @@ def test_rebuild_and_publish_writes_a_real_readable_generation(tmp_path):
     assert {c.id for c in loaded} == {"s1:t0", "s1:t1"}
 
 
-def test_rebuild_and_publish_two_concurrent_writers_exactly_one_wins_first_try(tmp_path):
-    """The two-writer proof (Layne-ratified design):
-    two independent rebuilds race to publish against the same starting
-    parent. Exactly one must win on its first attempt (the CAS is a real
-    mutual-exclusion point, not a race two callers can both win); the
-    loser must detect the failure, rebuild against the new parent, and
-    land on top -- never silently overwrite or get discarded. And a
-    reader polling CURRENT throughout the whole race must never observe
-    a generation directory that is missing or unreadable: CURRENT only
-    ever names a generation that was fully written before it became
-    visible.
-    """
-    import threading
+def _wait_for(condition, what: str) -> None:
+    """Poll *condition* until it holds. The deadline only stops a hang; no row needs it to pass."""
     import time as time_module
 
-    chunks_a = [_chunk("writer-a", i, "from A") for i in range(50)]
-    chunks_b = [_chunk("writer-b", i, "from B") for i in range(50)]
+    deadline = time_module.monotonic() + 30.0
+    while not condition():
+        assert time_module.monotonic() < deadline, f"never happened: {what}"
+        time_module.sleep(0.001)
 
-    results: dict[str, dict] = {"a": {}, "b": {}}
-    reader_observations: list[str] = []
+
+def _write_generation(index_dir: Path, chunks: list[TranscriptChunk]) -> str:
+    from synapt.recall.generations import new_generation_name
+    from synapt.recall.sharding import shard_name_for_index
+
+    name = new_generation_name()
+    db = RecallDB(generation_dir(index_dir, name) / shard_name_for_index(1))
+    try:
+        db.save_chunks(chunks)
+    finally:
+        db.close()
+    return name
+
+
+def test_publish_generation_lets_exactly_one_of_two_children_of_one_parent_win(tmp_path):
+    """The CAS alone: two folders built on the same parent publish at one moment (a barrier).
+    Exactly one answer is True, CURRENT names it, and the loser's folder is left standing:
+    publish_generation never removes what it refuses, that is its caller's job.
+    """
+    import threading
+
+    parent = rebuild_and_publish(tmp_path, [_chunk("parent", i, "from the parent") for i in range(5)])
+    children = {key: _write_generation(tmp_path, [_chunk(key, i, f"from {key}") for i in range(5)])
+                for key in ("a", "b")}
+
+    answers: dict[str, bool] = {}
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def _publish(key: str) -> None:
+        try:
+            barrier.wait()
+            answers[key] = publish_generation(tmp_path, children[key], expected_parent=parent)
+        except BaseException as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_publish, args=(key,)) for key in children]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30.0)
+
+    assert errors == []
+    assert sorted(answers.values()) == [False, True], f"both children of one parent were told: {answers}"
+    winner = next(key for key, won in answers.items() if won)
+    loser = next(key for key, won in answers.items() if not won)
+    assert read_current_generation(tmp_path) == children[winner]
+    loser_dir = generation_dir(tmp_path, children[loser])
+    assert loser_dir.is_dir(), "a refused publish removed the loser's folder"
+    assert {c.id for c in _read_generation_chunks(loser_dir)} == {f"{loser}:t{i}" for i in range(5)}
+
+
+def test_two_writers_inside_the_build_lock_build_one_on_the_other(tmp_path, monkeypatch):
+    """Two rebuilds, each inside build.lock the way every road to rebuild_and_publish takes it
+    (cli._archive_and_build, the background worker). The first to hold the lock keeps it until the
+    second is seen waiting for it (or, if the lock does not hold, until the second is building), so
+    the two overlap every run. The second must build on the first's generation and win first try;
+    a reader polling CURRENT throughout never meets a missing or unreadable folder; the content at
+    the end is the second's.
+    """
+    import threading
+
+    from synapt.recall import generations
+    from synapt.recall.cli import _acquire_build_lock, _release_build_lock, build_lock_has_waiter
+
+    index_dir = tmp_path / "data" / "index"
+    data_dir = index_dir.parent
+    start = rebuild_and_publish(index_dir, [_chunk("start", i, "from the start") for i in range(20)])
+
+    real_new_name = generations.new_generation_name
+    real_publish = generations.publish_generation
+    building: set[str] = set()
+    publishes: list[tuple[str, str | None, str, bool]] = []
+
+    def _new_name() -> str:
+        building.add(threading.current_thread().name)
+        return real_new_name()
+
+    def _publish(index_dir, new_name, *, expected_parent, **kwargs):
+        me = threading.current_thread().name
+        if not publishes:
+            _wait_for(lambda: build_lock_has_waiter(data_dir) or bool(building - {me}),
+                      "the other writer waiting for build.lock or building")
+        won = real_publish(index_dir, new_name, expected_parent=expected_parent, **kwargs)
+        publishes.append((me, expected_parent, new_name, won))
+        return won
+
+    monkeypatch.setattr(generations, "new_generation_name", _new_name)
+    monkeypatch.setattr(generations, "publish_generation", _publish)
+
+    chunks = {key: [_chunk(f"writer-{key}", i, f"from {key}") for i in range(50)] for key in ("a", "b")}
+    errors: list[BaseException] = []
+    seen: list[str] = []
+    good_reads: list[str] = []
     stop_reading = threading.Event()
 
-    def _reader():
+    def _reader() -> None:
         while not stop_reading.is_set():
-            name = read_current_generation(tmp_path)
-            if name is not None:
-                gen_path = generation_dir(tmp_path, name)
-                if not gen_path.is_dir():
-                    reader_observations.append(f"MISSING:{name}")
-                    continue
-                try:
+            published_before = sum(won for *_, won in publishes)
+            seen_before = len(seen)
+            name = None
+            try:
+                # CURRENT is read inside the try too: a raise here would end the thread and leave the row green.
+                name = read_current_generation(index_dir)
+                gen_path = generation_dir(index_dir, name)
+                if gen_path.is_dir():
                     _read_generation_chunks(gen_path)
-                except Exception as exc:  # pragma: no cover - failure path
-                    reader_observations.append(f"UNREADABLE:{name}:{exc}")
-            time_module.sleep(0.001)
+                    good_reads.append(name)
+                else:
+                    seen.append(f"MISSING:{name}")
+            except Exception as exc:  # pragma: no cover - failure path
+                seen.append(f"UNREADABLE:{name}:{exc!r}")
+            if len(seen) > seen_before and sum(won for *_, won in publishes) - published_before >= 2:
+                # Two publishes since CURRENT was read: gc keeps one parent, so the folder may be gone or half gone.
+                seen.pop()
 
-    def _writer(key: str, chunks: list[TranscriptChunk]):
-        started = time_module.monotonic()
-        results[key]["name"] = rebuild_and_publish(tmp_path, chunks)
-        results[key]["elapsed"] = time_module.monotonic() - started
+    def _writer(key: str) -> None:
+        try:
+            fd = _acquire_build_lock(data_dir, timeout=30.0)
+            assert fd is not None, "build.lock was not taken in 30 s"
+            try:
+                rebuild_and_publish(index_dir, chunks[key])
+            finally:
+                _release_build_lock(fd)
+        except BaseException as exc:  # pragma: no cover - failure path
+            errors.append(exc)
 
-    reader_thread = threading.Thread(target=_reader)
-    reader_thread.start()
-    thread_a = threading.Thread(target=_writer, args=("a", chunks_a))
-    thread_b = threading.Thread(target=_writer, args=("b", chunks_b))
-    thread_a.start()
-    thread_b.start()
-    thread_a.join(timeout=30.0)
-    thread_b.join(timeout=30.0)
+    reader = threading.Thread(target=_reader)
+    reader.start()
+    writers = [threading.Thread(target=_writer, args=(key,), name=key) for key in chunks]
+    for thread in writers:
+        thread.start()
+    for thread in writers:
+        thread.join(timeout=60.0)
     stop_reading.set()
-    reader_thread.join(timeout=5.0)
+    reader.join(timeout=10.0)
 
-    assert "name" in results["a"] and "name" in results["b"], (
-        "both writers must finish (one on the first attempt, the other "
-        "after a bounded retry) -- neither should hang or raise"
-    )
+    assert errors == [], f"a writer failed: {errors!r}"
+    assert len(publishes) == 2, f"a writer lost the CAS and retried: {publishes}"
+    (first, first_parent, first_name, first_won), (second, second_parent, second_name, second_won) = publishes
+    assert first != second and first_won and second_won
+    assert first_parent == start
+    assert second_parent == first_name, "the second writer did not build on the first one's generation"
+    assert seen == [], f"the reader met a half-published generation {len(seen)} times: {seen[:3]}"
+    assert good_reads and not reader.is_alive(), "the reader never read a generation, or never stopped"
+    assert read_current_generation(index_dir) == second_name
+    final = {c.id for c in _read_generation_chunks(generation_dir(index_dir, second_name))}
+    assert final == {c.id for c in chunks[second]}
+    assert {c.id for c in _read_generation_chunks(generation_dir(index_dir, first_name))} == {c.id for c in chunks[first]}
+    # On Windows a folder somebody holds open is not removed, so the start one may be left behind.
+    assert {first_name, second_name} <= {p.name for p in generations_root(index_dir).iterdir()} <= {start, first_name, second_name}
 
-    bad = [o for o in reader_observations if o.startswith(("MISSING", "UNREADABLE"))]
-    assert bad == [], f"reader observed a half-published generation: {bad}"
 
-    # The FINAL current generation must be one of the two writers' own --
-    # never a third, corrupted state -- and must be genuinely readable
-    # with exactly that writer's chunks.
-    final_name = read_current_generation(tmp_path)
-    assert final_name in (results["a"]["name"], results["b"]["name"])
-    final_gen = generation_dir(tmp_path, final_name)
-    loaded_ids = {c.id for c in _read_generation_chunks(final_gen)}
-    expected_ids = (
-        {c.id for c in chunks_a} if final_name == results["a"]["name"]
-        else {c.id for c in chunks_b}
-    )
-    assert loaded_ids == expected_ids, (
-        "the published generation's content must match the writer that "
-        "actually won -- never a mix, never the loser's stale content"
-    )
+@pytest.mark.parametrize("road", ["archive_and_build", "background_worker", "server_build_job"])
+def test_build_lock_is_held_when_rebuild_and_publish_is_reached(tmp_path, monkeypatch, road):
+    """Each real road into a sharded save, with rebuild_and_publish wrapped by a probe that tries to
+    take build.lock without waiting. The probe must be refused: the caller already holds it. Only
+    the transcript folder lookup is replaced (it would read the real ~/.claude), and the worker's
+    host lock folder; the probe then calls the real rebuild_and_publish.
+    """
+    from conftest import assistant_entry, user_text_entry, write_jsonl
+    from synapt.recall import cli, generations
+    from synapt.recall.core import project_data_dir, project_index_dir
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    source = tmp_path / "source"
+    source.mkdir()
+    index_dir = project_index_dir(project)
+    assert index_dir.resolve().is_relative_to(tmp_path.resolve()), f"the store is outside the test: {index_dir}"
+    index_dir.mkdir(parents=True)
+    RecallDB(index_dir / "index.db").close()
+    entries = []
+    for i in range(4):
+        entries.append(user_text_entry(f"owl question {i}", uuid=f"u{i}", ts=f"2026-03-01T10:{i:02d}:00Z"))
+        entries.append(assistant_entry(text=f"owl answer {i}", uuid=f"a{i}", ts=f"2026-03-01T10:{i:02d}:30Z"))
+    write_jsonl(source / "session.jsonl", entries)
+    monkeypatch.setattr(cli, "project_transcript_dirs", lambda *args, **kwargs: [source])
+    monkeypatch.setattr(cli, "_host_synapt_dir", lambda: tmp_path / "host")
+
+    real = generations.rebuild_and_publish
+    probes: list[tuple[Path, bool]] = []
+
+    def _probe(probe_dir, chunks, **kwargs):
+        fd = cli._acquire_build_lock(Path(probe_dir).parent, timeout=0.0)
+        if fd is not None:
+            cli._release_build_lock(fd)
+        probes.append((Path(probe_dir), fd is None))
+        return real(probe_dir, chunks, **kwargs)
+
+    monkeypatch.setattr(generations, "rebuild_and_publish", _probe)
+
+    if road == "archive_and_build":
+        cli._archive_and_build(project, source_dirs=[source], use_embeddings=False)
+    elif road == "background_worker":
+        # The worker's own body, run here rather than in a spawned process so the probe sees it.
+        monkeypatch.setattr("sys.argv", ["-c", str(project), str(project)])
+        exec(compile(cli._BACKGROUND_COLD_REFRESH_SCRIPT, "<background worker>", "exec"), {"__name__": "__worker__"})
+    else:
+        from synapt.recall import server
+
+        server._run_build_job(project, {"build_id": "build_000000000001"}, incremental=False)
+
+    assert probes, f"{road} never reached rebuild_and_publish"
+    assert all(Path(d).parent == project_data_dir(project) for d, _ in probes)
+    assert [held for _, held in probes] == [True] * len(probes), f"{road} reached rebuild_and_publish without build.lock"
 
 
 def test_old_layout_reader_finds_rebuilt_content_via_the_flat_mirror(tmp_path):

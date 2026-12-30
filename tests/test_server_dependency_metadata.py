@@ -26,16 +26,22 @@ _FORMER_ALL = {
     "openai-agents>=0.10.0",
     "google-adk>=1.0.0",
     "langchain-core>=0.2",
-    "crewai>=1.4.0",
+    "crewai>=1.15.4",
     "huggingface_hub>=0.20",
     "onnxruntime>=1.16",
     "optimum[onnxruntime]>=1.16",
     "transformers>=4.30",
     "peft>=0.7",
     "synapt-extract>=0.6.0",
-    "tree-sitter>=0.23",
-    # Upper bound added later: 2.0.0 dropped get_parser, which the code index imports.
-    "tree-sitter-language-pack>=0.7,<2",
+    # The code index once used tree-sitter-language-pack, which from 1.0.0 fetched its
+    # parsers from GitHub at first use; these five packages carry the parsers in their wheels.
+    # tree-sitter 0.25.1 is the oldest that loads the language version these grammars use.
+    "tree-sitter>=0.25.1,<0.28",
+    "tree-sitter-python>=0.25.0,<0.26",
+    "tree-sitter-javascript>=0.25.0,<0.26",
+    "tree-sitter-typescript>=0.23.2,<0.24",
+    "tree-sitter-rust>=0.24.2,<0.25",
+    "tree-sitter-go>=0.25.0,<0.26",
 }
 
 
@@ -49,8 +55,8 @@ def _assert_former_all(full: set[str]) -> None:
 
 
 def test_server_closure_stays_installable_without_model_or_provider_stacks() -> None:
-    assert _BASE == ["mcp[cli]==1.28.1"]
-    assert _EXTRAS["server"] == ["mcp[cli]==1.28.1"]
+    assert _BASE == ["mcp[cli]>=1.21.1,<2"]
+    assert _EXTRAS["server"] == ["mcp[cli]>=1.21.1,<2"]
     assert _EXTRAS["source-render"] == ["tiktoken>=0.12,<1"]
     assert set(_EXTRAS["full-runtime"]) == {
         "sentence-transformers>=2.0",

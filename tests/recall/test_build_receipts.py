@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -278,7 +279,80 @@ def test_failure_is_a_terminal_durable_receipt(monkeypatch, tmp_path):
     build_id = _build_id(server.recall_build())
     failed = _wait_status(server, build_id, "failed")
     assert failed["phase"] == "failed"
-    assert failed["error"] == "RuntimeError: fixture boom"
+    assert failed["error"] == f"RuntimeError: {server.BUILD_HINT}"
+
+
+# A made-up text where a library's or a stored text would be. Rows say whether it is there, never print a reply
+# that holds it.
+FOREIGN = "QZFOREIGN made-up text"
+
+
+def _decode_error_in_the_middle() -> sqlite3.OperationalError:
+    """The real decode error SQLite raises on a stored text that is not UTF-8, quoted in the middle of a wrapper's."""
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE chunks (session_id TEXT)")
+        conn.execute("INSERT INTO chunks VALUES (CAST(? AS TEXT))", (f"{FOREIGN} then a bad byte ".encode() + b"\xff",))
+        conn.execute("SELECT session_id FROM chunks").fetchall()
+    except sqlite3.OperationalError as exc:
+        return sqlite3.OperationalError(f"while reading a made-up shard: {exc}")
+    finally:
+        conn.close()
+    raise AssertionError("SQLite read a text that is not UTF-8")
+
+
+def _missing_module() -> ModuleNotFoundError:
+    try:
+        import qz_made_up_module  # noqa: F401
+    except ModuleNotFoundError as exc:
+        return exc
+    raise AssertionError("a made-up module was found")
+
+
+@pytest.mark.parametrize("error, said", [
+    (RuntimeError(FOREIGN), "RuntimeError: {hint}"),
+    (_decode_error_in_the_middle(),
+     "OperationalError: while reading a made-up shard: Could not decode to UTF-8 column 'session_id'"),
+    (_missing_module(), "ModuleNotFoundError: No module named 'qz_made_up_module'"),
+])
+def test_a_failed_build_writes_and_reads_out_its_errors_kind_and_words_of_ours_or_sqlites(
+        monkeypatch, tmp_path, error, said):
+    """The receipt stays on disk and recall_build_status reads it out to any later session, so it holds no text the
+    error quoted: a stored text SQLite quotes, also in the middle of a wrapper's text, or a proxy address."""
+    from synapt.recall import cli, server
+
+    def failed_build(project, *, use_embeddings, incremental, progress):
+        progress("indexing")
+        raise error
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_archive_and_build", failed_build)
+    monkeypatch.setattr(server, "_invalidate_cache", lambda: None)
+
+    build_id = _build_id(server.recall_build())
+    failed = _wait_status(server, build_id, "failed")
+    status = server.recall_build_status(build_id)
+    on_disk = server._build_receipt_path(tmp_path.resolve(), build_id).read_text(encoding="utf-8")
+    leaked = FOREIGN in status or FOREIGN in on_disk  # a bool, so a red row does not print the text
+    assert not leaked, "the error's text is in the receipt"
+    assert failed["error"] == said.format(hint=server.BUILD_HINT), failed["error"]
+
+
+def test_a_build_stopped_for_memory_keeps_recalls_own_words_on_the_receipt(monkeypatch, tmp_path):
+    from synapt.recall import cli, server
+
+    def stopped_build(project, *, use_embeddings, incremental, progress):
+        progress("stopped_before_save")
+        return None
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_archive_and_build", stopped_build)
+    monkeypatch.setattr(server, "_invalidate_cache", lambda: None)
+
+    build_id = _build_id(server.recall_build())
+    failed = _wait_status(server, build_id, "failed")
+    assert "ran short of memory" in failed["error"], failed["error"]
+    assert cli.BUILD_NOT_FINISHED["stopped_before_save"] in failed["error"], failed["error"]
 
 
 def test_worker_start_failure_rewrites_prewritten_receipt_as_failed(monkeypatch, tmp_path):
@@ -295,7 +369,7 @@ def test_worker_start_failure_rewrites_prewritten_receipt_as_failed(monkeypatch,
     receipt = json.loads(server.recall_build_status(build_id))
     assert response.startswith("Build not started:")
     assert receipt["state"] == "failed"
-    assert receipt["error"] == "worker did not start: RuntimeError: thread fixture"
+    assert receipt["error"] == f"worker did not start: RuntimeError: {server.BUILD_HINT}"
 
 
 def test_lock_timeout_is_failed_not_reported_as_empty(monkeypatch, tmp_path):

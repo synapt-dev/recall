@@ -630,7 +630,7 @@ class TestRecallSearchLiveIntegration(unittest.TestCase):
                 patch("synapt.recall.server._get_index", return_value=mock_index),
                 patch("synapt.recall.live.latest_transcript_path", return_value=str(transcript)),
             ):
-                result = recall_search("swift adapter", after="2026-04-01")
+                result = recall_search("swift adapter", after="2026-02-01")
 
         self.assertIn("Current session context:", result,
                        "Live results should still appear with after= only")
@@ -866,7 +866,7 @@ class TestLiveEdgeCases(unittest.TestCase):
         self.assertEqual(chunks, [])
 
     def test_search_live_transcript_warns_on_unexpected_error(self):
-        """search_live_transcript logs a WARNING and returns '' when _get_live_chunks
+        """search_live_transcript logs a WARNING and returns '' when the scan of the end
         raises an unexpected exception (the outer except Exception guard)."""
         with tempfile.TemporaryDirectory() as d:
             transcript = Path(d) / "session.jsonl"
@@ -876,7 +876,7 @@ class TestLiveEdgeCases(unittest.TestCase):
 
             with (
                 patch("synapt.recall.live.latest_transcript_path", return_value=str(transcript)),
-                patch("synapt.recall.live._get_live_chunks",
+                patch("synapt.recall.live._scan_tail",
                       side_effect=RuntimeError("unexpected internal error")),
             ):
                 import logging

@@ -45,6 +45,7 @@ from typing import Any
 
 import synapt.recall as _synapt_pkg
 from synapt.recall.config import load_config
+from synapt.recall.date_bound import DateBoundError, read_bounds, with_zone
 from synapt.recall.usage import (
     UsageEvent,
     current_session_ref,
@@ -62,9 +63,22 @@ from synapt.recall.core import (
     format_size,
     project_data_dir,
     project_index_dir,
+    SAVED_FACTS_UNREADABLE,
+    saved_facts_note,
     working_folder,
 )
-from synapt._models._utils import STORE_HINT, KindOnlyError, error_kind_line, sqlite_error_text
+from synapt._models._utils import (
+    STORE_HINT,
+    KindOnlyError,
+    ShownError,
+    ShownRuntimeError,
+    ShownValueError,
+    error_kind_line,
+    error_reason,
+    kind_and_line,
+    setting_number,
+    sqlite_error_text,
+)
 from synapt.recall.embeddings import EmbeddingUnavailable, get_embedding_provider
 from synapt.recall.hybrid import classify_query_intent, intent_search_params
 from synapt.recall.session_start import _pid_alive
@@ -105,7 +119,7 @@ _source_counter_failed_at: float | None = None
 _source_counter_failed_reason = ""
 
 
-class SourceCounterUnavailable(RuntimeError):
+class SourceCounterUnavailable(ShownRuntimeError):
     """The source token counter cannot be had now; the message is the line a search shows instead of the source part."""
 
 
@@ -298,9 +312,9 @@ def _reload_min_age_seconds() -> float:
     raw = os.environ.get("RECALL_RELOAD_MIN_AGE_S", "").strip()
     if not raw:
         return RELOAD_MIN_AGE_S
-    value = float(raw)
+    value = setting_number(raw)
     if not value >= 0 or value == float("inf"):
-        raise ValueError(f"RECALL_RELOAD_MIN_AGE_S must be a finite number >= 0, got {raw!r}")
+        raise ShownValueError(f"RECALL_RELOAD_MIN_AGE_S must be a finite number >= 0, got {raw!r}")
     return value
 _cached_loaded_at: float | None = None
 _reload_requested: bool = False
@@ -617,7 +631,7 @@ def _sqlite_store_unavailable(index_dir: Path, e: sqlite3.Error, text: str) -> "
     return RecallStoreUnavailable(f"recall store {index_dir} could not be read ({text})")
 
 
-class RecallStoreUnavailable(RuntimeError):
+class RecallStoreUnavailable(ShownRuntimeError):
     """The store at the named path is locked or damaged; the server stays up and the next call loads again."""
 
     # Whether the error it was made from may be chained to it: not where that error's text was left out.
@@ -673,9 +687,9 @@ def _idle_release_seconds() -> float:
     raw = os.environ.get("RECALL_IDLE_RELEASE_S", "").strip()
     if not raw:
         return DEFAULT_IDLE_RELEASE_S
-    value = float(raw)
+    value = setting_number(raw)
     if not value > 0 or value == float("inf"):
-        raise ValueError(f"RECALL_IDLE_RELEASE_S must be a positive finite number, got {raw!r}")
+        raise ShownValueError(f"RECALL_IDLE_RELEASE_S must be a positive finite number, got {raw!r}")
     return value
 
 
@@ -749,9 +763,9 @@ def _quick_late_keep_seconds() -> float:
     raw = os.environ.get("RECALL_QUICK_LATE_KEEP_S", "").strip()
     if not raw:
         return DEFAULT_QUICK_LATE_KEEP_S
-    value = float(raw)
+    value = setting_number(raw)
     if not value >= 0 or value == float("inf"):
-        raise ValueError(f"RECALL_QUICK_LATE_KEEP_S must be a non-negative finite number, got {raw!r}")
+        raise ShownValueError(f"RECALL_QUICK_LATE_KEEP_S must be a non-negative finite number, got {raw!r}")
     return value
 
 
@@ -770,9 +784,9 @@ def _quick_budget_seconds() -> float:
     raw = os.environ.get("RECALL_QUICK_BUDGET_S", "").strip()
     if not raw:
         return DEFAULT_QUICK_BUDGET_S
-    value = float(raw)
+    value = setting_number(raw)
     if not value > 0 or value == float("inf"):
-        raise ValueError(f"RECALL_QUICK_BUDGET_S must be a positive finite number, got {raw!r}")
+        raise ShownValueError(f"RECALL_QUICK_BUDGET_S must be a positive finite number, got {raw!r}")
     return value
 
 
@@ -1020,6 +1034,7 @@ class _FreshnessLine(str):
 
     result: object
     started: float
+    unfinished: str = ""
 
 
 def _query_freshness_line(index_dir: Path) -> str:
@@ -1049,7 +1064,7 @@ def _query_freshness_line(index_dir: Path) -> str:
         except Exception as exc:
             result = QueryFreshnessResult(
                 state=QueryFreshnessState.ERROR,
-                reason=f"{type(exc).__name__}:{exc}",
+                reason=error_reason(exc),
             )
         ours = _only_our_write(before, probe)
         if result.index_changed:
@@ -1062,6 +1077,9 @@ def _query_freshness_line(index_dir: Path) -> str:
     line = _FreshnessLine(format_query_freshness(result))
     line.result = result
     line.started = started
+    from synapt.recall.cli import unfinished_build_line
+
+    line.unfinished = unfinished_build_line(index_dir)
     return line
 
 
@@ -1123,6 +1141,10 @@ def _take_tail(index_dir: Path, token) -> None:  # noqa: ANN001
 
 
 def _with_query_freshness(result: str, freshness_line: str) -> str:
+    # A build that did not finish is said above the freshness line, on hits and misses alike.
+    unfinished = getattr(freshness_line, "unfinished", "")
+    if unfinished:
+        result = f"{result}\n\n{unfinished}"
     if isinstance(freshness_line, _FreshnessLine):
         from synapt.recall.query_freshness import format_query_freshness
 
@@ -1312,11 +1334,13 @@ def recall_search(
         max_chunks: Maximum number of result chunks to return.
         max_tokens: Approximate token budget for the response.
         max_sessions: If set, only search the N most recent sessions.
-        after: Only include results from after this date (ISO 8601, e.g. "2026-02-28"). Chunks are bounded by their own
-            time; saved knowledge by its validity window and by the dates of the sessions it came from (a node whose newest
+        after: A day (2026-12-26) or a time (2026-12-26T14:00:00Z, or with an offset such as -06:00).
+            after: from this day on, the day itself included.
+            Anything else is refused and nothing is searched. Chunks are bounded by their own time; saved
+            knowledge by its validity window and by the dates of the sessions it came from (a node whose newest
             session is before this date is left out). A node with no date information is kept.
-        before: Only include results from before this date (ISO 8601, e.g. "2026-03-01"). Same reading: a node whose
-            oldest session is at or after this date is left out.
+        before: up to this day, the day itself not included. Days are UTC. Read as after is. A node whose oldest session
+            is at or after this date is left out.
         half_life: Days for recency decay to reach ~50%. 0 disables decay.
                    Default 60: a session from 2 months ago scores ~50% of today's,
                    making work from past quarters still discoverable.
@@ -1345,6 +1369,10 @@ def recall_search(
                                detection, so the search queues no pending
                                contradictions. For background searches.
     """
+    try:
+        after, before = read_bounds(after, before)
+    except DateBoundError as exc:
+        return str(exc)
     index_dir = project_index_dir()
     freshness_line = _query_freshness_line(index_dir)
     # min_score takes precedence over threshold_ratio when explicitly set
@@ -1366,8 +1394,8 @@ def recall_search(
             SourceSearchRequest(
                 query=query,
                 limit=effective_max_chunks,
-                after=after,
-                before=before,
+                after=with_zone(after),
+                before=with_zone(before),
                 include_historical=include_historical,
             )
         )
@@ -1393,12 +1421,14 @@ def recall_search(
 
     live_budget = min(500, max_tokens // 3)
     live_result = ""
-    if live_budget > 0 and not before:
+    # The running chat counts as one session for max_sessions, the newest.
+    if live_budget > 0 and not before and (max_sessions is None or max_sessions >= 1):
         live_result = search_live_transcript(
             query,
             index=index,
             max_chunks=min(3, max_chunks),
             max_tokens=live_budget,
+            after=after,
         )
     # Reserve budget for indexed search.  Floor is min(500, max_tokens) so
     # indexed search always gets a meaningful allocation without exceeding the
@@ -1494,7 +1524,10 @@ def recall_search(
         # Surface diagnostics explaining why search returned nothing
         diag = index._last_diagnostics
         if diag:
-            msg = diag.format_message()
+            # A date bound or min_confidence narrows the facts the search looked at; it gets no list and no count.
+            narrowed = bool(after or before) or bool(min_confidence and min_confidence > 0)
+            facts_note = "" if narrowed else _miss_facts_note(index, diag)
+            msg = diag.format_message(facts_note=facts_note) if facts_note else diag.format_message()
             if index._embedding_status == "unavailable":
                 msg += (
                     f"\n[Note: Embeddings unavailable — semantic search disabled. "
@@ -1526,7 +1559,8 @@ def recall_quick(query: str, detect_contradictions: bool = True, fresh: bool = F
     surface. If you find something relevant, follow up with recall_search
     or recall_context for full detail.
 
-    Cost: ~500 tokens, <100ms. Cheaper than guessing wrong.
+    Cost: ~500 tokens, <100ms. Cheaper than guessing wrong. A miss on a
+    store with saved facts may list them (up to 4000 characters more).
     Use BEFORE making assumptions about past work, decisions, or conventions.
 
     Args:
@@ -1678,20 +1712,32 @@ def _recall_quick_impl(
             chunks = f"{diag.total_chunks} indexed chunk"
             if diag.total_chunks != 1:
                 chunks += "s"
+            # The hook's fast path (semantic_fallback off) never lists facts: it runs in a 500 ms budget.
+            facts_note = _miss_facts_note(index, diag) if semantic_fallback else ""
+            # Facts that cannot be read leave today's answer, with a line that says so.
+            unreadable = f"\n{facts_note}" if facts_note == SAVED_FACTS_UNREADABLE else ""
+            if facts_note and not unreadable:
+                coverage = f"searched {sessions} across {chunks}"
+                if diag.oldest_indexed_at:
+                    coverage += f", indexed back to {diag.oldest_indexed_at}"
+                return _with_query_freshness(
+                    no_match_message(query, coverage, "semantic search was not used", facts_note),
+                    freshness_line,
+                )
             if diag.reason == "empty_index":
                 return _with_query_freshness((
                     f"No indexed recall corpus available for '{query}'.\n"
                     f"The keyword check had {sessions} across {chunks}.\n"
                     "Verified absence unavailable because there was no indexed "
                     "corpus to search."
-                ), freshness_line)
+                ) + unreadable, freshness_line)
             if diag.reason == "no_matches":
                 if not chunks_searched:
                     held = f"the index holds {sessions} across {chunks}"
                     if diag.oldest_indexed_at:
                         held += f", indexed back to {diag.oldest_indexed_at}"
                     return _with_query_freshness(
-                        no_chunk_search_message(query, held), freshness_line,
+                        no_chunk_search_message(query, held) + unreadable, freshness_line,
                     )
                 coverage = f"searched {sessions} across {chunks}"
                 if diag.oldest_indexed_at:
@@ -1702,10 +1748,10 @@ def _recall_quick_impl(
                     else "semantic search was not used"
                 )
                 return _with_query_freshness(
-                    no_match_message(query, coverage, semantic_note),
+                    no_match_message(query, coverage, semantic_note) + unreadable,
                     freshness_line,
                 )
-            return _with_query_freshness(diag.format_message(), freshness_line)
+            return _with_query_freshness(diag.format_message() + unreadable, freshness_line)
         return _with_query_freshness("No results found.", freshness_line)
     except Exception as exc:
         return _with_query_freshness(f"Search failed: {_failure_text(exc)}", freshness_line)
@@ -1722,13 +1768,33 @@ def no_chunk_search_message(query: str, held: str) -> str:
     )
 
 
+def _miss_facts_note(index, diag) -> str:
+    """saved_facts_note() for a miss of `index`, or "" when the miss was not by
+    words alone: a meaning search that ran and missed has already looked past the words.
+    A date range taken from the query bounds the facts too, so it gets no list either."""
+    if (
+        diag.reason not in ("empty_index", "no_matches")
+        or diag.semantic_search_used
+        or diag.date_filter_active
+    ):
+        return ""
+    return saved_facts_note(getattr(index, "_db", None))
+
+
 def no_match_message(
-    query: str, coverage: str, semantic_note: str,
+    query: str, coverage: str, semantic_note: str, facts_note: str = "",
 ) -> str:
     """The no-match answer for a saved-knowledge query, composed separately so
     it is testable without touching a store. The last line tells a fresh agent
     what makes the next search useful (cold-pass finding: 'No results found'
-    gave no next step)."""
+    gave no next step). With saved facts (``facts_note``) the answer lists them
+    instead: "proceed fresh" and "save it" would send the agent past a fact it has."""
+    if facts_note:
+        return (
+            f"No prior keyword match found for '{query}'.\n"
+            f"The keyword check {coverage}; {semantic_note}.\n"
+            f"{facts_note}"
+        )
     return (
         f"No prior keyword match found for '{query}'.\n"
         f"The keyword check {coverage}; {semantic_note}.\n"
@@ -1757,9 +1823,15 @@ def recall_files(
         pattern: File path or partial path to search for.
         max_chunks: Maximum number of result chunks to return.
         max_tokens: Approximate token budget for the response.
-        after: Only include results from after this date (ISO 8601).
-        before: Only include results from before this date (ISO 8601).
+        after: A day (2026-12-26) or a time (2026-12-26T14:00:00Z).
+            after: from this day on, the day itself included. before: up to this day, the day itself not
+            included. Days are UTC.
+        before: Same reading as after; anything else is refused and nothing is searched.
     """
+    try:
+        after, before = read_bounds(after, before)
+    except DateBoundError as exc:
+        return str(exc)
     max_tokens = _cap_tokens(max_tokens)
     index = _get_index()
     if index is None:
@@ -1803,6 +1875,16 @@ def _code_hit_lines(result: dict) -> list[str]:
     return lines
 
 
+def _parser_note_lines(stack_missing: bool, missing_parsers: dict[str, str]) -> list[str]:
+    """Why some or all code went unindexed, so an empty answer is never a bare no-hit line."""
+    if stack_missing:
+        return [
+            "  (tree-sitter and its parser packages are not installed, so the code index is "
+            "empty: uv tool install 'synapt[code-index]', or the extra you installed, or pip install it in a virtualenv)"
+        ]
+    return [f"  ({reason}; its files are not indexed)" for reason in missing_parsers.values()]
+
+
 def _format_recall_code(result: dict, root: Path, db: Path, stats) -> str:
     """Render a code_search.recall_code() result as one readable block."""
     lines: list[str] = []
@@ -1812,11 +1894,12 @@ def _format_recall_code(result: dict, root: Path, db: Path, stats) -> str:
     )
     lines.append(f"Code hits for \"{result['query']}\" in {root.name} ({fresh}; index {db}):")
     lines.extend(_code_hit_lines(result))
-    if getattr(stats, "parser_stack_missing", False):
-        lines.append(
-            "  (tree-sitter-language-pack is not installed, so the code index is empty: "
-            "uv tool install 'synapt[code-index]', or pip install it in a virtualenv)"
+    lines.extend(
+        _parser_note_lines(
+            getattr(stats, "parser_stack_missing", False),
+            getattr(stats, "missing_parsers", {}),
         )
+    )
     lines.append("")
     lines.append("What the team said:")
     lines.append(result["memories"])
@@ -1849,6 +1932,7 @@ def _recall_code_members(query: str, root: Path, members, max_symbols: int, max_
     hits: list[dict] = []
     notes: list[str] = []
     parser_missing = False
+    missing_parsers: dict[str, str] = {}
     # A member's tag is its directory name, so a direct call with repo_root=<member> shares
     # its cache. Two members with one directory name would share a tag and prune each other
     # on every call, so those (and only those) are tagged by their path under the root.
@@ -1864,6 +1948,7 @@ def _recall_code_members(query: str, root: Path, members, max_symbols: int, max_
             notes.append(f"{m.rel_path}: code index failed: {exc}")
             continue
         parser_missing = parser_missing or getattr(stats, "parser_stack_missing", False)
+        missing_parsers.update(getattr(stats, "missing_parsers", {}))
         try:
             result = _recall_code(
                 query,
@@ -1902,11 +1987,7 @@ def _recall_code_members(query: str, root: Path, members, max_symbols: int, max_
     lines = [f"Code hits for \"{query}\" across the {len(cloned)} declared members of {root.name}:"]
     lines.extend(f"  ({n})" for n in notes)
     lines.extend(_code_hit_lines({"symbols": hits[:max_symbols]}))
-    if parser_missing:
-        lines.append(
-            "  (tree-sitter-language-pack is not installed, so the code index is empty: "
-            "uv tool install 'synapt[code-index]', or pip install it in a virtualenv)"
-        )
+    lines.extend(_parser_note_lines(parser_missing, missing_parsers))
     lines.append("")
     lines.append("What the team said:")
     lines.append(memories)
@@ -2023,9 +2104,17 @@ def recall_sessions(
 
     Args:
         max_sessions: Maximum number of sessions to list.
-        after: Only sessions with activity after this date (ISO 8601).
-        before: Only sessions with activity before this date (ISO 8601).
+        after: A day (2026-12-26) or a time (2026-12-26T14:00:00Z).
+            after: from this day on, the day itself included. before: up to this day, the day itself not
+            included. Days are UTC.
+            A session is kept when its newest turn is not before the after bound and its oldest is before the before
+            bound.
+        before: Same reading as after; anything else is refused and nothing is searched.
     """
+    try:
+        after, before = read_bounds(after, before)
+    except DateBoundError as exc:
+        return str(exc)
     from synapt.recall.resume import load_resume_index
     from synapt.recall.sharding import is_sharded
 
@@ -2173,6 +2262,9 @@ _BUILD_RUNNING_PHASES = {
     "clustering",
     "finalizing",
 }
+# What a failed build's receipt says after the error's kind where its text is left out. Our own words.
+BUILD_HINT = ("its text is left out, as it can hold a network address or a stored text; run `synapt recall build` "
+              "in a terminal to see where it stopped")
 _BUILD_SERVER_INSTANCE = uuid.uuid4().hex
 _BUILD_THREADS: dict[str, threading.Thread] = {}
 _BUILD_SERVER_MARKERS: dict[str, tuple[str, int]] = {}
@@ -2398,9 +2490,9 @@ def _run_build_job(project: Path, receipt: dict, incremental: bool) -> None:
             project, use_embeddings=True, incremental=incremental, progress=report,
         )
         if receipt.get("phase") == "lock_timeout":
-            raise RuntimeError("timed out waiting for the build lock")
+            raise ShownRuntimeError("timed out waiting for the build lock")
         if receipt.get("phase") in BUILD_NOT_FINISHED:
-            raise RuntimeError(
+            raise ShownRuntimeError(
                 "the build was stopped because the computer ran short of memory. "
                 + BUILD_NOT_FINISHED[receipt["phase"]]
             )
@@ -2434,7 +2526,8 @@ def _run_build_job(project: Path, receipt: dict, incremental: bool) -> None:
         receipt["state"] = "failed"
         receipt["phase"] = "failed"
         receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
-        receipt["error"] = f"{type(exc).__name__}: {exc}"
+        # The receipt stays on disk and recall_build_status reads it out to any later session.
+        receipt["error"] = kind_and_line(exc, BUILD_HINT)
     finally:
         try:
             try:
@@ -2513,7 +2606,7 @@ def recall_build(incremental: bool = True) -> str:
                 receipt["state"] = "failed"
                 receipt["phase"] = "failed"
                 receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
-                receipt["error"] = f"worker did not start: {type(exc).__name__}: {exc}"
+                receipt["error"] = f"worker did not start: {kind_and_line(exc, BUILD_HINT)}"
                 _write_build_receipt(project, receipt)
                 return f"Build not started: {build_id}: {receipt['error']}"
         finally:
@@ -2781,6 +2874,12 @@ def recall_stats() -> str:
         if embedded is not None and waiting and not total_chunks:
             lines.append(f"Embeddings: none yet{waiting}")
         elif embedded is not None and total_chunks:
+            from synapt.recall.embeddings import INSTALL_MEANING, get_embedding_provider
+
+            # Naming the provider loads no local model; it says whether search can use these embeddings.
+            provider = None
+            with contextlib.suppress(Exception):
+                provider = get_embedding_provider()
             if embedded == 0:
                 from synapt.recall.core import EMBED_CLAIM_STALE_S
 
@@ -2789,21 +2888,21 @@ def recall_stats() -> str:
                     building = db.embedding_build_claim(EMBED_CLAIM_STALE_S) is not None
                 if building:
                     lines.append(f"Embeddings: building, 0 of {total_chunks} chunks{waiting}")
+                elif provider is None:
+                    lines.append(
+                        f"Embeddings: not built (0 of {total_chunks} chunks{waiting}); search is keyword-only. "
+                        f"For search by meaning, {INSTALL_MEANING}, then run `synapt recall build`."
+                    )
                 else:
                     lines.append(
                         f"Embeddings: not built (0 of {total_chunks} chunks{waiting}); search is keyword-only. "
                         "Run `synapt recall build` (it waits until done) to build them."
                     )
             else:
-                # Naming the provider loads no local model; it says whether search can use these embeddings.
-                provider = None
-                with contextlib.suppress(Exception):
-                    from synapt.recall.embeddings import get_embedding_provider
-
-                    provider = get_embedding_provider()
-                provider_name = type(provider).__name__ if provider else None
-                suffix = f" ({provider_name})" if provider_name else ""
-                lines.append(f"Embeddings: {embedded} of {total_chunks} chunks{suffix}{waiting}")
+                name = f" ({type(provider).__name__})" if provider else ""
+                unread = ("" if provider else
+                          f". Nothing here can read them now; to search by meaning again, {INSTALL_MEANING}")
+                lines.append(f"Embeddings: {embedded} of {total_chunks} chunks{name}{waiting}{unread}")
         elif stats.get("embeddings_active"):
             lines.append(f"Embeddings: active ({stats.get('embedding_provider', 'unknown')})")
         elif index is not None and index._embedding_status == "unavailable":
@@ -2896,6 +2995,10 @@ def recall_stats() -> str:
 # 428,688 bytes, larger than a tool result is likely to be delivered whole.
 _DRY_RUN_RETURN_CAP = 40_000
 
+# Above this many entries the tool sends nothing until the caller says confirm=true: an agent calls it
+# unattended, and a merge or an update can make a whole journal new. 50 is a guess, not measured.
+CONSOLIDATE_UNASKED_ENTRIES = 50
+
 
 def _cap_dry_run_listing(text: str, cap: int = _DRY_RUN_RETURN_CAP) -> str:
     """Return the dry-run listing, cut at an entry boundary when over ``cap``.
@@ -2941,6 +3044,7 @@ def recall_consolidate(
     force: bool = False,
     model: str = "",
     adapter_path: str = "",
+    confirm: bool = False,
 ) -> str:
     """Consolidate session knowledge — extract durable patterns from journal entries.
 
@@ -2952,18 +3056,26 @@ def recall_consolidate(
     project's knowledge base. Knowledge nodes appear in search results
     and are surfaced at session start.
 
+    Above 50 entries nothing is sent, and the answer gives the count: up to
+    that many entries are read by a model, which can cost money. Ask your
+    user first and tell them the count. If they say yes, call
+    recall_consolidate again with confirm=true.
+
     Args:
         dry_run: Preview what would be consolidated without making changes.
         force: Reprocess all journal entries, ignoring last consolidation timestamp.
         model: MLX model to use (default: Ministral-3-3B-Instruct-2512-4bit).
         adapter_path: Optional LoRA adapter path for knowledge extraction.
+        confirm: Send more than 50 entries. Set it only after your user said yes to the count.
     """
     try:
         from synapt.recall.consolidate import (
             consolidate, _resolve_consolidation_model, failed_groups_detail, inference_refusal_detail,
-            set_aside_detail,
+            set_aside_detail, taking_line,
         )
         kwargs: dict = {"dry_run": dry_run, "force": force}
+        if not confirm:
+            kwargs["most_entries"] = CONSOLIDATE_UNASKED_ENTRIES
         if model:
             kwargs["model"] = model
         if adapter_path:
@@ -2980,10 +3092,17 @@ def recall_consolidate(
                 + _cap_dry_run_listing(buf.getvalue(), cap=_DRY_RUN_RETURN_CAP)
             )
         result = consolidate(**kwargs)
-        aside = f" {set_aside_detail(result)}" if result.groups_set_aside else ""
+        note = f" {result.taken_note}" if result.taken_note else ""
+        if result.held_back:
+            return (f"{taking_line(result)} Nothing was sent: this is more than {CONSOLIDATE_UNASKED_ENTRIES} "
+                    "entries, and up to that many are read by a model, which can cost money. Ask your user first "
+                    f"and tell them the count ({result.entries_processed}). If they say yes, call recall_consolidate "
+                    f"again with confirm=true.{note}")
+        aside = f" {set_aside_detail(result)}{note}" if result.groups_set_aside else note
         if result.inference_unavailable:
             resolved = _resolve_consolidation_model(model or None)
             return f"Consolidation refused: {inference_refusal_detail(result, resolved)}{aside}"
+        aside += "".join(f"\n{line}" for line in result.left_alone)
         parts = []
         if result.nodes_created:
             parts.append(f"{result.nodes_created} created")
@@ -3051,7 +3170,10 @@ def recall_contradict(
                      If omitted, *claim* is used as both the description and the new content.
         old_node_id: Knowledge node ID: required for "forget" and "correct"; optional
                      for "flag", where the claim contradicts it and, if omitted, the
-                     system searches for matching nodes.
+                     system searches for matching nodes. For "resolve" with
+                     "confirmed", the fact that stands now in place of an old fact
+                     replaced since the entry was queued: it is taken only when it is
+                     that line's active end, and the confirm then supersedes it.
         reason: Why this is a contradiction (for "flag"), or why the node is
                 corrected (for "correct"; default "Manual correction").
         limit: Rows to show for "list" (default 5); 0 shows all. A footer names
@@ -3072,7 +3194,7 @@ def recall_contradict(
     if index is None or not index._db:
         return "No index found. Run `synapt recall setup` first."
 
-    from synapt.recall.scrub import scrub_text, scrub_to_save
+    from synapt.recall.scrub import scrub_to_save
 
     (claim, new_content, reason), taken_out = scrub_to_save(claim, new_content, reason)
     taken_out = f" {taken_out}" if taken_out else ""
@@ -3104,6 +3226,7 @@ def recall_contradict(
                 return " ".join(str(text).split())
             # Build lookup dict once (not per-iteration)
             old_ids = {c["old_node_id"] for c in pending if c["old_node_id"]}
+            in_file = _facts_in_file() if any(_has_old_fact(c) for c in pending) else {}
             node_lookup = {
                 nid: index._db.get_knowledge_node(nid)
                 for nid in old_ids
@@ -3112,6 +3235,9 @@ def recall_contradict(
             for c in pending:
                 old_node = node_lookup.get(c["old_node_id"]) if c["old_node_id"] else None
                 old_content = old_node["content"] if old_node else ""
+                gone = _queued_old_gone(index._db, c, in_file)
+                if gone:
+                    old_content = gone
                 lines.append(
                     f"\n  #{c['id']} ({c['detected_by']}, {c['detected_at'][:10]})"
                 )
@@ -3148,9 +3274,19 @@ def recall_contradict(
             ).fetchone()
             if pending_row is None:
                 return f"Contradiction #{contradiction_id} not found or already resolved."
+            # A client may fill a left-out field with "": that is no id, as in a
+            # dismiss. Only the empty text; any other spelling is a wrong id.
+            if old_node_id == "":
+                old_node_id = None
             is_contest = (
                 "new_node_id" in pending_row.keys() and bool(pending_row["new_node_id"])
             )
+            if old_node_id and (is_contest or resolution != "confirmed" or not pending_row["old_node_id"]):
+                return (
+                    f"Error: old_node_id is taken by resolve only to confirm an entry whose old "
+                    f"fact was replaced meanwhile. Contradiction #{contradiction_id} stays pending; "
+                    "nothing changed."
+                )
 
             if is_contest:
                 if resolution not in ("candidate_wins", "existing_wins", "false_positive"):
@@ -3226,18 +3362,18 @@ def recall_contradict(
                     return f"Error: {exc} Contradiction #{contradiction_id} stays pending."
 
             written = _written_fact(index._db, pending_row)
-            if resolution == "confirmed" and written == "retracted":
+            if resolution == "confirmed" and written in ("retracted", "archived"):
                 keep = "to keep the old fact" if pending_row["old_node_id"] else "to close it"
                 return (
                     f"Contradiction #{contradiction_id} was not confirmed: its new fact was "
-                    f"retracted after a confirm stopped. Dismiss it {keep}. Nothing changed."
+                    f"{written} after a confirm stopped. Dismiss it {keep}. Nothing changed."
                 )
 
             if resolution != "confirmed":
                 # A confirm that stopped after its write leaves the entry pending
                 # with the new fact already standing; "dismissed, old node
                 # retained" would then be false, so look for the fact first.
-                # A fact retracted since is gone again, so the dismiss goes through.
+                # A fact taken back since is gone again, so the dismiss goes through.
                 if written == "written":
                     return (
                         f"Contradiction #{contradiction_id} was not dismissed: its change is "
@@ -3249,18 +3385,40 @@ def recall_contradict(
                     return f"Contradiction #{contradiction_id} not found or already resolved."
                 if not pending_row["old_node_id"]:
                     return f"Contradiction #{contradiction_id} dismissed — no fact changed."
-                return f"Contradiction #{contradiction_id} dismissed — old node retained."
+                state, end, _, _ = _queued_old_fact(index._db, pending_row)
+                if state == "active":
+                    return f"Contradiction #{contradiction_id} dismissed — old node retained."
+                return (
+                    f"Contradiction #{contradiction_id} dismissed — no fact changed; its old fact "
+                    f"'{pending_row['old_node_id']}' {_queued_state_words(state, end)}."
+                )
 
             # The new fact is written BEFORE the entry is marked confirmed, so a
             # stop between them leaves the entry pending and the person can
             # confirm again. Its id comes from the entry, so confirming again (or
             # two calls at once) finds the fact already there and writes no second one.
             new_id = _contradiction_node_id(pending_row)
+            target = pending_row["old_node_id"]
+            if target:
+                # The old fact may have been corrected, taken back or contested
+                # since the entry was queued; superseding it then would leave a
+                # second current fact or bring a taken-back one back.
+                refusal, target = _confirm_refusal(index._db, pending_row, old_node_id)
+                if refusal == "stands":
+                    ok = index._db.resolve_contradiction(contradiction_id, resolution)
+                    if not ok:
+                        return f"Contradiction #{contradiction_id} not found or already resolved."
+                    return (
+                        f"Contradiction #{contradiction_id} confirmed — nothing written: the fact "
+                        f"that stands now, {target}, already says it."
+                    )
+                if refusal:
+                    return refusal
             try:
-                if pending_row["old_node_id"]:
-                    _apply_supersession(
+                if target:
+                    applied = _apply_supersession(
                         index._db,
-                        old_node_id=pending_row["old_node_id"],
+                        old_node_id=target,
                         new_content=pending_row["new_content"],
                         category=pending_row["category"],
                         reason=pending_row["reason"],
@@ -3272,6 +3430,15 @@ def recall_contradict(
                         valid_until=pending_row["valid_until"],
                         new_id=new_id,
                     )
+                    if not applied:
+                        # Only ids and states: a model reads any words of the
+                        # facts as the change having been made.
+                        return (
+                            f"Nothing was changed. Contradiction #{contradiction_id} is NOT "
+                            f"confirmed and stays pending: its old fact "
+                            f"'{pending_row['old_node_id']}' is in neither knowledge.jsonl nor "
+                            "the index. Dismiss it to close it."
+                        )
                 else:
                     # Free-text claim confirmed — create a new knowledge node
                     _create_knowledge_from_claim(index._db, pending_row, new_id)
@@ -3290,8 +3457,22 @@ def recall_contradict(
             ok = index._db.resolve_contradiction(contradiction_id, resolution)
             if not ok:
                 return f"Contradiction #{contradiction_id} not found or already resolved."
-            if pending_row["old_node_id"]:
+            if target and target != pending_row["old_node_id"]:
+                return (
+                    f"Contradiction #{contradiction_id} confirmed — {target}, the fact that stood "
+                    "in its old fact's place, superseded."
+                )
+            if target:
                 return f"Contradiction #{contradiction_id} confirmed — old node superseded."
+            if pending_row["old_node_id"]:
+                # Only a confirm that stopped after it wrote comes here with an old fact.
+                state, end, _, _ = _queued_old_fact(index._db, pending_row)
+                return (
+                    f"Contradiction #{contradiction_id} confirmed — its fact {new_id} was already "
+                    f"written by a confirm that stopped, and nothing stood for it to replace: its "
+                    f"old fact '{pending_row['old_node_id']}' {_queued_state_words(state, end)}. "
+                    "The entry is settled."
+                )
             return f"Contradiction #{contradiction_id} confirmed — new knowledge node created from claim."
 
         if action == "forget":
@@ -3305,8 +3486,10 @@ def recall_contradict(
             # Same status in the knowledge DB (index.db when sharded, recall.db when monolithic):
             # search and quick read it there, so a jsonl-only archive left the node still being served.
             index._db.upsert_knowledge_node({**node, "status": "archived"})
+            # No words of the fact: the person has taken them back, and this answer
+            # stands in the session transcript that recall archives and searches.
             return (
-                f"Forgotten: node '{old_node_id}' archived. Content was: {scrub_text(node['content'])[:100]}"
+                f"Forgotten: node '{old_node_id}' archived."
                 f"{_still_hidden_note(old_node_id, _knowledge_path(), 'archived')}"
             )
 
@@ -3505,10 +3688,11 @@ def _contradiction_node_id(pending_row) -> str:
 
 
 def _written_fact(db, pending_row) -> str | None:
-    """What a stopped confirm left of this entry's fact: None, "written", or "retracted".
+    """What a stopped confirm left of this entry's fact: None, "written", "retracted" or "archived".
 
-    "retracted" is a fact taken back since, while the old fact is not yet marked
-    superseded by it in either store; the entry can then still keep the old fact.
+    "retracted" and "archived" are a fact taken back since, while the old fact is
+    not yet marked superseded by it in either store; the entry can then still keep
+    the old fact.
     """
     from synapt.recall.knowledge import _knowledge_path, read_nodes
 
@@ -3517,7 +3701,8 @@ def _written_fact(db, pending_row) -> str | None:
     held = [r for r in (db.get_knowledge_node(written_id), in_file.get(written_id)) if r]
     if not held:
         return None
-    if not any(r.get("status") == "retracted" for r in held):
+    status = _least_standing(held).get("status", "active")
+    if status not in ("retracted", "archived"):
         return "written"
     old_id = pending_row["old_node_id"]
     if old_id and any(
@@ -3525,7 +3710,7 @@ def _written_fact(db, pending_row) -> str | None:
         for r in (db.get_knowledge_node(old_id), in_file.get(old_id))
     ):
         return "written"
-    return "retracted"
+    return status
 
 
 def _create_knowledge_from_claim(db, pending_row, node_id: str | None = None) -> None:
@@ -3566,11 +3751,16 @@ def _apply_supersession(
     valid_from: str | None = None,
     valid_until: str | None = None,
     new_id: str | None = None,
-) -> None:
+) -> bool:
     """Execute a confirmed supersession: mark old node, create replacement.
 
     *new_id* names the replacement for a caller that may run again (a queue
     entry confirmed twice); a write that is already done is not made twice.
+
+    The old node is taken from the index, else from knowledge.jsonl: consolidate
+    queues a contradiction against a fact in the file and copies the file into
+    the index only at its end. Returns False, having written nothing, when
+    neither store holds it.
 
     *valid_from*/*valid_until* are the queued contradiction's candidate bounds (BLOCKER 2 fix,
     Sentinel 2026-07-15) — the candidate's bound is preferred over the confirm-time ``now()``
@@ -3597,9 +3787,23 @@ def _apply_supersession(
     valid_until = _validate_iso_date(valid_until)
     now = datetime.now(timezone.utc).isoformat()
 
+    from synapt.recall.knowledge import (
+        KnowledgeNode,
+        _knowledge_path,
+        append_node,
+        read_nodes,
+    )
+
+    kn_path = _knowledge_path()
     old_node = db.get_knowledge_node(old_node_id)
+    indexed = old_node is not None
     if old_node is None:
-        return
+        # A fact in the file alone was passed over here, and the caller closed
+        # the queue entry with the approved words written nowhere.
+        in_file = next((n for n in read_nodes(kn_path) if n.id == old_node_id), None)
+        if in_file is None:
+            return False
+        old_node = in_file.to_dict()
 
     lineage_id = old_node.get("lineage_id", "") or old_node["id"]
     old_version = old_node.get("version", 1)
@@ -3618,14 +3822,6 @@ def _apply_supersession(
     # change survive dedup by construction rather than by append position: the
     # contradicted record is a strictly newer version of this node id, so no
     # ordering question arises even if the records are ever read out of order.
-    from synapt.recall.knowledge import (
-        KnowledgeNode,
-        _knowledge_path,
-        append_node,
-        read_nodes,
-    )
-
-    kn_path = _knowledge_path()
     if new_id is None and old_node.get("status", "active") == "active":
         # A correction stopped before the old fact was marked left its new fact
         # standing; the same words in the same line are that fact, not a new one.
@@ -3687,13 +3883,20 @@ def _apply_supersession(
     except sqlite3.Error as exc:
         index_error = exc
     if old_node.get("superseded_by") == new_id and index_error is None:
-        return
+        if not indexed:
+            # Stopped after the file was marked: the index gets the row it lacks.
+            try:
+                db.upsert_knowledge_node(old_node)
+            except sqlite3.Error as exc:
+                raise _IndexBehind(exc) from exc
+        return True
     _mark_superseded(
         db, old_node, successor_id=new_id, lineage_id=lineage_id, reason=reason, now=now,
         index=index_error is None,
     )
     if index_error is not None:
         raise _IndexBehind(index_error) from index_error
+    return True
 
 
 def _mark_superseded(
@@ -3814,15 +4017,7 @@ def _correct_refusal(
     if not first:
         return head, None
 
-    # Walk the line to the fact that stands now; a line that runs in a circle ends.
-    end, node, seen, circle = first, fact(first), {old_id, first}, first == old_id
-    while not circle and node and node.get("status", "active") in ("contradicted", "superseded"):
-        after = node.get("superseded_by") or ""
-        circle = after in seen
-        if not after or circle:
-            break
-        seen.add(after)
-        end, node = after, fact(after)
+    end, node, circle, _ = _line_end(fact, old_id, first)
     end_status = node.get("status", "active") if node else None
 
     # A retracted fact has no correction to finish: that would make it a replaced one again.
@@ -3890,6 +4085,198 @@ def _correct_refusal(
     return (
         f"{head} It was replaced {where}, {gone}, so no fact stands in its place. "
         f"To bring this one back, call {bring_back}"
+    ), None
+
+
+def _line_end(fact, old_id: str, first: str) -> tuple[str, dict | None, bool, list[str]]:
+    """Walk a replaced fact's line from *first* to the fact that stands now: (end, its record, circle, path).
+
+    *path* is the line in order, *old_id* first. A line that runs in a circle ends.
+    """
+    end, node, path, circle = first, fact(first), [old_id, first], first == old_id
+    while not circle and node and node.get("status", "active") in ("contradicted", "superseded"):
+        after = node.get("superseded_by") or ""
+        circle = after in path
+        if not after or circle:
+            break
+        path.append(after)
+        end, node = after, fact(after)
+    return end, node, circle, path
+
+
+def _facts_in_file(data_dir: Path | None = None) -> dict:
+    """Each fact's newest record in knowledge.jsonl (of *data_dir*, else the project's), by id."""
+    from synapt.recall.knowledge import _knowledge_path, read_nodes
+
+    path = data_dir / "knowledge.jsonl" if data_dir is not None else _knowledge_path()
+    return {n.id: n.to_dict() for n in read_nodes(path)}
+
+
+def _queued_old_fact(db, pending_row, in_file: dict | None = None) -> tuple[str, str, dict | None, object]:
+    """Where a queue entry's old fact is now, by the reading the correct refusal uses: (state, id, record, fact).
+
+    state is "active"; "written" (this entry's own fact is on the old fact's
+    line: a confirm stopped after it wrote, and *id* is the fact it replaced);
+    "retracted" or "archived" (taken back); "contested"; "replaced" (*id* is the
+    active fact at the end of the line); "end contested"; "no fact" (the line
+    ends in no active fact); "missing" (no store holds it). *fact* reads one
+    fact from both stores, as `_correct_refusal` does.
+    """
+    if in_file is None:
+        in_file = _facts_in_file()
+
+    def fact(node_id):
+        return _least_standing([in_file.get(node_id), db.get_knowledge_node(node_id)])
+
+    old_id = pending_row["old_node_id"]
+    held = [r for r in (in_file.get(old_id), db.get_knowledge_node(old_id)) if r]
+    record = _least_standing(held)
+    if record is None:
+        return "missing", old_id, None, fact
+    status = record.get("status", "active")
+    if status == "active":
+        return "active", old_id, record, fact
+    if status in ("archived", "contested"):
+        return status, old_id, record, fact
+    first = next((r["superseded_by"] for r in (record, *held) if r.get("superseded_by")), "")
+    # A fact retracted after it was replaced still has a line, as for a correction.
+    if status == "retracted" and not first:
+        return status, old_id, record, fact
+    if not first:
+        return "no fact", old_id, None, fact
+    end, node, _, path = _line_end(fact, old_id, first)
+    own = _contradiction_node_id(pending_row)
+    if own in path[1:]:
+        return "written", path[path.index(own) - 1], fact(own), fact
+    end_status = node.get("status", "active") if node else None
+    if end_status == "active":
+        return "replaced", end, node, fact
+    if end_status == "contested":
+        return "end contested", end, node, fact
+    return "no fact", end, node, fact
+
+
+def _queued_state_words(state: str, end: str) -> str:
+    """What became of a queue entry's old fact, in ids and states only."""
+    return {
+        "written": f"is replaced by this entry's own fact, by a confirm that stopped (after {end})",
+        "retracted": "was taken back (retracted)",
+        "archived": "was taken back (archived)",
+        "contested": "is contested",
+        "replaced": f"was replaced meanwhile, and the fact that stands now is {end}",
+        "end contested": f"was replaced, and the fact at the end of its line, {end}, is contested",
+        "no fact": "was replaced, and no fact stands in its place",
+        "missing": "is in neither knowledge.jsonl nor the index",
+    }[state]
+
+
+def _has_old_fact(pending_row) -> bool:
+    """An ordinary entry against a saved fact: not a free-text claim, not a contested pair."""
+    return bool(pending_row["old_node_id"]) and not (
+        "new_node_id" in pending_row.keys() and pending_row["new_node_id"]
+    )
+
+
+def _queued_old_gone(db, pending_row, in_file: dict | None = None) -> str:
+    """For a listed entry whose old fact no longer stands, what to print in place of its words; else ""."""
+    if not _has_old_fact(pending_row):
+        return ""
+    state, end, _, _ = _queued_old_fact(db, pending_row, in_file)
+    if state in ("active", "missing"):
+        return ""
+    return f"({pending_row['old_node_id']} {_queued_state_words(state, end)}; not shown)"
+
+
+def _confirm_refusal(db, pending_row, old_node_id: str | None) -> tuple[str | None, str | None]:
+    """Why a confirm of a queue entry may not write, and the fact it supersedes: (refusal, target).
+
+    refusal is None to go on and supersede *target*, "stands" when the fact
+    that stands already says the queued words and *old_node_id* is None or
+    names it (the entry settles, nothing is written), or the reply. *old_node_id* is the fact a person names to replace
+    when the old fact was replaced meanwhile: taken only when it is the active
+    end of the line. A confirm that stopped after it marked the old fact's line
+    finishes with or without it; one that stopped after it wrote the queued words
+    but before it marked the fact they replace finishes only with it, and the
+    reply without it prints that call. When the queued words are written and no
+    fact stands in the old fact's place (taken back, a line ending in no fact, or
+    in no store), refusal and target are both None: the entry settles without
+    old_node_id, and a reply to any other id names that confirm. No reply says
+    the queued words or those of a fact taken back.
+    """
+    cid = pending_row["id"]
+    old_id = pending_row["old_node_id"]
+    state, end, node, fact = _queued_old_fact(db, pending_row)
+    # A confirm stopped after it wrote the queued words, and since then the old
+    # fact was taken back, or its line ends in no fact, or no store holds it: no
+    # fact stands that a person would have to name, so nothing unnamed is
+    # replaced. The entry settles with no target. A fact of its own taken back
+    # since never reaches here: the confirm refuses that first.
+    own_written = fact(_contradiction_node_id(pending_row)) is not None
+    if state in ("retracted", "archived", "no fact", "missing") and old_node_id is None and own_written:
+        return None, None
+    if state in ("missing", "active", "written") and old_node_id in (None, end):
+        return None, end
+    from synapt.recall.consolidate import _same_fact
+
+    said_already = state == "replaced" and _same_fact(node.get("content", ""), pending_row["new_content"])
+    # The id is checked first: a wrong one settles nothing, even where the
+    # fact that stands already says the queued words.
+    if said_already and old_node_id in (None, end):
+        return "stands", end
+    head = f"Nothing was changed. Contradiction #{cid} is NOT confirmed and stays pending: "
+    if old_node_id:
+        stands = {"active": f"'{old_id}' itself", "replaced": f"'{end}'"}.get(state, "not one")
+        head += f"old_node_id '{old_node_id}' is not the fact that stands in the line of '{old_id}' ({stands}). "
+    if state == "active":
+        return f"{head}its old fact '{old_id}' still stands; confirm without old_node_id.", None
+    if state == "written":
+        return f"{head}its old fact '{old_id}' {_queued_state_words(state, end)}; confirm without old_node_id to finish.", None
+    if state in ("retracted", "archived", "no fact", "missing") and own_written:
+        # A dismiss is refused once the queued words are written.
+        return (
+            f"{head}its old fact '{old_id}' {_queued_state_words(state, end)}, and a confirm that "
+            "stopped already wrote the queued words; confirm without old_node_id to finish."
+        ), None
+    if state == "missing":
+        return f"{head}its old fact '{old_id}' {_queued_state_words(state, end)}. Dismiss it to close it.", None
+    if said_already:
+        call = f"recall_contradict(action='resolve', contradiction_id={cid}, resolution='confirmed')"
+        return (
+            f"{head}the fact that stands now, {end}, already says the queued words. "
+            f"A confirm without old_node_id settles the entry: {call}."
+        ), None
+    if state == "replaced" and old_node_id == end:
+        return None, end
+    if state == "replaced":
+        said = " ".join(str(node.get("content", "")).split())[:100]
+        call = (
+            f"recall_contradict(action='resolve', contradiction_id={cid}, resolution='confirmed', "
+            f"old_node_id={end!r})"
+        )
+        if fact(_contradiction_node_id(pending_row)) is not None:
+            # A confirm with old_node_id stopped after it wrote the queued words,
+            # before it marked the fact they replace; a dismiss is refused then.
+            # It is not finished without the id: the fact that stands may have
+            # been corrected since the stop, and nobody named that one.
+            return (
+                f"{head}its old fact '{old_id}' {_queued_state_words(state, end)}: \"{said}\". "
+                f"A confirm stopped after it wrote the queued words, before it marked the fact "
+                f"they replace. To finish it, putting the queued words in place of {end}: {call}."
+            ), None
+        return (
+            f"{head}its old fact '{old_id}' {_queued_state_words(state, end)}: \"{said}\". "
+            f"To put the queued words in its place: {call}. To keep {end}, dismiss #{cid}."
+        ), None
+    if state == "contested":
+        return f"{head}its old fact '{old_id}' is {_contest_text(db, old_id, fact)}", None
+    if state == "end contested":
+        return (
+            f"{head}its old fact '{old_id}' was replaced, and the fact at the end of its line, "
+            f"{end}, is {_contest_text(db, end, fact)}"
+        ), None
+    return (
+        f"{head}its old fact '{old_id}' {_queued_state_words(state, end)}. Dismiss #{cid} to close it; "
+        "to keep the queued words as a fact of their own: recall_save(content=<queued words>)"
     ), None
 
 
@@ -4076,29 +4463,36 @@ def format_contradictions_for_session_start(limit: int = 5) -> str:
     from synapt.recall.sharding import live_store_path
     from synapt.recall.storage import RecallDB
 
-    db_path = live_store_path(project_index_dir())
+    index_dir = project_index_dir()
+    db_path = live_store_path(index_dir)
     if not db_path.exists():
         return ""
 
     try:
         db = RecallDB.open_readonly(db_path)
-        total = db.pending_contradiction_count()
-        if not total:
+        # Closed even when a read raises: Windows cannot remove an open database.
+        try:
+            total = db.pending_contradiction_count()
+            if not total:
+                return ""
+            pending = db.list_pending_contradictions()[:max(0, limit)]
+            # Build node lookup for old content
+            old_ids = {c["old_node_id"] for c in pending}
+            node_lookup = {
+                nid: db.get_knowledge_node(nid)
+                for nid in old_ids
+            }
+            # The file of the store whose index this read: project_index_dir is its data dir's "index".
+            in_file = _facts_in_file(index_dir.parent) if any(_has_old_fact(c) for c in pending) else {}
+            gone = {c["id"]: _queued_old_gone(db, c, in_file) for c in pending}
+        finally:
             db.close()
-            return ""
-        pending = db.list_pending_contradictions()[:max(0, limit)]
-        # Build node lookup for old content
-        old_ids = {c["old_node_id"] for c in pending}
-        node_lookup = {
-            nid: db.get_knowledge_node(nid)
-            for nid in old_ids
-        }
-        db.close()
         shown = f"; showing {len(pending)}" if total > len(pending) else ""
         lines = [f"Pending contradictions ({total}{shown}) — ask the user to resolve:"]
         for c in pending:
             old_node = node_lookup.get(c["old_node_id"])
             old_content = old_node["content"][:120] if old_node else "(deleted node)"
+            old_content = gone[c["id"]] or old_content
             new_content = c["new_content"][:120]
             lines.append(f"  #{c['id']}: \"{old_content}\"")
             lines.append(f"    -> \"{new_content}\"")
@@ -4329,8 +4723,24 @@ def _format_cluster_context(idx, cluster_id: str) -> str:
     return "\n".join(parts)
 
 
+def _word_not_used(action: str, given: dict, takes: str, hint: str, default: str | None = None) -> str:
+    """The refusal for words *action* does not use, or "" when none of *given* is set.
+
+    A word is set when it is not None, "", [], 0 or False: a client that sends every field at its default passes.
+    Only the names of the words are said, never what they hold. *default* is the action taken when none was given.
+    """
+    words = " and ".join(name for name, value in given.items() if value not in (None, "", [], 0, False))
+    if not words:
+        return ""
+    if default:
+        lead = f"Error: no action was given, so this was taken as '{default}', which does not use {words}. It takes"
+    else:
+        lead = f"Error: '{action}' does not use {words}; it takes"
+    return f"{lead} {takes}. Nothing was done. {hint}"
+
+
 def recall_journal(
-    action: str = "read",
+    action: str | None = None,
     focus: str | None = None,
     done: str | None = None,
     decisions: str | None = None,
@@ -4343,8 +4753,9 @@ def recall_journal(
     context for next time. Use "read" to see the latest entry.
 
     Args:
-        action: "read" (latest entry), "write" (create entry), "list" (recent entries),
-            or "pending" (unresolved carry-forward next steps only).
+        action: "read" (latest entry, the default), "write" (create entry), "list" (recent entries),
+            or "pending" (unresolved carry-forward next steps only). Read, list and pending
+            refuse focus, done, decisions and next_steps and write nothing: send action="write".
         focus: What this session was about (write only).
         done: Accomplishments, ONE PER LINE (write only).
         decisions: Key decisions, ONE PER LINE (write only).
@@ -4361,6 +4772,16 @@ def recall_journal(
     Put what is unresolved there; completed work is recoverable from version
     control and the tracker, an unrecorded open question is not.
     """
+    default = "read" if action is None else None
+    action = default or action
+    if action in ("read", "list", "pending"):
+        refused = _word_not_used(
+            action, {"focus": focus, "done": done, "decisions": decisions, "next_steps": next_steps},
+            "no other words", "Your notes were NOT written. To write them: action='write' with the same words.",
+            default=default,
+        )
+        if refused:
+            return refused
     try:
         from synapt.recall.journal import (
             append_entry,
@@ -4490,6 +4911,17 @@ def _still_hidden_note(node_id: str, path: Path, status: str) -> str:
             f"set its status to {status} too, or it can show the fact again.")
 
 
+# What recall_sync_memory says of a file it could not sync, in our words only: its failure is raised and shown whole.
+SAVE_FAILED_PREFIX = "Knowledge save failed: "
+# What a failed save says after the error's kind where its text is left out. Our own words.
+SAVE_HINT = ("its text is left out, as it can hold a network address or a stored text; check that the store's folder "
+             "can be read and written, then save again")
+SYNC_SAVE_FAILED_LINE = ("the save failed (its words are left out, as they can hold a network address or a stored "
+                         "text); sync again in a moment.")
+SYNC_FILE_HINT = ("check that the file is UTF-8 text whose frontmatter between the --- lines is YAML (a value holding "
+                  "': ' needs quotes), then sync again.")
+
+
 @_memory_op_tap("mem_write")
 def recall_save(
     content: str = "",
@@ -4507,7 +4939,8 @@ def recall_save(
 
     Args:
         content: Durable fact, convention, or decision to save.
-            Required for create/update, ignored for retract.
+            Required for create/update. A retract refuses it and does nothing:
+            to replace a fact, send node_id and content without retract.
         category: Knowledge category (workflow, tooling, decision, etc.).
             Omitted on an update keeps the node's existing category (an
             omitted category is not "workflow"); on a create it defaults to
@@ -4523,7 +4956,8 @@ def recall_save(
         node_id: Optional stable knowledge-node ID to upsert. If omitted,
             recall_save derives a stable ID from the saved content.
         retract: If True, mark the node as retracted (hidden from search
-            but preserved for audit). Requires node_id.
+            but preserved for audit). Requires node_id; refused with content,
+            restore or restore_retracted.
         restore_retracted: Explicit deliberate restore of a retracted node
             (requires node_id). An update on a retracted node is REFUSED
             without it — retraction is load-bearing and a buried fact is not
@@ -4534,6 +4968,57 @@ def recall_save(
             without it and the refusal names the successor node; restore
             makes the node active again under the new content.
     """
+    outcome, text = _save_knowledge(
+        content, category, confidence, tags, source_sessions, source_turns,
+        node_id, retract, restore_retracted, restore,
+    )
+    return SaveReply(text, outcome)
+
+
+# What a save did, handed to a caller as a status: a word in the reply decides nothing.
+SAVE_CREATED = "created"
+SAVE_UPDATED = "updated"
+SAVE_RESTORED = "restored"
+SAVE_RETRACTED = "retracted"
+SAVE_RETRACTED_FILE_ONLY = "retracted-file-only"
+SAVE_REFUSED = "refused"
+SAVE_FAILED = "failed"
+# The outcomes in which the fact as given is now in the store. Any other, or none, is a failure.
+SAVE_WROTE_THE_FACT = frozenset({SAVE_CREATED, SAVE_UPDATED, SAVE_RESTORED})
+
+
+class SaveReply(str):
+    """recall_save's reply, word for word, carrying what the save did as ``outcome``.
+
+    A str, so every reader of the text sees what it saw before. The memory sync calls
+    recall_save itself (one metered write per file, as before) and reads ``outcome``;
+    a plain str, from a wrapper or a stand-in, has none and counts as a failure.
+    """
+
+    outcome: str
+
+    def __new__(cls, text: str, outcome: str):
+        reply = super().__new__(cls, text)
+        reply.outcome = outcome
+        return reply
+
+
+def _save_knowledge(
+    content, category, confidence, tags, source_sessions, source_turns,
+    node_id, retract, restore_retracted, restore,
+) -> tuple[str, str]:
+    """recall_save's work: returns (outcome, the reply). Every return names one SAVE_* outcome."""
+    if retract:
+        refused = _word_not_used(
+            "retract", {"content": content}, "node_id",
+            "The fact was not hidden and the new words were not saved. To replace it, send node_id and content "
+            "without retract. To hide it, send node_id and retract alone.",
+        ) or _word_not_used(
+            "retract", {"restore": restore, "restore_retracted": restore_retracted}, "node_id",
+            "You asked to hide the fact and to bring it back. Send one of them.",
+        )
+        if refused:
+            return SAVE_REFUSED, refused
     try:
         import hashlib
         from datetime import datetime, timezone
@@ -4548,21 +5033,21 @@ def recall_save(
         from synapt.recall.storage import RecallDB
 
         if not retract and category is not None and category not in VALID_CATEGORIES:
-            return (
+            return SAVE_REFUSED, (
                 f"Error: unrecognized category {category!r}. "
                 f"Valid categories: {', '.join(sorted(VALID_CATEGORIES))}."
             )
         # A number that is no number ("nan", "inf") was clamped to 1.0 and saved as fully sure.
         if not retract and isinstance(confidence, float) and not math.isfinite(confidence):
-            return f"Error: confidence {confidence!r} is not a number from 0.0 to 1.0. Nothing was saved."
+            return SAVE_REFUSED, f"Error: confidence {confidence!r} is not a number from 0.0 to 1.0. Nothing was saved."
         # One word given where a list is asked for was split into its letters.
         for name, given in (("tags", tags), ("source_sessions", source_sessions), ("source_turns", source_turns)):
             if not retract and isinstance(given, str):
-                return f"Error: {name} must be a list of words, like [{given!r}], not one word. Nothing was saved."
+                return SAVE_REFUSED, f"Error: {name} must be a list of words, like [{given!r}], not one word. Nothing was saved."
             # An item that is no word was written, and the fact was then left out of every listing.
             for item in () if retract else given or ():
                 if item and not isinstance(item, str):
-                    return f"Error: {name} must be a list of words; {item!r} is not one. Nothing was saved."
+                    return SAVE_REFUSED, f"Error: {name} must be a list of words; {item!r} is not one. Nothing was saved."
 
         # None => resolve via SYNAPT_RECALL_ROOT / GRIPSPACE_ROOT + inference.
         # Forwarding Path.cwd() would suppress the override, same pattern as
@@ -4573,10 +5058,10 @@ def recall_save(
             # --- Retract path ---
             if retract:
                 if not node_id:
-                    return "Error: node_id is required for retract."
+                    return SAVE_REFUSED, "Error: node_id is required for retract."
                 existing = db.get_knowledge_node(node_id)
                 if not existing:
-                    return f"Error: node {node_id} not found."
+                    return SAVE_REFUSED, f"Error: node {node_id} not found."
                 now = datetime.now(timezone.utc).isoformat()
                 # DUAL STORE. The retract branch used to write SQLite
                 # only, and `_sync_knowledge_to_db` treats knowledge.jsonl as
@@ -4605,14 +5090,14 @@ def recall_save(
                     if not in_file:
                         # A node the file lacks: nothing was written, as before.
                         raise
-                    return (
+                    return SAVE_RETRACTED_FILE_ONLY, (
                         f"Knowledge node {node_id} is retracted in knowledge.jsonl, but the "
                         f"index could not be written ({exc}), so search can still show it "
                         f"until the next sync."
                     )
                 # db.close() handled by finally below
                 _invalidate_cache()
-                return (
+                return SAVE_RETRACTED, (
                     f"Knowledge node retracted: {node_id}. Hidden from search, preserved for audit."
                     f"{_still_hidden_note(node_id, _knowledge_path(), 'retracted')}"
                 )
@@ -4624,14 +5109,14 @@ def recall_save(
             tags = clean_tags if tags else tags
             clean_content = (content or "").strip()
             if not clean_content:
-                return "Error: content is required."
+                return SAVE_REFUSED, "Error: content is required."
 
             from synapt.recall.knowledge import check_content_length
 
             try:
                 check_content_length(clean_content)
             except ValueError as exc:
-                return f"Error: {exc}"
+                return SAVE_REFUSED, f"Error: {exc}"
 
             resolved_node_id = node_id or hashlib.sha1(
                 clean_content.encode("utf-8")
@@ -4646,38 +5131,44 @@ def recall_save(
                     if existing and existing.get("category")
                     else "workflow"
                 )
+            # A forgotten fact is buried the same way: an update kept it hidden while it
+            # answered "updated", and no call brought it back.
+            buried = {"retracted": "retracted", "archived": "forgotten"}
+            replaced = existing and (
+                existing.get("status") in ("contradicted", "superseded")
+                or existing.get("superseded_by")
+            )
             if (
                 existing
-                and existing.get("status") == "retracted"
+                and existing.get("status") in buried
                 and not restore_retracted
             ):
                 # An update must not silently un-retract a node
                 # another agent deliberately buried. Refuse and name the
                 # explicit restore path (no restore path existed before this
                 # parameter; the refusal is what makes the state load-bearing).
-                return (
-                    f"Error: node {resolved_node_id} is retracted (hidden from "
+                return SAVE_REFUSED, (
+                    f"Error: node {resolved_node_id} is {buried[existing.get('status')]} (hidden from "
                     "search, preserved for audit); updates are refused so a "
                     "buried fact is not revived silently. To restore it "
                     f"deliberately, call recall_save(node_id='{resolved_node_id}', "
                     "content=<the fact>, category=<its category>, "
-                    "restore_retracted=true) — or file the corrected fact as a "
+                    # Corrected first and buried later: the call needs both flags.
+                    + ("restore=true, " if replaced else "")
+                    + "restore_retracted=true) — or file the corrected fact as a "
                     "new node."
                 )
-            replaced = existing and (
-                existing.get("status") in ("contradicted", "superseded")
-                or existing.get("superseded_by")
-            )
             if replaced and not restore:
                 # An update must not silently revive a node a newer fact
                 # replaced. Refuse and name the successor.
                 successor = existing.get("superseded_by") or "(none recorded)"
-                return (
+                return SAVE_REFUSED, (
                     f"Error: node {resolved_node_id} is "
                     f"{existing.get('status')}; its successor is {successor}. "
                     "Update the successor instead, or to revive this node "
                     f"deliberately call recall_save(node_id='{resolved_node_id}', "
-                    "content=<the fact>, restore=true)."
+                    "content=<the fact>, restore=true"
+                    + (", restore_retracted=true)." if existing.get("status") in buried else ").")
                 )
             # Same rule as category: an omitted (None) tags/sources/confidence
             # on an update keeps the existing node's value instead of resetting
@@ -4706,7 +5197,7 @@ def recall_save(
                 node.created_at = existing.get("created_at", node.created_at)
                 node.version = existing.get("version", 1) + 1
                 node.lineage_id = existing.get("lineage_id", "") or existing["id"]
-                if not replaced and existing.get("status") != "retracted":
+                if not replaced and existing.get("status") not in buried:
                     # An update keeps the node's lifecycle fields; only a
                     # restore (or restore_retracted) makes it active again.
                     node.status = existing.get("status") or "active"
@@ -4715,7 +5206,7 @@ def recall_save(
             # Before anything is written: a fact the readers would leave out is refused, not saved out of sight.
             wrong = field_the_reader_refuses(node)
             if wrong:
-                return f"Error: {wrong} holds the wrong kind of value ({getattr(node, wrong)!r}). Nothing was saved."
+                return SAVE_REFUSED, f"Error: {wrong} holds the wrong kind of value ({getattr(node, wrong)!r}). Nothing was saved."
             # COMPUTE AND PACK THE VECTOR BEFORE THE NODE IS COMMITTED.
             # The operation that FAILS is the PACK, not the embed: on a width
             # mismatch embed() SUCCEEDS and returns a vector of the wrong width,
@@ -4807,19 +5298,20 @@ def recall_save(
 
         _invalidate_cache()
         was_retracted = bool(
-            existing and existing.get("status") == "retracted" and restore_retracted
+            existing and existing.get("status") in buried and restore_retracted
         ) or bool(replaced and restore)
         action = "re-activated" if was_retracted else ("updated" if existing else "saved")
+        outcome = SAVE_RESTORED if was_retracted else (SAVE_UPDATED if existing else SAVE_CREATED)
         emb_status = "embedded for vector search" if embedded else "saved without embeddings"
         version_tag = f", v{node.version}" if node.version > 1 else ""
-        return (
+        return outcome, (
             f"Knowledge node {action}: {node.id} ({node.category}, "
             f"confidence={node.confidence:.2f}{version_tag}). {emb_status}."
             + (f" {taken_out}" if taken_out else "")
             + (f" {conflict_note}" if conflict_note else "")
         )
     except Exception as exc:
-        return f"Knowledge save failed: {exc}"
+        return SAVE_FAILED, f"{SAVE_FAILED_PREFIX}{kind_and_line(exc, SAVE_HINT)}"
 
 
 def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
@@ -4938,15 +5430,19 @@ def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
                     node_id=stable_id,
                 )
 
-                # A refusal can end "Nothing was saved": it is an error before any word is looked for.
-                if not result.startswith("Error") and "saved" in result.lower():
+                # The save's outcome decides, never a word: a failure's text can hold "saved" (a path),
+                # and an update that got its vector says "updated" and no "saved".
+                if getattr(result, "outcome", None) in SAVE_WROTE_THE_FACT:
                     synced += 1
+                elif result.startswith(SAVE_FAILED_PREFIX):
+                    # The save's own handler puts its error's text after these words, and that can hold a library's
+                    # text (a proxy address, a stored text SQLite quotes); the error below is shown whole.
+                    failures.append(f"{md_file}: {SYNC_SAVE_FAILED_LINE}")
                 else:
                     failures.append(f"{md_file}: {result.strip().splitlines()[0] if result.strip() else 'recall_save returned nothing'}")
 
             except Exception as exc:
-                detail = str(exc).splitlines()[0] if str(exc) else ""
-                failures.append(f"{md_file}: {type(exc).__name__}" + (f": {detail}" if detail else ""))
+                failures.append(f"{md_file}: {error_kind_line(exc, SYNC_FILE_HINT)}")
 
     summary = (
         f"Memory sync {'FAILED' if failures else 'complete'}: {synced} synced, {skipped} skipped, "
@@ -4954,7 +5450,7 @@ def recall_sync_memory(memory_dirs: list[str] | None = None) -> str:
         f"Read {', '.join(str(d) for d in dirs) or 'no directory'}."
     )
     if failures:
-        raise RuntimeError(summary + "\n" + "\n".join(f"  {line}" for line in failures))
+        raise ShownRuntimeError(summary + "\n" + "\n".join(f"  {line}" for line in failures))
     return summary
 
 
@@ -4971,10 +5467,26 @@ def recall_remind(
 
     Args:
         action: "add" (create reminder), "list" (show all), "clear" (remove by id or all), "pending" (show pending).
-        text: Reminder text (required for "add").
-        reminder_id: Reminder ID (optional for "clear" — clears all if omitted).
-        sticky: If true, reminder persists across sessions instead of auto-clearing.
+        text: Reminder text (required for "add"). Clear, list and pending take no text: clear with
+            text is refused and clears nothing, it never finds a reminder by its words.
+        reminder_id: Reminder ID (optional for "clear" — clears all if omitted; an empty ID
+            clears nothing).
+        sticky: If true, reminder persists across sessions instead of auto-clearing. Clear
+            refuses it: sticky reminders are cleared by id.
     """
+    refused = ""
+    if action == "clear":
+        refused = _word_not_used(
+            action, {"text": text}, "reminder_id",
+            "No reminder was cleared. Find the id with action='list', then clear with reminder_id=<id>. "
+            "To clear all, give action='clear' alone.",
+        ) or _word_not_used(
+            action, {"sticky": sticky}, "reminder_id", "It cannot clear only the sticky ones. Clear them by id.",
+        )
+    elif action in ("list", "pending"):
+        refused = _word_not_used(action, {"text": text}, "no other words", "To save a reminder: action='add'.")
+    if refused:
+        return refused
     try:
         from synapt.recall.reminders import (
             add_reminder,
@@ -5084,11 +5596,18 @@ def recall_timeline(
 
     Args:
         query: Optional text query to filter arcs via FTS.
-        after: Only arcs ending after this date (ISO 8601).
-        before: Only arcs starting before this date (ISO 8601).
+        after: A day (2026-12-26) or a time (2026-12-26T14:00:00Z).
+            after: from this day on, the day itself included. before: up to this day, the day itself not
+            included. Days are UTC.
+            An arc is kept when it ends on or after the after bound and starts before the before bound.
+        before: Same reading as after; anything else is refused and nothing is searched.
         branch: Filter to arcs on a specific branch.
         max_results: Maximum number of arcs to return (default 10).
     """
+    try:
+        after, before = read_bounds(after, before)
+    except DateBoundError as exc:
+        return str(exc)
     index = _get_index()
     if index is None:
         return "No index found. Run `recall_build` first."
@@ -5621,6 +6140,37 @@ def recall_reload() -> str:
     )
 
 
+# What the tool door says of an error whose text it leaves out, after the error's kind. Our own words.
+DOOR_HINT = "its text is left out, as it can hold a network address or a stored text; call the tool again in a moment"
+# What the tool door says after a missing module's own text. Our own words.
+INSTALL_HINT = "install the package that provides it in the Python this server runs on, then start the server again"
+
+
+def _door_text(name: str, exc: Exception, arguments_title: str | None) -> str:
+    """What a failed tool call replies, from the ToolError FastMCP made of the tool's error (its ``__cause__``).
+
+    FastMCP replies "Error executing tool NAME: " and the error's whole text, and a text can hold anything: a stored
+    text SQLite quotes, a proxy address a library could not parse. Shown whole: recall's own refusals (ShownError),
+    pydantic's account of the caller's own arguments (an error of the model titled arguments_title, the title of
+    the tool's published input schema; another model's error can quote a stored value), and a ToolError with no cause
+    (FastMCP's own, such as an unknown tool). SQLite's words are kept as sqlite_error_text gives them, so a lock or a
+    full disk is still named. A missing module keeps its name, which the import system writes, and says what to
+    install: calling again changes nothing. Any other error, a plugin tool's too, shows its kind and DOOR_HINT.
+    """
+    from pydantic import ValidationError
+
+    cause = exc.__cause__
+    arguments = isinstance(cause, ValidationError) and arguments_title is not None and cause.title == arguments_title
+    if cause is None or arguments or isinstance(cause, ShownError):
+        return str(exc)
+    head = f"Error executing tool {name}: {type(cause).__name__}"
+    if isinstance(cause, sqlite3.Error):
+        return f"{head}: {sqlite_error_text(cause)}"
+    if isinstance(cause, ModuleNotFoundError):
+        return f"{head}: {cause}; {INSTALL_HINT}"
+    return f"{head} ({DOOR_HINT})"
+
+
 def _build_validating_fastmcp_class():
     """Build the ``ValidatingFastMCP`` class on first use.
 
@@ -5666,6 +6216,9 @@ def _build_validating_fastmcp_class():
         afterward (e.g. inside ``register_tools()``, which receives an
         already-built instance) has no effect; the handler reference was
         already captured at construction time.
+
+        It is also the door every failed call's reply passes, a plugin
+        tool's too: ``_door_text`` says what of the error is shown.
         """
 
         async def call_tool(self, name: str, arguments: dict) -> object:
@@ -5682,8 +6235,12 @@ def _build_validating_fastmcp_class():
             _call_started()  # counted, so an idle release never drops the index under a call
             try:
                 return await super().call_tool(name, arguments)
+            except ToolError as exc:
+                shown = _door_text(name, exc, (tool.inputSchema or {}).get("title") if tool is not None else None)
             finally:
                 _call_finished()
+            # Past the except block, so the error the text was cut from is neither chained nor its context.
+            raise ToolError(shown)
 
     return ValidatingFastMCP
 
@@ -5719,7 +6276,7 @@ def register_tools(mcp) -> None:
     mcp.tool()(_on_index_thread(recall_export))
     mcp.tool()(_on_index_thread(_marks_write(recall_import)))
     mcp.tool()(_on_index_thread(_with_directive_check(recall_stats)))
-    mcp.tool()(_on_index_thread(_marks_write(_with_directive_check(recall_journal), read_actions=frozenset({"read", "list", "pending"}))))
+    mcp.tool()(_on_index_thread(_marks_write(_with_directive_check(recall_journal), read_actions=frozenset({None, "read", "list", "pending"}))))
     mcp.tool()(_on_index_thread(_marks_write(_with_directive_check(recall_save))))
     mcp.tool()(_on_index_thread(_marks_write(recall_sync_memory)))
     mcp.tool()(_on_index_thread(_with_directive_check(recall_remind)))

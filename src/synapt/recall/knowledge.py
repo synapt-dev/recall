@@ -7,12 +7,16 @@ Nodes are also indexed in SQLite for FTS5 search.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import logging
 import math
+import os
+import sqlite3
+import stat
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -207,7 +211,7 @@ def _next_revision(prior: int | None) -> int:
     return 0 if prior is None else prior + 1
 
 
-def append_node(node: KnowledgeNode, path: Path | None = None) -> Path:
+def append_node(node: KnowledgeNode, path: Path | None = None, *, written: dict | None = None) -> Path:
     """Append a knowledge node to the JSONL file, stamping its ``revision``.
 
     THE REVISION IS STAMPED BY THE APPENDER, not by the callers, because a
@@ -235,6 +239,8 @@ def append_node(node: KnowledgeNode, path: Path | None = None) -> Path:
     Uses exclusive file locking (same pattern as journal.py). Two writers can
     still read the same maximum and append the same revision — they then tie, and
     ``_dedup_nodes`` resolves ties by file position, which is the later write.
+
+    *written*, when given, gets the record as it went into the file, with the revision it was stamped with.
     """
     path = path or _knowledge_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -246,6 +252,8 @@ def append_node(node: KnowledgeNode, path: Path | None = None) -> Path:
     from synapt.recall.journal import _open_locked
     with _open_locked(path, "a+") as f:  # a save that waited for a rewrite writes to the new file
         write_line(f, json.dumps(record))
+    if written is not None:
+        written.update(record)
     return path
 
 
@@ -417,6 +425,87 @@ def index_saved_facts(db, path: Path) -> tuple[int, int]:
     return len(changed), damaged
 
 
+def _index_words(index_dir: Path) -> dict[str, dict]:
+    """Each fact that another replaced, and the one that replaced it, as the index has them, by id.
+
+    The index is opened to read only: the session start asks here, and it writes nothing.
+    """
+    from synapt.recall.sharding import live_store_path
+    from synapt.recall.storage import RecallDB
+
+    path = live_store_path(index_dir)
+    if not path.exists():
+        return {}
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = [RecallDB._knowledge_dict_from_row(r) for r in conn.execute(
+            "WITH replaced AS (SELECT id, superseded_by FROM knowledge "
+            "WHERE status = 'contradicted' AND superseded_by != '') SELECT * FROM knowledge "
+            "WHERE id IN (SELECT id FROM replaced UNION SELECT superseded_by FROM replaced)")]
+    return {r["id"]: r for r in rows}
+
+
+def _corrections(facts: dict[str, KnowledgeNode], words: dict[str, dict]) -> list[KnowledgeNode]:
+    """The records *facts*, a file's, lacks of the corrections in *words*, an index's.
+
+    Up to 0.25.2 a confirmed correction went into the index only. The file kept the old fact as active and never got
+    the new one, so whatever read the file, or copied it over the index, brought the old fact back as true. A fact
+    is taken as corrected when the index has its successor, and the file holds nothing later about it: one the
+    person saved again after the correction stays. The text is the file's, the word on it the index's.
+    """
+    found: dict[str, KnowledgeNode] = {}
+    for word in words.values():
+        fact = facts.get(word["id"])
+        if (word["status"] != "contradicted" or word["superseded_by"] not in words or fact is None
+                or fact.status != "active" or _is_later(fact.updated_at, word["updated_at"])):
+            continue
+        kept = {k: word[k] for k in ("status", "superseded_by", "contradiction_note", "valid_until", "updated_at",
+                                     "lineage_id")}
+        found[fact.id] = KnowledgeNode.from_dict({**fact.to_dict(), **kept})
+        after = word["superseded_by"]                  # the new fact, and what replaced that one in its turn
+        while after in words and after not in facts and after not in found:
+            found[after] = KnowledgeNode.from_dict(words[after])
+            after = words[after]["superseded_by"]
+    return list(found.values())
+
+
+def _only_in_index(path: Path, nodes: list[KnowledgeNode], index_dir: Path) -> list[KnowledgeNode]:
+    """:func:`_corrections` of *nodes*, the facts read from *path*. An index that cannot be read has none."""
+    try:
+        words = _index_words(index_dir)
+        facts = {n.id: n for n in nodes}
+        if not _corrections(facts, words):
+            return []
+        # A fact left out because its newest line is damaged is no gap to fill: the index may hold an older word on it.
+        for gone in left_out(path).keys() - facts.keys():
+            words.pop(gone, None)
+        return _corrections(facts, words)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        logger.debug("The index could not be asked for corrections: %s", exc)
+        return []
+
+
+def with_corrections(path: Path, index_dir: Path) -> list[KnowledgeNode]:
+    """The facts of the file at *path*, with the corrections only the index has. Nothing is written."""
+    nodes = read_nodes(path)
+    return list({n.id: n for n in [*nodes, *_only_in_index(path, nodes, index_dir)]}.values())
+
+
+def carry_corrections(path: Path, index_dir: Path) -> int:
+    """Write the corrections only the index has into the file at *path*. Returns how many records were added.
+
+    To be called before the file is copied over the index or its facts are compared, and outside the file's lock:
+    each record is appended under it.
+    """
+    if not path.exists():
+        return 0
+    found = _only_in_index(path, read_nodes(path), index_dir)
+    # The new fact first: a stop in between leaves both, never neither.
+    for node in sorted(found, key=lambda n: n.status == "contradicted"):
+        append_node(node, path)
+    return len(found)
+
+
 _warned: set[tuple[str, int]] = set()
 
 
@@ -578,12 +667,41 @@ def _store_locked(path: Path, create: bool = False):
         yield f
 
 
-def _replace_store(f, path: Path, data: bytes) -> None:
+SET_ASIDE_NAME = "knowledge-set-aside.jsonl"
+# Mode bits mean nothing on Windows: the file takes the rights of its folder there.
+_MODES_APPLY = os.name != "nt"
+
+
+class SetAsideFailed(Exception):
+    """The file of set-aside facts could not be written, so the store was not rewritten. The text says why."""
+
+
+def set_aside_path(path: Path) -> Path:
+    """The file beside the knowledge file at *path* that keeps the facts a rewrite would have dropped."""
+    return path.with_name(SET_ASIDE_NAME)
+
+
+def _replace_store(f, path: Path, data: bytes, set_aside: list | None = None) -> None:
     """Put *data* in the place of the file at *path*, whose lock *f* holds (see :func:`_store_locked`).
 
+    Every rewrite of the store ends here, so the look for lost facts is made here and no road can leave it out: a
+    fact the file holds that *data* would drop, and that is no older version of the fact that stands (see
+    :func:`lost_facts`), is first written to the set-aside file. When that write fails, SetAsideFailed is raised and
+    the file at *path* is left as it was. The entries this call added go into *set_aside*.
+
     Windows does not rename over a file that is open, and the lock keeps it open, so there the file is rewritten in
-    place, as compact_journal does: a stop there can cut it short.
+    place, as compact_journal does: a stop there can cut it short. The set-aside file is written before that.
     """
+    lost = [e for e in lost_facts(path, data) if not _still_in(e, data)]
+    if lost:
+        added = _set_aside(lost, path)
+        if set_aside is not None:
+            set_aside.extend(added)
+    _put(f, path, data)
+
+
+def _put(f, path: Path, data: bytes) -> None:
+    """Put *data* in the place of the file at *path*, whose lock *f* holds; nothing is looked at."""
     from synapt.recall.journal import _RENAME_OVER_OPEN
 
     if _RENAME_OVER_OPEN:
@@ -595,6 +713,276 @@ def _replace_store(f, path: Path, data: bytes) -> None:
         f.truncate(0)
         f.write(data)
         f.flush()
+
+
+def lost_facts(path: Path, data: bytes = b"") -> list[dict]:
+    """The facts in the file at *path* that a rewrite keeping one record per id would drop, as set-aside entries.
+
+    Two facts made by a cut road (see :func:`_id_basis`) that begin alike share an id, and the later one stood in
+    place of the first; a rewrite then dropped the first one's words without a word. For each id, the fact that
+    stands is the one in *data*, the text about to be written, since a merge may bring another one than the file
+    holds; without one there, the record read last at its highest revision. The id's other records are grouped by
+    creation, their created_at; one with none is a creation of its own. The newest record of another creation is a
+    lost fact when its text cuts to the id and, cleaned by today's scrubber, is not the standing fact's text. An
+    edit keeps its created_at, so words a person changed are not kept. A fact only the archive of a merge holds is
+    in neither the file nor *data* when it does not stand: it is not looked for here, and the archive still has it. Where it cannot be told (no created_at, a save on a cut id)
+    the fact is set aside: a wrong entry costs one drop, a missed one is gone. An entry keeps its own record's status.
+    """
+    if not path.exists():
+        return []
+    from synapt.recall.scrub import scrub_text
+
+    by_id: dict[str, list[KnowledgeNode]] = {}
+    for _, _, node in _lines(path, {}):
+        if node is not None:
+            by_id.setdefault(node.id, []).append(node)
+    coming: dict[str, KnowledgeNode] = {}
+    for line in data.splitlines():
+        try:
+            node = KnowledgeNode.from_dict(json.loads(line))
+        except Exception:
+            continue
+        if isinstance(node.id, str) and node.id in by_id and _right_kinds(node):
+            coming[node.id] = node
+            by_id[node.id].append(node)
+    found: dict[str, dict] = {}
+    for node_id, nodes in by_id.items():
+        if len({n.content for n in nodes}) < 2:
+            continue
+        standing = coming.get(node_id) or _dedup_nodes(nodes)[0]
+        creations: dict = {}
+        for node in sorted(nodes, key=lambda n: n.revision):  # the newest of each creation is set last
+            creations[node.created_at or ("", node.content)] = node
+        here = standing.created_at or ("", standing.content)
+        clean = scrub_text(standing.content)
+        for made, node in creations.items():
+            if made == here or node.content == standing.content or _id_basis(node.content) != node_id:
+                continue
+            text = scrub_text(node.content)
+            if text != clean:
+                entry = _set_aside_entry(node_id, text, node.status, node.created_at, node.category,
+                                         {k: getattr(node, k) for k in CARRIED})
+                found.setdefault(entry["key"], entry)
+    return list(found.values())
+
+
+def _hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+# The parts of its record an entry carries besides its words, and the kind and default each has when it comes back.
+# An entry written before these were carried has none of them, and comes back with the defaults.
+CARRIED = ("confidence", "tags", "source_sessions", "source_turns", "valid_from", "valid_until")
+
+
+def _set_aside_entry(node_id: str, text: str, status: str, created_at: str, category: str,
+                     carried: dict | None = None) -> dict:
+    """An entry of the set-aside file for the cleaned *text* that stood under *node_id*.
+
+    It is keyed by the id and the text, so the same fact is set aside once: the first entry for a key is kept, and a
+    later one with other tags or another confidence adds nothing. It comes back under ``new_id``, the hash of its whole
+    text, which is the id a save gives it; a short fact that a longer one begins with cuts to its whole text, so there
+    that hash is the id it lost, and it takes one from its key. The parts of *carried* named in CARRIED go in as they
+    are, but the tags, which are words a person wrote, are cleaned by the same scrubber as the text.
+    """
+    from synapt.recall.scrub import scrub_text
+
+    key = _hash(f"{node_id}\0{text}")
+    new_id = hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+    entry = {"key": key, "id": node_id, "new_id": key[:12] if new_id == node_id else new_id, "status": status,
+             "created_at": created_at, "category": category, "chars": len(text), "text": text}
+    for name in CARRIED:
+        if carried and name in carried:
+            entry[name] = carried[name]
+    if isinstance(entry.get("tags"), list):
+        entry["tags"] = [scrub_text(t) if isinstance(t, str) else t for t in entry["tags"]]
+    return entry
+
+
+def _carried_back(entry: dict) -> dict:
+    """The parts of its record a set-aside *entry* gives the fact that comes back. A part of the wrong kind, as a
+    hand-edited file may hold, is left out, so the fact gets the default for it; nothing here raises."""
+    out: dict = {}
+    c = entry.get("confidence")
+    if isinstance(c, (int, float)) and not isinstance(c, bool) and 0 <= c <= 1:  # NaN fails both
+        out["confidence"] = float(c)
+    for name in ("tags", "source_sessions", "source_turns"):
+        if isinstance(entry.get(name), list):
+            out[name] = [v for v in entry[name] if isinstance(v, str)]
+    for name in ("valid_from", "valid_until"):
+        if isinstance(entry.get(name), str):
+            out[name] = entry[name]
+    return out
+
+
+def _entry_line(entry: dict) -> bytes:
+    return json.dumps(entry).encode("utf-8") + b"\n"
+
+
+def _still_in(entry: dict, data: bytes) -> bool:
+    """True when the words of *entry* are in *data*, the file about to be written: then nothing of it is lost."""
+    return json.dumps(entry["text"]).encode("utf-8") in data
+
+
+def _set_aside(entries: list[dict], path: Path) -> list[dict]:
+    """Add to the set-aside file beside *path* each of *entries* it does not hold yet; give back those added.
+
+    The file is made owner-only before a word is in it, and each write is flushed to the disk before the store is
+    replaced: a stop in between leaves an entry the next rewrite finds again and does not add twice. It has a lock of
+    its own, the store's lock (:func:`_store_locked`) on this file. Every writer of it takes that lock last and holds
+    no other while it waits for it (a rewrite of the store holds the store's lock; redact, restore and drop hold
+    none), so two writers wait for each other and neither loses an entry. Raises SetAsideFailed when it cannot write.
+    """
+    file = set_aside_path(path)
+    try:
+        os.close(os.open(file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))
+        with _store_locked(file, create=True) as held:
+            have = {e["key"] for e in _read_set_aside(file)}
+            added = list({e["key"]: e for e in entries if e["key"] not in have}.values())
+            if added:
+                stamp = datetime.now(timezone.utc).isoformat()
+                _append_entries(held, b"".join(_entry_line(dict(e, set_aside_at=stamp)) for e in added))
+    except OSError as exc:
+        raise SetAsideFailed(f"{file} could not be written ({exc.strerror or exc})") from exc
+    return added
+
+
+def _append_entries(held, data: bytes) -> None:
+    """Write *data* at the end of the set-aside file *held*, and to the disk, before anything else happens."""
+    # A write that was cut left a line with no end; the next entry starts on a line of its own.
+    torn = False
+    if held.seek(0, os.SEEK_END):
+        held.seek(-1, os.SEEK_END)
+        torn = held.read(1) != b"\n"
+    held.write(b"\n" * torn + data)
+    held.flush()
+    os.fsync(held.fileno())
+
+
+def _read_set_aside(file: Path) -> list[dict]:
+    """The entries of the set-aside file *file*; a line that holds none is passed over."""
+    return [e for _, e in _set_aside_lines(file) if e is not None]
+
+
+def _set_aside_lines(file: Path) -> list[tuple[bytes, dict | None]]:
+    """Each line of *file* that is not blank, as its bytes and its entry, or None when it holds none."""
+    if not file.exists():
+        return []
+    rows = []
+    for line in file.read_bytes().split(b"\n"):
+        if not line.strip():
+            continue
+        rows.append((line, _entry_of(line)))
+    return rows
+
+
+def _entry_of(line: bytes) -> dict | None:
+    """The entry a line of the set-aside file holds, or None."""
+    try:
+        entry = json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    fields = ("key", "id", "new_id", "status", "text")
+    return entry if isinstance(entry, dict) and all(isinstance(entry.get(k), str) for k in fields) else None
+
+
+def set_aside_damaged_line_numbers(file: Path) -> list[int]:
+    """The numbers of the lines of the set-aside file *file* that hold no entry; its reader passes over these."""
+    return [number for number, line in enumerate(file.read_bytes().split(b"\n"), 1)
+            if line.strip() and _entry_of(line) is None]
+
+
+def owner_only(file: Path) -> bool:
+    """True when *file* is read back as readable by its owner alone. Never where mode bits mean nothing."""
+    try:
+        return _MODES_APPLY and stat.S_IMODE(os.stat(file).st_mode) & 0o077 == 0
+    except OSError:
+        return False
+
+
+def edit_set_aside(path: Path, edit):
+    """Rewrite the set-aside file beside the knowledge file at *path* under its lock; give back what *edit* gives.
+
+    *edit* takes the entries and gives back the entries to keep and its answer. A line that holds no entry is kept as
+    it was. Two entries that come to one key are written once. No file: *edit* is not called and None is given back.
+    On Windows the file is rewritten in place (see :func:`_replace_store`), so a stop there can cut it short.
+    """
+    file = set_aside_path(path)
+    with _store_locked(file) as held:
+        if held is None:
+            return None
+        rows = _set_aside_lines(file)
+        keep, answer = edit([e for _, e in rows if e is not None])
+        lines = {e["key"]: _entry_line(e) for e in keep}
+        data = b"".join(line + b"\n" for line, e in rows if e is None) + b"".join(lines.values())
+        _put(held, file, data)
+    return answer
+
+
+def set_aside_note(entries: list[dict], path: Path) -> str:
+    """The line a person reads when a rewrite of the knowledge file at *path* set *entries* aside, or "".
+
+    Ids and counts only, never a word of a fact: the line goes to logs and to an agent too.
+    """
+    if not entries:
+        return ""
+    offered = [e["new_id"] for e in entries if e["status"] == "active"]
+    parts = []
+    if offered:
+        parts.append(f"{len(offered)} earlier fact(s) set aside, because a later fact took the id: "
+                     f"{', '.join(offered)}; see 'synapt recall hidden'.")
+    if len(entries) > len(offered):
+        parts.append(f"{len(entries) - len(offered)} earlier fact(s) that were no longer active (retracted, forgotten "
+                     "or replaced) kept aside with that status; they are not offered back.")
+    if owner_only(set_aside_path(path)):
+        parts.append("Only you can read the file.")
+    return "Knowledge: " + " ".join(parts)
+
+
+def set_aside_facts(project_dir: Path | None = None) -> list[dict]:
+    """The facts a rewrite set aside in the store of *project_dir*, oldest first."""
+    return _read_set_aside(set_aside_path(_knowledge_path(project_dir)))
+
+
+def drop_set_aside(new_id: str, project_dir: Path | None = None) -> bool:
+    """Remove the set-aside fact named *new_id*, the last saved copy of it. False when no entry has that id.
+
+    The session transcript the fact came from may still be in the store and hold its words; this does not look there.
+    """
+    def drop(entries):
+        return [e for e in entries if e["new_id"] != new_id], any(e["new_id"] == new_id for e in entries)
+
+    return bool(edit_set_aside(_knowledge_path(project_dir), drop))
+
+
+def restore_set_aside(new_id: str, project_dir: Path | None = None) -> tuple[str, dict | None]:
+    """Bring the set-aside fact named *new_id* back as a fact of its own, under that id, into the file and the index.
+
+    Gives back what happened and the entry: "back"; "already", when a fact with that id and these words stands (the
+    entry is taken out); "refused", when the entry is no active fact (its status says what it is); "taken", when
+    another fact holds that id; "unknown", when no entry has that id.
+    """
+    kn_path = _knowledge_path(project_dir)
+    entry = next((e for e in _read_set_aside(set_aside_path(kn_path)) if e["new_id"] == new_id), None)
+    if entry is None:
+        return "unknown", None
+    if entry["status"] != "active":
+        return "refused", entry
+    there = next((n for n in read_nodes(kn_path) if n.id == new_id), None)
+    if there is not None and (there.content != entry["text"] or there.status != "active"):
+        return "taken", entry
+    if there is None:
+        now = datetime.now(timezone.utc).isoformat()
+        category = entry.get("category")
+        fields = {"confidence": 0.5, **_carried_back(entry)}
+        append_node(KnowledgeNode(
+            id=new_id, content=entry["text"], category=category if category in VALID_CATEGORIES else "fact",
+            created_at=entry.get("created_at") or now, updated_at=now, **fields), kn_path)
+        from synapt.recall.consolidate import _sync_knowledge_to_db
+        _sync_knowledge_to_db(project_dir, kn_path)
+    # Taken out only once the fact is in the file: a stop before this leaves an entry the next restore finds back.
+    edit_set_aside(kn_path, lambda entries: ([e for e in entries if e["key"] != entry["key"]], None))
+    return ("back" if there is None else "already"), entry
 
 
 def _read_all_nodes(path: Path) -> list[KnowledgeNode]:
@@ -671,9 +1059,14 @@ def update_node(
 
     Returns True if the node was found and updated.
     """
+    return update_node_record(node_id, updates, path) is not None
+
+
+def update_node_record(node_id: str, updates: dict, path: Path | None = None) -> dict | None:
+    """:func:`update_node`, giving back the record it wrote (its revision and updated_at), or None."""
     path = path or _knowledge_path()
     if not path.exists():
-        return False
+        return None
     nodes = _dedup_nodes(_read_all_nodes(path))
     target = None
     for n in nodes:
@@ -681,7 +1074,7 @@ def update_node(
             target = n
             break
     if target is None:
-        return False
+        return None
 
     d = target.to_dict()
     d.update(updates)
@@ -689,8 +1082,9 @@ def update_node(
     # `revision` is NOT stamped here: append_node stamps it from the file, so
     # this path and every other appender share one authority.
     updated = KnowledgeNode.from_dict(d)
-    append_node(updated, path)
-    return True
+    written: dict = {}
+    append_node(updated, path, written=written)
+    return written
 
 
 def batch_update_nodes(
@@ -739,11 +1133,13 @@ def batch_update_nodes(
     return len(to_append)
 
 
-def compact_knowledge(path: Path | None = None) -> int:
+def compact_knowledge(path: Path | None = None, set_aside: list | None = None) -> int:
     """Physically dedup knowledge.jsonl.
 
     Reads all entries, deduplicates by id (keeps latest updated_at),
-    and rewrites the file atomically.
+    and rewrites the file atomically. A fact the rewrite would drop although
+    it is no older version of the one that stands is set aside first, and
+    its entry goes into *set_aside* (see :func:`_replace_store`).
 
     Returns the number of duplicate entries removed.
     """
@@ -759,7 +1155,7 @@ def compact_knowledge(path: Path | None = None) -> int:
         deduped.sort(key=lambda n: n.created_at)
         buf = io.BytesIO()
         _write_kept(buf, deduped, kept)
-        _replace_store(held, path, buf.getvalue())
+        _replace_store(held, path, buf.getvalue(), set_aside)
     return removed
 
 
@@ -803,6 +1199,7 @@ def dedup_knowledge_nodes(
     embedding_threshold: float = 0.85,
     merged_pairs: list | None = None,
     lookalikes: list | None = None,
+    set_aside: list | None = None,
 ) -> int:
     """Merge active knowledge nodes that say the same words.
 
@@ -816,7 +1213,8 @@ def dedup_knowledge_nodes(
     2. **Embedding cosine** >= embedding_threshold (default 0.85).
     A pair either signal flags is compared with _same_fact; a pair that
     passes is merged, any other is appended to lookalikes (when given)
-    as (content, content) and left in place.
+    as (content, content) and left in place. set_aside (when given) gets
+    the entries its rewrite set aside (see :func:`_replace_store`).
 
     On a merge the older node is marked status="contradicted" with
     superseded_by pointing to the newer survivor. Source sessions from
@@ -996,7 +1394,7 @@ def dedup_knowledge_nodes(
             final.sort(key=lambda n: n.created_at)
             buf = io.BytesIO()
             _write_kept(buf, final, kept)
-            _replace_store(held, kn_path, buf.getvalue())
+            _replace_store(held, kn_path, buf.getvalue(), set_aside)
         # The rewrite above changed node statuses and the survivor's sources in
         # the jsonl only. Search and quick read the DB, so without this a
         # merged duplicate stays active there (and is served beside its
@@ -1045,6 +1443,106 @@ def format_dedup_pairs(pairs: list, joiner: str, limit: int = 5) -> list[str]:
     return lines
 
 
+# The decision-log action the tool writes when it puts a fact down with this status itself.
+_TOOL_MARK_ACTION = {"superseded": "auto-supersede", "contradicted": "contradict"}
+
+
+def tool_marks(decision_log_path: Path) -> dict:
+    """(fact id, action) -> the tool's marks of that fact in the decision log at *decision_log_path*.
+
+    Each mark is ``(revision, updated_at, time)``. A line the tool writes now names the record its mark wrote: the
+    fact's revision and updated_at there (``existing_revision``, ``existing_updated_at``). A line written before
+    that has neither, and gives ``(None, None, time)``. A log that cannot be read gives no marks.
+    """
+    marks: dict = {}
+    try:
+        with open(decision_log_path, encoding="utf-8", errors="replace", newline="") as f:
+            lines = f.read().split("\n")
+    except OSError:
+        return marks
+    for raw in lines:
+        try:
+            entry = json.loads(raw)
+            when = datetime.fromisoformat(entry["timestamp"])
+        except (ValueError, KeyError, TypeError, RecursionError):
+            continue
+        if not isinstance(entry, dict) or entry.get("action") not in _TOOL_MARK_ACTION.values():
+            continue
+        if not isinstance(entry.get("existing_id"), str):  # a damaged line: a list or an object is no key
+            continue
+        if "existing_revision" in entry:
+            mark = (entry["existing_revision"], entry.get("existing_updated_at"), when)
+        else:
+            mark = (None, None, when)
+        marks.setdefault((entry.get("existing_id"), entry["action"]), []).append(mark)
+    return marks
+
+
+def _marked_by_tool(node: KnowledgeNode, marks: dict) -> bool:
+    """True when a mark in *marks* (see :func:`tool_marks`) wrote the record *node* is now.
+
+    A line with a revision counts only for the record of that revision and updated_at: a person's later write
+    takes a higher revision, whatever the clock says, and a line from another store names a record this one never
+    wrote. Only a line from before the revision was written is matched by time: at or after the fact's updated_at.
+    """
+    for revision, stamp, when in marks.get((node.id, _TOOL_MARK_ACTION[node.status]), ()):
+        if revision is not None:
+            if type(revision) is int and revision == node.revision and stamp == node.updated_at:
+                return True
+            continue
+        try:
+            if when >= datetime.fromisoformat(node.updated_at):
+                return True
+        except (ValueError, TypeError):
+            continue
+    return False
+
+
+def put_down_word(node: KnowledgeNode, marks: dict) -> str | None:
+    """How a fact a person may have put down is named, or None when it may come back.
+
+    Retracted and forgotten are a person's acts. Superseded and contradicted are also written by the tool
+    (the contradict with no index, a dedup merge, the containment mark of older code); a decision-log line of that
+    mark says the tool did it (see :func:`_marked_by_tool`). Without one nobody can tell, so the fact stays down.
+    """
+    if node.status == "retracted":
+        return "retracted"
+    if node.status == "archived":
+        return "forgotten"
+    if node.status not in _TOOL_MARK_ACTION:
+        return None
+    if node.status == "contradicted" and (node.contradiction_note or "").startswith("Merged ("):
+        return None
+    if _marked_by_tool(node, marks):
+        return None
+    return f"{node.status}, by whom is not recorded"
+
+
+def put_down_twin(nodes: list[KnowledgeNode], text: str, marks: dict) -> tuple[KnowledgeNode, str] | None:
+    """The put-down fact whose words *text* repeats, with its word (see :func:`put_down_word`), or None.
+
+    *nodes* is every fact of the store, all statuses, as the caller read it; *marks* comes from :func:`tool_marks`.
+    An ACTIVE fact with the same words wins: then the words were said again since, and nothing is left alone.
+    The words decide, never the id alone.
+    """
+    from synapt.recall.consolidate import _same_fact_words
+
+    words = _same_fact_words(text)
+    if not words:
+        return None
+    found = None
+    for node in nodes:
+        if _same_fact_words(node.content) != words:
+            continue
+        if node.status == "active":
+            return None
+        if found is None:
+            word = put_down_word(node, marks)
+            if word:
+                found = (node, word)
+    return found
+
+
 def hidden_by_merge(project_dir: Path | None = None) -> list[tuple[KnowledgeNode, KnowledgeNode, KnowledgeNode]]:
     """Facts an older dedup hid although their words differ from the one that hid them.
 
@@ -1079,9 +1577,35 @@ def hidden_by_merge(project_dir: Path | None = None) -> list[tuple[KnowledgeNode
     return found
 
 
+def put_down_unrecorded(project_dir: Path | None = None) -> list[tuple[KnowledgeNode, KnowledgeNode | None]]:
+    """Superseded or contradicted facts that consolidate leaves alone: no decision-log line says the tool put them down.
+
+    A person may have (a correction, a review that turned the fact down), or the tool did and its log was lost; see
+    :func:`put_down_word`. A fact :func:`hidden_by_merge` lists is not listed here. Returns ``(fact, replaced_by)``,
+    where ``replaced_by`` is the fact named in its ``superseded_by``, or None.
+    """
+    kn_path = _knowledge_path(project_dir)
+    if not kn_path.exists():
+        return []
+    by_id = {n.id: n for n in _dedup_nodes(_read_all_nodes(kn_path))}
+    marks = None
+    found = []
+    for node in by_id.values():
+        if node.status not in _TOOL_MARK_ACTION:
+            continue
+        if marks is None:
+            marks = tool_marks(kn_path.parent / "dedup_decisions.jsonl")
+        if put_down_word(node, marks) is None:
+            continue
+        found.append((node, by_id.get(node.superseded_by or "")))
+    found.sort(key=lambda t: t[0].created_at)
+    return found
+
+
 def restore_hidden(node_id: str, project_dir: Path | None = None) -> bool:
-    """Bring back ONE fact listed by ``hidden_by_merge``; False if it is not listed."""
-    if node_id not in {h.id for h, _, _ in hidden_by_merge(project_dir)}:
+    """Bring back ONE fact listed by ``hidden_by_merge`` or ``put_down_unrecorded``; False if it is in neither."""
+    listed = {h.id for h, _, _ in hidden_by_merge(project_dir)} | {n.id for n, _ in put_down_unrecorded(project_dir)}
+    if node_id not in listed:
         return False
     kn_path = _knowledge_path(project_dir)
     update_node(

@@ -26,6 +26,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 from synapt.recall.usage import (
     UsageEvent,
@@ -34,21 +35,27 @@ from synapt.recall.usage import (
     now_iso as usage_now_iso,
 )
 from synapt.recall.journal import (
+    MIN_NEW_ENTRIES,
     JournalEntry,
     _journal_path,
     _read_all_entries,
     _dedup_entries,
 )
 from synapt.recall.knowledge import (
+    carry_corrections,
     KnowledgeNode,
+    SetAsideFailed,
     _knowledge_path,
     _new_id,
     append_node,
     batch_update_nodes,
     dedup_knowledge_nodes,
+    put_down_twin,
     read_nodes,
     compute_confidence,
+    tool_marks,
     update_node,
+    update_node_record,
 )
 from synapt.recall.clustering import _jaccard
 from synapt.recall.scrub import scrub_text, strip_markdown_formatting
@@ -398,6 +405,15 @@ class ConsolidationResult:
     # Groups that failed in MAX_GROUP_TRIES runs: all of them, and those that got there in this run.
     groups_set_aside: int = 0
     groups_newly_set_aside: int = 0
+    # More entries than most_entries were new, so nothing was sent.
+    held_back: bool = False
+    # Taken entries whose words changed since. They are not sent again.
+    taken_changed: int = 0
+    # Said when the list of taken entries could not be read.
+    taken_note: str = ""
+    # Facts the model said again that a person may have put down: one line each, the id and the call that
+    # brings it back, never the words.
+    left_alone: list[str] = field(default_factory=list)
 
     @property
     def groups_failed(self) -> int:
@@ -1375,6 +1391,21 @@ def _same_fact(a: str, b: str) -> bool:
     return bool(wa) and wa == wb
 
 
+def _restore_call(node: KnowledgeNode) -> str:
+    """The one call that brings *node* back, as the save tool takes it; the person fills in the words."""
+    # The save tool asks for one flag for a replaced fact and another for a retracted or forgotten one. A fact
+    # that was corrected and then retracted keeps its successor, so it needs both.
+    buried = node.status in ("retracted", "archived")
+    args = [f"node_id={json.dumps(node.id)}", "content=<the fact>"]
+    if buried:
+        args.append(f"category={json.dumps(node.category)}")
+    if node.superseded_by or not buried:
+        args.append("restore=true")
+    if buried:
+        args.append("restore_retracted=true")
+    return f"recall_save({', '.join(args)})"
+
+
 # Cached embedding provider for inline dedup (loaded once per process).
 _inline_emb_provider = None
 _inline_emb_loaded = False
@@ -1667,6 +1698,7 @@ def _log_dedup_decision(
     contradiction_note: str = "",
     negative_pairs: list[dict] | None = None,
     reason: str = "",
+    marked: dict | None = None,
 ) -> None:
     """Append one pairwise decision to the dedup decisions JSONL file.
 
@@ -1678,6 +1710,9 @@ def _log_dedup_decision(
     ``"chronology_contest"`` (section 10's contested-memory-lifecycle escalation: judge
     flags CONFLICT, no direction is auto-applied) — matching guard 6's own precedent of
     logging *why*, not just *what*.
+
+    *marked* is the record a mark of the tool wrote to the existing fact: its revision and updated_at go on the
+    line, so a reader can tell that record from a person's later one (knowledge.tool_marks).
     """
     entry = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -1699,6 +1734,9 @@ def _log_dedup_decision(
         entry["negative_pairs"] = negative_pairs
     if reason:
         entry["reason"] = reason
+    if marked:
+        entry["existing_revision"] = marked.get("revision")
+        entry["existing_updated_at"] = marked.get("updated_at")
 
     try:
         from synapt.recall._filelock import lock_exclusive
@@ -2080,6 +2118,7 @@ def _merge_filter_counts(total: "ConsolidationResult", part: "ConsolidationResul
     room = _REJECTED_PREVIEW_MAX - len(total.rejected_preview)
     if room > 0:
         total.rejected_preview.extend(part.rejected_preview[:room])
+    total.left_alone.extend(part.left_alone)
 
 
 def _create_beside(knowledge_path: "Path", content: str, **fields) -> KnowledgeNode:
@@ -2138,6 +2177,38 @@ def _apply_consolidation_result(
     # Index existing nodes by ID for lookups
     existing_by_id = {n.id: n for n in existing_nodes}
 
+    # What a person put down does not come back by itself: no create or contradict here writes
+    # words a person retracted, forgot, or (as far as the record tells) superseded. existing_nodes
+    # holds active facts only, so every fact is read from the file, once, when first asked.
+    store_nodes: list[KnowledgeNode] | None = None
+    marks: dict = {}
+
+    def _put_down_twin(text: str) -> "tuple[KnowledgeNode, str] | None":
+        nonlocal store_nodes, marks
+        if store_nodes is None:
+            store_nodes = read_nodes(knowledge_path)
+            marks = tool_marks(decision_log_path or knowledge_path.parent / "dedup_decisions.jsonl")
+        return put_down_twin(store_nodes, text, marks)
+
+    def _leave_alone(found: "tuple[KnowledgeNode, str]", text_category: str) -> None:
+        # No words of the fact, nor of the candidate, which are the same words: a person may have
+        # put it down for its words, the line goes into a transcript, and export carries the log.
+        twin, word = found
+        line = f"Left alone, {word}: {twin.id}. To bring it back: {_restore_call(twin)}"
+        result.left_alone.append(line)
+        logger.info("%s", line)
+        if decision_log_path:
+            _log_dedup_decision(
+                decision_log_path,
+                action="left-alone",
+                candidate_content="",
+                candidate_category=text_category,
+                existing_id=twin.id,
+                source=f"put-down-{twin.status}",
+                session_ids=cluster_sessions,
+                reason=_restore_call(twin),
+            )
+
     for raw_node in nodes_list:
         if not isinstance(raw_node, dict):
             continue
@@ -2167,6 +2238,14 @@ def _apply_consolidation_result(
 
         if not content:
             continue
+
+        # Asked before the filters, which print what they turn away: words a person put down are
+        # neither written nor printed again.
+        if action in ("create", "contradict"):
+            twin = _put_down_twin(content)
+            if twin is not None:
+                _leave_alone(twin, category)
+                continue
 
         if not _create_content_passes_filters(
             content, content_profile, is_create=(action == "create"),
@@ -2255,7 +2334,7 @@ def _apply_consolidation_result(
                 )
             elif target:
                 # Legacy path (no DB): auto-apply contradiction
-                update_node(
+                marked = update_node_record(
                     target.id,
                     {"status": "contradicted", "contradiction_note": contradiction_note},
                     knowledge_path,
@@ -2276,7 +2355,8 @@ def _apply_consolidation_result(
                 new_node.valid_from = candidate_valid_from or cluster_valid_from or now
                 if candidate_valid_until:
                     new_node.valid_until = candidate_valid_until
-                update_node(target.id, {"superseded_by": new_node.id}, knowledge_path)
+                # The second write is the record the mark leaves; the log line names it.
+                marked = update_node_record(target.id, {"superseded_by": new_node.id}, knowledge_path) or marked
                 append_node(new_node, knowledge_path)
                 result.nodes_created += 1
             else:
@@ -2285,6 +2365,7 @@ def _apply_consolidation_result(
             if decision_log_path and target:
                 _log_dedup_decision(
                     decision_log_path,
+                    marked=None if db is not None else marked,
                     action="contradict-queued" if db else "contradict",
                     candidate_content=content,
                     candidate_category=category,
@@ -2321,6 +2402,12 @@ def _apply_consolidation_result(
                  if n.status == "active" and _same_fact(content, n.content)),
                 None,
             )
+            if best_match is None:
+                # A corroborate of an id no active fact holds lands here as a create.
+                twin = _put_down_twin(content)
+                if twin is not None:
+                    _leave_alone(twin, category)
+                    continue
             best_sim = 1.0 if best_match else 0.0
             best_method = "same-words" if best_match else "jaccard"
             all_sims: list[tuple[float, KnowledgeNode]] = []
@@ -4287,11 +4374,12 @@ def consolidate(
     model: str | None = None,
     dry_run: bool = False,
     force: bool = False,
-    min_entries: int = 3,
+    min_entries: int = MIN_NEW_ENTRIES,
     adapter_path: str = "",
     content_profile=None,
     explicit_journal_path: Path | None = None,
     explicit_knowledge_path: Path | None = None,
+    most_entries: int | None = None,
 ) -> ConsolidationResult:
     """Run memory consolidation: extract knowledge from journal entries.
 
@@ -4306,6 +4394,8 @@ def consolidate(
         adapter_path: Optional LoRA adapter for knowledge extraction.
         explicit_journal_path: Override journal path (for temp dirs / eval adapters).
         explicit_knowledge_path: Override knowledge path (for temp dirs / eval adapters).
+        most_entries: Send nothing when more entries than this would go to the model;
+            the result says how many (held_back).
 
     Returns:
         Summary of what was created/corroborated/contradicted.
@@ -4368,11 +4458,14 @@ def consolidate(
         asleep = {id(e) for _, g in aside for e in g}
         rich_entries = [e for e in rich_entries if id(e) not in asleep]
 
-    # Filter by last consolidation timestamp (unless --force)
+    # New is what no run took, not what is newer than the mark: an entry enriched or backfilled later
+    # keeps an older time. Entries of kept groups go by their own road above.
+    took, result.taken_note, list_ok = _taken_entries(project_dir, all_rich, refs, write=not dry_run)
+    result.taken_changed = sum(
+        1 for e in all_rich if took.get((e.session_id, e.timestamp), _entry_hash(e)) != _entry_hash(e))
     if not force:
-        last_ts = _get_last_consolidation_ts(project_dir)
-        if last_ts:
-            rich_entries = [e for e in rich_entries if e.timestamp > last_ts]
+        rich_entries = [e for e in rich_entries
+                        if (e.session_id, e.timestamp) not in took and (e.session_id, e.timestamp) not in refs]
 
     # Too few new entries wait for more, as before, and hold the mark where it is.
     enough_new = len(rich_entries) >= min_entries
@@ -4401,8 +4494,12 @@ def consolidate(
     if dry_run:
         _print_dry_run(rich_entries, clusters, journal_path)
         return result
+    if most_entries is not None and len(rich_entries) > most_entries:
+        result.held_back = True
+        return result
 
     # Load existing knowledge for context
+    carry_corrections(kn_path, project_index_dir(project_dir))
     existing_nodes = read_nodes(kn_path, status="active")
     decision_path = _dedup_decisions_path(project_dir)
 
@@ -4607,6 +4704,12 @@ def consolidate(
         result.groups_newly_set_aside = sum(n >= MAX_GROUP_TRIES for n, _ in still_failed)
         result.groups_set_aside += result.groups_newly_set_aside
         still_failed += aside
+        # What went through joins the list where the mark would have passed it: a kept group always,
+        # a new entry only when the mark moves. That is every new entry the run looked at, one in no
+        # group too, less the failed groups. While a journal of the store cannot be read, no list is written.
+        not_read = {id(e) for part in failed for e in part}
+        went_kept = [e for g in kept_groups for e in g if id(e) not in not_read and list_ok]
+        went_all = [e for e in rich_entries if id(e) not in not_read and list_ok]
 
         # Sync knowledge.jsonl → SQLite when nodes were modified OR when
         # the knowledge file has nodes that may not be in SQLite yet
@@ -4618,19 +4721,23 @@ def consolidate(
             # The mark passes every entry written so far, so the groups it would pass over are
             # saved with it. When too few new entries were there to be read, it stays.
             if enough_new:
-                _set_last_consolidation_ts(project_dir, still_failed, read_at)
+                _set_last_consolidation_ts(project_dir, still_failed, read_at, took, went_all, all_rich)
             else:
-                _save_failed_groups(project_dir, still_failed)
+                _save_failed_groups(project_dir, still_failed, took, went_all, all_rich)
 
             # Post-consolidation dedup — merges facts that say the same words
             # and that the inline check missed (e.g. nodes created within the
             # same batch). Look-alikes stay; content-type-aware thresholds
             # only decide which pairs are compared.
             _jt, _ct = _get_dedup_thresholds(content_profile)
-            merged = dedup_knowledge_nodes(
-                threshold=_jt, project_dir=project_dir,
-                embedding_threshold=_ct,
-            )
+            try:
+                merged = dedup_knowledge_nodes(
+                    threshold=_jt, project_dir=project_dir,
+                    embedding_threshold=_ct,
+                )
+            except SetAsideFailed as exc:
+                logger.warning("Post-consolidation dedup NOT DONE, the store is as it was: %s", exc)
+                merged = 0
             if merged:
                 logger.info(
                     "Post-consolidation dedup merged %d duplicate(s)", merged,
@@ -4652,7 +4759,7 @@ def consolidate(
             # Collection extraction: find entity groups across sessions
             if not _env_flag("SYNAPT_DISABLE_ENTITY_COLLECTION"):
                 collections_created = extract_collections(
-                    project_dir, model=model, adapter_path=adapter_path,
+                    project_dir, model=model, adapter_path=adapter_path, into=result,
                 )
                 if collections_created:
                     result.nodes_created += collections_created
@@ -4661,7 +4768,7 @@ def consolidate(
             # all the same, for the count. A run without a working model changes nothing, except that
             # --force also reads entries older than the mark, which only this list brings to the next run.
             if clusters and (ran or force):
-                _save_failed_groups(project_dir, still_failed)
+                _save_failed_groups(project_dir, still_failed, took, went_kept, all_rich)
             if clusters and kn_path.exists() and kn_path.stat().st_size > 0:
                 _sync_knowledge_to_db(project_dir, kn_path)
     finally:
@@ -4675,6 +4782,7 @@ def extract_collections(
     project_dir: Path | None = None,
     model: str | None = None,
     adapter_path: str = "",
+    into: ConsolidationResult | None = None,
 ) -> int:
     """Extract entity-collection knowledge nodes from existing knowledge.
 
@@ -4682,7 +4790,7 @@ def extract_collections(
     knowledge nodes to find groups of 3+ similar entities across sessions,
     then creates "collection" category nodes that enumerate them.
 
-    Returns number of collection nodes created.
+    Returns number of collection nodes created. The lines of facts it left alone go into *into*.
     """
     model = _resolve_consolidation_model(model)
     if _env_flag("SYNAPT_DISABLE_ENTITY_COLLECTION"):
@@ -4749,9 +4857,13 @@ def extract_collections(
 
     # Apply results — only create/corroborate, use the standard apply function
     dummy_cluster: list[JournalEntry] = []  # No journal entries for collection pass
+    # With the decision log, so a fact this pass puts down has its line, and may come back.
     collection_result = _apply_consolidation_result(
         parsed, existing_nodes, dummy_cluster, kn_path,
+        decision_log_path=_dedup_decisions_path(project_dir),
     )
+    if into is not None:
+        into.left_alone.extend(collection_result.left_alone)
 
     if collection_result.nodes_created:
         logger.info("Extracted %d collection node(s)", collection_result.nodes_created)
@@ -4785,6 +4897,21 @@ def _group_refs(groups: list[tuple[int, list[JournalEntry]]]) -> str:
     return json.dumps([[n, [[e.session_id, e.timestamp] for e in group]] for n, group in groups])
 
 
+def _parse_failed(raw: str | None, db_path: Path) -> list[list]:
+    """The stored failed groups; none when the note is damaged, and that is logged."""
+    try:
+        groups = json.loads(raw or "[]")
+    except (ValueError, RecursionError):
+        groups = None
+    if isinstance(groups, list) and all(
+            isinstance(g, list) and len(g) == 2 and type(g[0]) is int and isinstance(g[1], list)
+            and all(isinstance(r, list) and len(r) == 2 and all(isinstance(x, str) for x in r) for r in g[1])
+            for g in groups):
+        return groups
+    logger.warning("The failed groups in %s could not be read; none are kept", db_path)
+    return []
+
+
 def _get_failed_groups(project_dir: Path) -> list[list]:
     """Read the groups earlier runs could not read: [failed runs, [[session_id, timestamp], ...]]."""
     from synapt.recall.sharding import live_store_path
@@ -4795,7 +4922,7 @@ def _get_failed_groups(project_dir: Path) -> list[list]:
         from synapt.recall.storage import RecallDB
         db = RecallDB(db_path)
         try:
-            return json.loads(db.get_metadata(_FAILED_GROUPS_KEY) or "[]")
+            return _parse_failed(db.get_metadata(_FAILED_GROUPS_KEY), db_path)
         finally:
             db.close()
     except Exception as exc:
@@ -4816,8 +4943,230 @@ def _groups_from_refs(refs: list[list], entries: list[JournalEntry]) -> list[tup
     return groups
 
 
-def _save_failed_groups(project_dir: Path, groups: list[tuple[int, list[JournalEntry]]]) -> None:
-    """Replace the list of groups kept for the next run."""
+_TAKEN_KEY = "consolidation_taken"  # [[session_id, timestamp, hash of the words], ...] of entries a run took
+
+
+def _entry_hash(e: JournalEntry) -> str:
+    words = [e.focus, e.done, e.decisions, e.next_steps]
+    return hashlib.sha256(json.dumps(words, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _parse_taken(raw: str) -> dict[tuple[str, str], str]:
+    """The stored list as {(session_id, timestamp): hash}. Raises ValueError when it is damaged."""
+    rows = json.loads(raw)
+    if not isinstance(rows, list) or not all(
+            isinstance(r, list) and len(r) == 3 and all(isinstance(x, str) for x in r) for r in rows):
+        raise ValueError("not a list of [session, time, hash]")
+    return {(sid, ts): h for sid, ts, h in rows}
+
+
+def _filled_from_mark(mark: str, rich: list[JournalEntry], refs: set) -> dict[tuple[str, str], str]:
+    """What a store with a mark and no list took: rich entries at or before the mark, less those of failed groups."""
+    if not mark:
+        return {}
+    return {(e.session_id, e.timestamp): _entry_hash(e) for e in rich
+            if e.timestamp <= mark and (e.session_id, e.timestamp) not in refs}
+
+
+def _read_consolidation_meta(db_path: Path) -> tuple[str, list, str | None]:
+    """The mark, the failed groups and the raw list of a store; empty when there is none."""
+    if not db_path.exists():
+        return "", [], None
+    from synapt.recall.storage import RecallDB
+    db = RecallDB(db_path)
+    try:
+        failed = _parse_failed(db.get_metadata(_FAILED_GROUPS_KEY), db_path)
+        return db.get_metadata("last_consolidation_ts") or "", failed, db.get_metadata(_TAKEN_KEY)
+    finally:
+        db.close()
+
+
+def _taken_entries(project_dir: Path, rich: list[JournalEntry], refs: set,
+                   write: bool = False) -> tuple[dict, str, bool]:
+    """The entries earlier runs took, a note when the list could not be read, and whether a list may be written.
+
+    A store an older version consolidated has a mark and no list: the rich entries at or before the mark, in
+    every journal of the store, count as taken. A damaged list counts the same way, and says so. With *write*
+    that list is written at once. A journal that cannot be read leaves the list unwritten, by this run too.
+    """
+    from synapt.recall.sharding import live_store_path
+    db_path = live_store_path(project_index_dir(project_dir))
+    try:
+        mark, _, raw = _read_consolidation_meta(db_path)
+    except Exception as exc:
+        logger.warning("Could not read the consolidation state: %s", error_kind_line(exc, "unreadable"))
+        return {}, (f"The consolidation state could not be read ({error_kind_line(exc, 'unreadable')}); "
+                    "every entry counts as new."), True
+    note = ""
+    if raw is not None:
+        try:
+            return _parse_taken(raw), "", True
+        except (ValueError, RecursionError) as exc:
+            note = (f"The list of entries consolidation took could not be read "
+                    f"({error_kind_line(exc, 'not a list of entries')}); entries up to the last run's time count "
+                    "as taken, and the list is written again from them.")
+    if not mark:
+        return {}, note, True
+    store_rich = list(rich)
+    for journal in sorted(project_index_dir(project_dir).parent.glob("worktrees/*/journal.jsonl")):
+        try:
+            entries = _read_all_entries(journal)
+        except OSError as exc:
+            logger.warning("The journal %s could not be read: %s", journal, error_kind_line(exc, "unreadable"))
+            return _filled_from_mark(mark, store_rich, refs), (
+                f"The journal {journal} could not be read; entries up to the last run's time count as taken, "
+                "and no list of taken entries is written until it can be."), False
+        store_rich += [e for e in _dedup_entries(entries) if e.has_rich_content()]
+    filled = _filled_from_mark(mark, store_rich, refs)
+    if write:
+        try:
+            from synapt.recall.storage import RecallDB
+            db = RecallDB(db_path)
+            try:
+                _set_taken(db, filled, [])
+            finally:
+                db.close()
+        except Exception as exc:
+            logger.warning("Could not write the list of taken entries: %s", error_kind_line(exc, "unwritable"))
+    return filled, note, True
+
+
+def _set_taken(db, taken: dict, went: list[JournalEntry]) -> None:
+    """Write the list as stored now, with *taken* and *went* added: what another run listed since this one read it stays."""
+    try:
+        rows = _parse_taken(db.get_metadata(_TAKEN_KEY) or "[]")
+    except (ValueError, RecursionError):
+        rows = {}
+    rows.update(taken)
+    rows.update({(e.session_id, e.timestamp): _entry_hash(e) for e in went})
+    db.set_metadata(_TAKEN_KEY, json.dumps([[sid, ts, h] for (sid, ts), h in rows.items()]))
+
+
+def _set_failed(db, db_path: Path, groups: list[tuple[int, list[JournalEntry]]], own: list[JournalEntry]) -> None:
+    """Write *groups*, and each stored group of which *own*, this run's journal, holds no entry, as it stood.
+
+    A run gives back what it does not own: another worktree's failed group keeps its place and its count.
+    The note is read again here, so a group another run saved meanwhile stays too.
+    """
+    exact = {(e.session_id, e.timestamp) for e in own}
+    sessions = {e.session_id for e in own if e.session_id}
+    stored = _parse_failed(db.get_metadata(_FAILED_GROUPS_KEY), db_path)
+    others = [g for g in stored if not any((sid, ts) in exact or sid in sessions for sid, ts in g[1])]
+    db.set_metadata(_FAILED_GROUPS_KEY, json.dumps(json.loads(_group_refs(groups)) + others))
+
+
+class Waiting(NamedTuple):
+    """What waits for the next plain run: new entries, entries of failed groups tried again, what it sends,
+    and whether the new entries wait for more."""
+    new: int = 0
+    retry: int = 0
+    sent: int = 0
+    few: bool = False
+
+
+def entries_waiting(project_dir: Path | None = None) -> Waiting:
+    """What the next plain run would do, chosen as consolidate() chooses.
+
+    New entries are those no run took, less groups set aside; they go once MIN_NEW_ENTRIES are new, those in a
+    group only. Entries of failed groups tried again go whatever the number, and an entry in both counts as theirs.
+    """
+    journal_path = _journal_path(project_dir)
+    if not journal_path.exists():
+        return Waiting()
+    rich = [e for e in _dedup_entries(_read_all_entries(journal_path)) if e.has_rich_content()]
+    saved = _get_failed_groups(project_dir)
+    refs = {(sid, ts) for _, ref in saved for sid, ts in ref}
+    kept = [(n if all((e.session_id, e.timestamp) in refs for e in g) else 0, g)
+            for n, g in _groups_from_refs(saved, rich)]
+    aside = {id(e) for n, g in kept if n >= MAX_GROUP_TRIES for e in g}
+    retry = {id(e) for n, g in kept if n < MAX_GROUP_TRIES for e in g}
+    taken, _, _ = _taken_entries(project_dir, rich, refs)
+    new = [e for e in rich if id(e) not in aside
+           and (e.session_id, e.timestamp) not in taken and (e.session_id, e.timestamp) not in refs]
+    shown = sum(1 for e in new if id(e) not in retry)
+    enough = len(new) >= MIN_NEW_ENTRIES
+    grouped = {id(e) for c in cluster_journal_entries(new) for e in c} if enough else set()
+    return Waiting(shown, len(retry), len(retry | grouped), bool(shown) and not enough)
+
+
+def _count(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+def waiting_line(w: Waiting) -> str:
+    """The import's line. Empty for none: it warns of a cost, and none waits."""
+    if not (w.new or w.retry):
+        return ""
+    parts = ([_count(w.new, "new entry", "new entries")] if w.new else []) + (
+        [_count(w.retry, "entry of groups that failed", "entries of groups that failed")] if w.retry else [])
+    verb = "waits" if w.new + w.retry == 1 else "wait"
+    line = f"Imported journal: {' and '.join(parts)} {verb} for consolidation; "
+    if not w.sent:
+        if w.few:
+            return line + f"new entries go to the model once {MIN_NEW_ENTRIES} are new."
+        return line + "none is in a group, so the next `synapt recall consolidate` sends none to the model."
+    line += f"the next `synapt recall consolidate` sends up to {w.sent} to the model"
+    return line + (f"; new entries go once {MIN_NEW_ENTRIES} are new." if w.few else ".")
+
+
+def taking_line(result: ConsolidationResult) -> str:
+    """The run's line. Empty when it took nothing."""
+    if not result.entries_processed:
+        return ""
+    return (f"Consolidation takes {_count(result.entries_processed, 'entry', 'entries')} "
+            f"in {_count(result.clusters_found, 'group', 'groups')}.")
+
+
+def merged_consolidation_state(own_db: Path, own_journals: list[Path],
+                               other_db: Path, other_journals: list[Path]) -> dict[str, str]:
+    """The consolidation metadata of two stores merged: what either took, and the failed groups of both.
+
+    Each side's list counts; a side with a mark and no list took its rich entries up to its own mark, read from
+    its own journals; a side with neither took nothing. A failed group loses what the other side took. The own
+    mark stays, and a store with none takes the other side's: once the list is there it decides nothing, but an
+    older version reading a store that took one passes over the own entries up to it.
+    """
+    def side(db_path: Path, journals: list[Path]) -> tuple[str, list, dict | None]:
+        mark, failed, raw = _read_consolidation_meta(db_path)
+        refs = {(sid, ts) for _, ref in failed for sid, ts in ref}
+        if raw is not None:
+            try:
+                return mark, failed, _parse_taken(raw)
+            except (ValueError, RecursionError):
+                logger.warning("The list of taken entries in %s could not be read; its mark is used", db_path)
+        if not mark:
+            return mark, failed, None
+        rich = [e for j in journals if j.is_file()
+                for e in _dedup_entries(_read_all_entries(j)) if e.has_rich_content()]
+        return mark, failed, _filled_from_mark(mark, rich, refs)
+
+    own_mark, own_failed, own_taken = side(own_db, own_journals)
+    other_mark, other_failed, other_taken = side(other_db, other_journals)
+    if own_taken is None and other_taken is None and not (own_failed or other_failed):
+        return {}
+    taken = {**(other_taken or {}), **(own_taken or {})}
+
+    def less(groups: list, took: dict | None) -> list:
+        out = []
+        for n, ref in groups:
+            ref = [[sid, ts] for sid, ts in ref if (sid, ts) not in (took or {})]
+            if ref:
+                out.append([n, ref])
+        return out
+
+    failed = less(own_failed, other_taken)
+    failed += [g for g in less(other_failed, own_taken) if g not in failed]
+    meta = {_FAILED_GROUPS_KEY: json.dumps(failed),
+            _TAKEN_KEY: json.dumps([[sid, ts, h] for (sid, ts), h in taken.items()])}
+    if own_mark or other_mark:
+        meta["last_consolidation_ts"] = own_mark or other_mark
+    return meta
+
+
+def _save_failed_groups(project_dir: Path, groups: list[tuple[int, list[JournalEntry]]],
+                        taken: dict | None = None, went: list[JournalEntry] = (),
+                        own: list[JournalEntry] = ()) -> None:
+    """Replace the groups of *own* kept for the next run; add *went* to the taken entries."""
     from synapt.recall.sharding import live_store_path
     db_path = live_store_path(project_index_dir(project_dir))
     if not db_path.exists():
@@ -4826,7 +5175,9 @@ def _save_failed_groups(project_dir: Path, groups: list[tuple[int, list[JournalE
         from synapt.recall.storage import RecallDB
         db = RecallDB(db_path)
         try:
-            db.set_metadata(_FAILED_GROUPS_KEY, _group_refs(groups))
+            if went:
+                _set_taken(db, taken or {}, went)
+            _set_failed(db, db_path, groups, own)
         finally:
             db.close()
     except Exception as exc:
@@ -4835,10 +5186,11 @@ def _save_failed_groups(project_dir: Path, groups: list[tuple[int, list[JournalE
 
 def _set_last_consolidation_ts(
     project_dir: Path, failed_groups: list[tuple[int, list[JournalEntry]]] = (), read_at: str = "",
+    taken: dict | None = None, went: list[JournalEntry] = (), own: list[JournalEntry] = (),
 ) -> None:
     """Write *read_at*, the time the journal was read (default: now), as last consolidation timestamp.
 
-    *failed_groups* are written first: if that fails the mark stays, and their entries are still new.
+    *failed_groups* and the taken entries with *went* are written first: if that fails the mark stays.
     """
     from synapt.recall.sharding import live_store_path
     index_dir = project_index_dir(project_dir)
@@ -4848,7 +5200,9 @@ def _set_last_consolidation_ts(
     try:
         from synapt.recall.storage import RecallDB
         db = RecallDB(db_path)
-        db.set_metadata(_FAILED_GROUPS_KEY, _group_refs(failed_groups))
+        if went:
+            _set_taken(db, taken or {}, went)
+        _set_failed(db, db_path, failed_groups, own)
         db.set_metadata("last_consolidation_ts", read_at or datetime.now(timezone.utc).isoformat())
         db.close()
     except Exception:
@@ -4862,6 +5216,11 @@ def _sync_knowledge_to_db(project_dir: Path | None, kn_path: Path) -> None:
     own default) -- the type hint previously said ``Path``, but the function
     always worked correctly with ``None`` at runtime since it does nothing
     but forward the argument to project_index_dir; widened to match.
+
+    The lock a save takes on the file is held from the read to the end of the
+    index write. Without it a save landing in between wrote the file and the
+    index, and this then wrote over the index what it had read before it.
+    Now such a save waits, and writes both stores after this.
     """
     from synapt.recall.sharding import live_store_path
     index_dir = project_index_dir(project_dir)
@@ -4869,13 +5228,18 @@ def _sync_knowledge_to_db(project_dir: Path | None, kn_path: Path) -> None:
     if not db_path.exists():
         return
     try:
+        from synapt.recall.knowledge import _store_locked
         from synapt.recall.storage import RecallDB
-        nodes = read_nodes(kn_path)
-        if not nodes:
-            return
-        db = RecallDB(db_path)
-        db.save_knowledge_nodes([n.to_dict() for n in nodes])
-        db.close()
+        carry_corrections(kn_path, index_dir)
+        with _store_locked(kn_path) as held:
+            if held is None:
+                return
+            nodes = read_nodes(kn_path)
+            if not nodes:
+                return
+            db = RecallDB(db_path)
+            db.save_knowledge_nodes([n.to_dict() for n in nodes])
+            db.close()
     except Exception as exc:
         logger.warning("Failed to sync knowledge to DB: %s", exc)
 

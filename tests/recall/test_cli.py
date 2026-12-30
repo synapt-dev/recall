@@ -139,7 +139,7 @@ def test_install_global_hooks_creates_entries(tmp_path):
     assert "PreCompact" in settings["hooks"]
 
     session_start = settings["hooks"]["SessionStart"][0]
-    assert session_start["matcher"] == "startup|resume|clear|fork"
+    assert session_start["matcher"] == "startup|resume|clear|compact|fork"
     assert session_start["hooks"][0]["command"] == "synapt recall hook session-start"
 
     # Verify PreCompact uses the synapt recall hook command (not a shell script)
@@ -237,7 +237,7 @@ def test_install_global_hooks_moves_session_start_off_catch_all(tmp_path):
         for hook in matcher["hooks"]
     ]
     assert commands == [
-        ("startup|resume|clear|fork", "synapt recall hook session-start"),
+        ("startup|resume|clear|compact|fork", "synapt recall hook session-start"),
     ]
 
 
@@ -254,7 +254,7 @@ def test_install_global_hooks_persists_duplicate_catch_all_cleanup(tmp_path):
             "SessionStart": [
                 {"matcher": "", "hooks": [command]},
                 {
-                    "matcher": "startup|resume|clear|fork",
+                    "matcher": "startup|resume|clear|compact|fork",
                     "hooks": [command],
                 },
             ],
@@ -289,7 +289,7 @@ def test_install_global_hooks_persists_duplicate_catch_all_cleanup(tmp_path):
         for hook in matcher["hooks"]
     ]
     assert commands == [
-        ("startup|resume|clear|fork", "synapt recall hook session-start"),
+        ("startup|resume|clear|compact|fork", "synapt recall hook session-start"),
     ]
 
 

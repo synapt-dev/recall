@@ -61,7 +61,7 @@ def test_attachment_route_serves_file(tmp_path):
     attachment.write_bytes(b"pngbytes")
 
     with patch("synapt.dashboard.app._channels_dir", return_value=channels_dir):
-        client = TestClient(create_app())
+        client = TestClient(create_app(), base_url="http://127.0.0.1:8420")
         resp = client.get("/api/attachments/attachments/m_abc/shot.png")
 
     assert resp.status_code == 200
@@ -85,7 +85,7 @@ def test_post_message_accepts_attachment_upload(tmp_path):
 
     with patch("synapt.dashboard.app.channel_post", side_effect=fake_post), \
          patch("synapt.recall.channel.channel_join", side_effect=fake_join):
-        client = TestClient(create_app())
+        client = TestClient(create_app(), base_url="http://127.0.0.1:8420")
         resp = client.post(
             "/api/post/dev",
             data={"message": "", "name": "Layne"},
@@ -107,7 +107,7 @@ def test_join_route_registers_dashboard_presence():
         return "joined"
 
     with patch("synapt.recall.channel.channel_join", side_effect=fake_join):
-        client = TestClient(create_app())
+        client = TestClient(create_app(), base_url="http://127.0.0.1:8420")
         resp = client.post("/api/join/dev", data={"name": "Layne"})
 
     assert resp.status_code == 200

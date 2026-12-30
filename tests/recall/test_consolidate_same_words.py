@@ -303,15 +303,14 @@ def test_a_fact_held_for_review_is_not_credited_by_its_restatement(project, monk
 
 def test_a_retracted_fact_said_again_is_not_credited(project, monkeypatch):
     """The pass is given active facts only, so a retracted one never reaches the lookup and gets
-    no credit. Its words give the same id, so the new fact is written under it and is active
-    again."""
+    no credit. Nor is it written again under its id: a person put it down, and it is left alone."""
     old = _save(project, DEPLOY)
     update_node(old.id, {"status": "retracted"}, _knowledge_path(project))
     result, _ = _run(monkeypatch, project, DEPLOY, project_dir=project)
-    assert (result.nodes_created, result.nodes_corroborated) == (1, 0)
+    assert (result.nodes_created, result.nodes_corroborated) == (0, 0)
     nodes = read_nodes(_knowledge_path(project))
-    assert [(n.id, n.status) for n in nodes] == [(old.id, "active")]
-    assert sorted(nodes[0].source_sessions) == SESSIONS
+    assert [(n.id, n.status) for n in nodes] == [(old.id, "retracted")]
+    assert [line.split(".")[0] for line in result.left_alone] == [f"Left alone, retracted: {old.id}"]
 
 
 # Longer than the 300 characters a fact's id is made from, so what follows does not change the id.

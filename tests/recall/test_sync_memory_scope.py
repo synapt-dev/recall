@@ -195,3 +195,40 @@ def test_each_refusal_of_a_wrong_kind_is_an_error_of_the_sync(seats, refusal):
             _sync(home, seat_a)
 
     assert "0 synced" in str(err.value) and refusal in str(err.value), str(err.value)
+
+
+# A made-up text in the place a library's words would be; no row prints more of a reply than whether it is there.
+FOREIGN = "QZFOREIGN made-up library text"
+
+
+def test_a_failed_save_is_named_in_our_words_and_the_error_is_shown_whole(seats):
+    """The save's own handler puts its error's text after "Knowledge save failed: "; the sync line leaves it out."""
+    from synapt._models._utils import ShownError
+    from synapt.recall.server import SAVE_FAILED_PREFIX, SYNC_SAVE_FAILED_LINE
+
+    home, _config, seat_a, _seat_b, a_dir, _b_dir = seats
+    _memory_file(a_dir, "failed")
+
+    with patch("synapt.recall.server.recall_save", return_value=SAVE_FAILED_PREFIX + FOREIGN):
+        with pytest.raises(RuntimeError) as err:
+            _sync(home, seat_a)
+
+    message = str(err.value)
+    assert FOREIGN not in message, "the save's error text is in the sync's error"
+    assert f"{a_dir / 'failed.md'}: {SYNC_SAVE_FAILED_LINE}" in message, message
+    assert isinstance(err.value, ShownError)
+
+
+def test_an_error_reading_a_file_shows_its_kind_and_what_to_check(seats):
+    from synapt.recall.server import SYNC_FILE_HINT
+
+    home, _config, seat_a, _seat_b, a_dir, _b_dir = seats
+    _memory_file(a_dir, "unread")
+
+    with patch("yaml.safe_load", side_effect=RuntimeError(FOREIGN)):
+        with pytest.raises(RuntimeError) as err:
+            _sync(home, seat_a)
+
+    message = str(err.value)
+    assert FOREIGN not in message, "the error's text is in the sync's error"
+    assert f"{a_dir / 'unread.md'}: RuntimeError: {SYNC_FILE_HINT}" in message, message

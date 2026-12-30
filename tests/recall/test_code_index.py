@@ -15,6 +15,7 @@ red instead of merely being slower.
 from __future__ import annotations
 
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -581,7 +582,7 @@ def test_primitive_imports_nothing_from_premium_or_the_memory_layer():
 # --------------------------------------------------------------------------
 # Parser stack absent — a defect on the released 0.24.0, tracked privately.
 #
-# tree-sitter-language-pack is optional (the ``code-index`` extra; a plain
+# tree-sitter is optional (the ``code-index`` extra; a plain
 # ``pip install synapt`` does not carry it). Before this fix, a missing stack
 # made _get_parser() return None once per file, and index_repo() turned each
 # None into its own generic "<path>: could not be parsed" — indistinguishable
@@ -603,13 +604,13 @@ def _reset_parser_stack_cache():
 def test_missing_parser_stack_reports_one_clear_error_not_one_per_file(
     repo: Path, db: Path, monkeypatch, _reset_parser_stack_cache
 ):
-    """The bug, pinned: simulate tree-sitter-language-pack being absent (a
+    """The bug, pinned: simulate tree-sitter being absent (a
     fresh install without the ``code-index`` extra) via ``sys.modules``, and
     assert ONE clear, named signal for the whole run — not five generic
     "could not be parsed" lines, one per fixture file."""
     import sys
 
-    monkeypatch.setitem(sys.modules, "tree_sitter_language_pack", None)
+    monkeypatch.setitem(sys.modules, "tree_sitter", None)
 
     stats = index_repo(repo, db, repo="demo")
 
@@ -617,7 +618,7 @@ def test_missing_parser_stack_reports_one_clear_error_not_one_per_file(
     assert stats.symbols == 0
     assert stats.imports == 0
     assert len(stats.errors) == 1, stats.errors
-    assert "tree-sitter-language-pack" in stats.errors[0]
+    assert "tree-sitter is not installed" in stats.errors[0]
     assert "code-index" in stats.errors[0]
 
 
@@ -652,11 +653,11 @@ def test_missing_parser_stack_does_not_poison_the_index_for_a_later_run(
 
     from synapt.recall import code_index
 
-    had_key = "tree_sitter_language_pack" in sys.modules
-    prior_value = sys.modules.get("tree_sitter_language_pack")
+    had_key = "tree_sitter" in sys.modules
+    prior_value = sys.modules.get("tree_sitter")
     try:
         # Run 1: stack missing.
-        sys.modules["tree_sitter_language_pack"] = None
+        sys.modules["tree_sitter"] = None
         code_index._PARSER_STACK_AVAILABLE = None
 
         stats1 = index_repo(repo, db, repo="demo")
@@ -673,9 +674,9 @@ def test_missing_parser_stack_does_not_poison_the_index_for_a_later_run(
         # Run 2: stack present again (real module, no longer blocked), same
         # db, same unchanged files on disk.
         if had_key:
-            sys.modules["tree_sitter_language_pack"] = prior_value
+            sys.modules["tree_sitter"] = prior_value
         else:
-            del sys.modules["tree_sitter_language_pack"]
+            del sys.modules["tree_sitter"]
         code_index._PARSER_STACK_AVAILABLE = None
 
         stats2 = index_repo(repo, db, repo="demo")
@@ -688,18 +689,18 @@ def test_missing_parser_stack_does_not_poison_the_index_for_a_later_run(
         )
     finally:
         if had_key:
-            sys.modules["tree_sitter_language_pack"] = prior_value
+            sys.modules["tree_sitter"] = prior_value
         else:
-            sys.modules.pop("tree_sitter_language_pack", None)
+            sys.modules.pop("tree_sitter", None)
 
 
 def test_a_missing_grammar_for_one_file_does_not_poison_it_once_the_grammar_arrives(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch
 ):
     """Per-file analog of the whole-stack poison above (recall#943). The stack
-    can be present while THIS file's grammar is unavailable — an unbundled
-    language, or a partial extra — in which case _get_parser() returns None for
-    it even though parser_stack_missing is False. Before the fix, index_repo
+    can be present while THIS file's grammar is unavailable — its package not
+    installed, or a partial extra — in which case _get_parser() raises
+    ParserUnavailable for it even though parser_stack_missing is False. Before the fix, index_repo
     still wrote the file's REAL content_hash with empty symbols, so a later run
     (grammar now available, same unchanged bytes) saw "unchanged" and skipped
     it forever. Two runs, same db, same file on disk: grammar absent, then
@@ -712,13 +713,11 @@ def test_a_missing_grammar_for_one_file_does_not_poison_it_once_the_grammar_arri
     (src / "m.py").write_text("def alpha():\n    return 1\n")
     db = tmp_path / "code.db"
 
-    real_get_parser = code_index._get_parser
-    # Run 1: this file's grammar unavailable (stack itself is present).
-    code_index._get_parser = lambda lang: None
-    try:
+    # Run 1: this file's grammar package not installed (stack itself is present).
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "tree_sitter_python", None)
+        m.setattr(code_index, "_LANGUAGES", {})
         stats1 = index_repo(src, db, repo="demo")
-    finally:
-        code_index._get_parser = real_get_parser
 
     assert stats1.parser_stack_missing is False, (
         "this is the per-grammar case, not the whole-stack case — the stack is present"
@@ -726,6 +725,7 @@ def test_a_missing_grammar_for_one_file_does_not_poison_it_once_the_grammar_arri
     assert stats1.files_indexed == 0, (
         "a file whose grammar is unavailable must not be counted as indexed"
     )
+    assert "tree-sitter-python is not installed" in stats1.missing_parsers["python"]
 
     # Run 2: grammar available again, same db, same unchanged file on disk.
     stats2 = index_repo(src, db, repo="demo")

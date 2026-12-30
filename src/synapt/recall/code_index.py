@@ -27,6 +27,7 @@ that claim is measurable instead of asserted.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import os
 import sqlite3
 import time
@@ -65,6 +66,21 @@ SUPPORTED_LANGUAGES = ("python", "typescript", "javascript", "rust", "go")
 #: ``tsx`` is a distinct tree-sitter grammar but the same language to a reader,
 #: so it is parsed with its own parser and stored under ``typescript``.
 LANG_ALIAS = {"tsx": "typescript"}
+
+#: tree-sitter language name -> (module, function returning its language,
+#: the package that carries it). Each package ships its parser compiled in its
+#: own wheel, so nothing is fetched at first use.
+GRAMMAR_PACKAGES: dict[str, tuple[str, str, str]] = {
+    "python": ("tree_sitter_python", "language", "tree-sitter-python"),
+    "typescript": ("tree_sitter_typescript", "language_typescript", "tree-sitter-typescript"),
+    "tsx": ("tree_sitter_typescript", "language_tsx", "tree-sitter-typescript"),
+    "javascript": ("tree_sitter_javascript", "language", "tree-sitter-javascript"),
+    "rust": ("tree_sitter_rust", "language", "tree-sitter-rust"),
+    "go": ("tree_sitter_go", "language", "tree-sitter-go"),
+}
+
+#: uv drops an extra that is not named again, so a person with synapt[all] must name that one.
+INSTALL_HINT = "uv tool install 'synapt[code-index]' (or the extra you installed, or pip install it in a virtualenv)"
 
 #: Node types that declare a symbol, mapped to the kind we record.
 #:
@@ -190,10 +206,13 @@ class IndexStats:
     imports: int = 0
     rows_written: int = 0
     errors: list[str] = field(default_factory=list)
-    #: True when tree-sitter-language-pack (the ``code-index`` extra) could
-    #: not be imported at all, distinct from a genuine per-file parse
-    #: failure — see the module-level note above _parser_stack_available().
+    #: True when tree-sitter (the ``code-index`` extra) could not be imported
+    #: at all, distinct from a genuine per-file parse failure — see the
+    #: module-level note above _parser_stack_available().
     parser_stack_missing: bool = False
+    #: tree-sitter language name -> why its parser could not be loaded, for
+    #: each language this run met without a parser. Its files are not indexed.
+    missing_parsers: dict[str, str] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------
@@ -209,13 +228,13 @@ _PARSER_STACK_AVAILABLE: bool | None = None
 
 
 def _parser_stack_available() -> bool:
-    """Whether tree-sitter-language-pack (the ``code-index`` extra) can be
-    imported at all. Cached at module level — see ``_PARSER_STACK_AVAILABLE``.
+    """Whether tree-sitter (the ``code-index`` extra) can be imported at all.
+    Cached at module level — see ``_PARSER_STACK_AVAILABLE``.
     """
     global _PARSER_STACK_AVAILABLE
     if _PARSER_STACK_AVAILABLE is None:
         try:
-            import tree_sitter_language_pack  # noqa: F401
+            import tree_sitter  # noqa: F401
         except ImportError:
             _PARSER_STACK_AVAILABLE = False
         else:
@@ -223,25 +242,44 @@ def _parser_stack_available() -> bool:
     return _PARSER_STACK_AVAILABLE
 
 
+class ParserUnavailable(Exception):
+    """No parser for one language; the message says which, why, and what to install."""
+
+
+#: Languages loaded so far this process. Only successes are kept, so a package
+#: installed while a server runs is found on its next index pass.
+_LANGUAGES: dict[str, Any] = {}
+
+
+def _missing_parser_reason(lang: str, package: str, module: str, exc: BaseException) -> str:
+    kind = type(exc).__name__
+    if isinstance(exc, ModuleNotFoundError) and exc.name in (module, "tree_sitter"):
+        absent = package if exc.name == module else "tree-sitter"
+        return f"no parser for {lang}: {absent} is not installed ({kind}); install it with {INSTALL_HINT}"
+    return f"no parser for {lang}: {package} failed to load ({kind}: {exc}); reinstall it with {INSTALL_HINT}"
+
+
 def _get_parser(lang: str):
-    """Return a parser, or ``None`` when the grammar is unavailable.
+    """Return a parser for ``lang``, or raise ParserUnavailable with the reason.
 
     Imported lazily so that importing this module — and the rest of recall —
     does not require the tree-sitter stack to be installed. Whether the
-    absence is the whole package missing or just this one grammar name is
-    not this function's concern — index_repo() asks _parser_stack_available()
-    separately, once, to tell those two cases apart.
+    whole stack is missing is not this function's concern — index_repo() asks
+    _parser_stack_available() separately, once, to tell those cases apart.
     """
-    if not _parser_stack_available():
-        return None
+    if lang not in GRAMMAR_PACKAGES:
+        raise ParserUnavailable(f"no parser for {lang}: no package carries it")
+    module, func, package = GRAMMAR_PACKAGES[lang]
     try:
-        from tree_sitter_language_pack import get_parser
-    except ImportError:  # pragma: no cover - _parser_stack_available() already checked this
-        return None
-    try:
-        return get_parser(lang)
-    except Exception:  # pragma: no cover - unknown grammar name
-        return None
+        from tree_sitter import Language, Parser
+
+        language = _LANGUAGES.get(lang)
+        if language is None:
+            language = Language(getattr(importlib.import_module(module), func)())
+            _LANGUAGES[lang] = language
+        return Parser(language)
+    except Exception as exc:
+        raise ParserUnavailable(_missing_parser_reason(lang, package, module, exc)) from exc
 
 
 def _node_name(node: Any, lang: str) -> str | None:
@@ -361,8 +399,9 @@ def _parse_file(path: Path, lang: str) -> tuple[list[tuple], list[tuple[str, int
     generated files, fixtures of deliberately broken source, and binaries that
     happen to carry a source extension.
     """
-    parser = _get_parser(lang)
-    if parser is None:
+    try:
+        parser = _get_parser(lang)
+    except ParserUnavailable:
         return None
     try:
         source = path.read_bytes()
@@ -383,6 +422,9 @@ def _parse_file(path: Path, lang: str) -> tuple[list[tuple], list[tuple[str, int
         collected.append((local_id, parent_id, name, kind, line_start, line_end, signature))
         return local_id
 
+    # The node tables are keyed by the language a reader knows; a tsx tree has
+    # the same nodes as a typescript one.
+    lang = LANG_ALIAS.get(lang, lang)
     try:
         _walk_symbols(tree.root_node, lang, source, None, None, emit)
         imports = _extract_imports(tree.root_node, lang)
@@ -510,9 +552,8 @@ def index_repo(
                 # poisoning the index against ever actually being built.
                 if not stack_missing_reported:
                     stats.errors.append(
-                        "tree-sitter-language-pack is not installed — code "
-                        "indexing is disabled; install with "
-                        "uv tool install 'synapt[code-index]' (or pip install it in a virtualenv)"
+                        "tree-sitter is not installed — code indexing is "
+                        f"disabled; install with {INSTALL_HINT}"
                     )
                     stack_missing_reported = True
                 continue
@@ -532,17 +573,20 @@ def index_repo(
                 stats.files_skipped += 1
                 continue
 
-            if _get_parser(grammar) is None:
+            if grammar not in stats.missing_parsers:
+                try:
+                    _get_parser(grammar)
+                except ParserUnavailable as exc:
+                    stats.missing_parsers[grammar] = str(exc)
+            if grammar in stats.missing_parsers:
                 # Per-file analog of the whole-stack guard above: the stack is
-                # present but THIS file's grammar is unavailable (an unbundled
-                # language, or a partial extra). Writing its real content_hash
-                # with empty symbols would make a later run — once the grammar
-                # arrives, same bytes — see "unchanged" and skip it forever.
-                # No write at all, and not counted as indexed; the next run
-                # re-attempts it. (recall#943)
-                stats.errors.append(
-                    f"{rel}: no grammar available for {grammar!r} — not indexed"
-                )
+                # present but THIS file's parser is unavailable (its package
+                # missing or broken). Writing its real content_hash with empty
+                # symbols would make a later run — once the parser arrives,
+                # same bytes — see "unchanged" and skip it forever. No write
+                # at all, and not counted as indexed; the next run re-attempts
+                # it. (recall#943)
+                stats.errors.append(f"{rel}: {stats.missing_parsers[grammar]} — not indexed")
                 continue
 
             parsed = _parse_file(source_path, grammar)

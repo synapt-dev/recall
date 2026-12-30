@@ -1,8 +1,9 @@
 """LangChain integration for synapt recall memory.
 
 Thin wrapper that re-exports SynaptChatMessageHistory from the synapt
-package. Install via ``pip install langchain-synapt`` or
-``pip install synapt[langchain]``.
+package. Install via ``pip install "synapt[langchain]"`` and import
+from ``synapt.integrations.langchain``, or install this package with
+``pip install "langchain-synapt @ git+https://github.com/synapt-dev/recall.git#subdirectory=langchain-synapt"``.
 
 Usage::
 

@@ -35,7 +35,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from synapt._models._utils import MODEL_FETCH_HINT, error_kind_line, sqlite_error_text
+from synapt._models._utils import MODEL_FETCH_HINT, ShownValueError, error_kind_line, sqlite_error_text
 from synapt.recall._transcript_line import read_entry
 from synapt.recall.scrub import scrub_text, scrub_value
 
@@ -44,7 +44,7 @@ logger = logging.getLogger("synapt.recall")
 from synapt.recall.bm25 import BM25, _search_tokens, _tokenize
 from synapt.recall.hybrid import augment_query_for_intent, extract_entities
 from synapt.recall.progress import ProgressLog, note, phase
-from synapt.recall.storage import RecallDB, _placed_after, _sentence_end_rows
+from synapt.recall.storage import RecallDB, _any_word_tokens, _escape_fts_query, _escape_fts_tokens, _placed_after, _sentence_end_rows
 from synapt.recall.vector_math import cosine_similarity
 from synapt.recall.sharded_db import ShardedRecallDB
 
@@ -381,6 +381,33 @@ class TranscriptChunk:
         )
 
 
+def _describe_limits(
+    after: str | None, before: str | None, agent_id: str | None, depth: str, max_sessions: int | None, sessions: int,
+    facts_left_out: bool = False,
+) -> str:
+    """The line an empty answer gives for the limits it was asked under, or "" when there were none."""
+    parts = []
+    if after and before:
+        parts.append(f"from {after} up to {before}")
+    elif after:
+        parts.append(f"from {after} on")
+    elif before:
+        parts.append(f"before {before}")
+    if agent_id not in (None, "*"):
+        parts.append(f"of agent {agent_id}")
+    if depth == "summary":
+        parts.append("journal entries only")
+    if max_sessions is not None:
+        parts.append(f"in the newest {max_sessions} of {sessions} sessions")
+    if not parts:
+        return ""
+    if not (after or before):
+        return f"Searched only what is {', '.join(parts)}; saved facts are always searched."
+    if facts_left_out:
+        return f"Searched only what is {', '.join(parts)}. Saved facts from outside those dates were left out."
+    return f"Searched only what is {', '.join(parts)}."
+
+
 def _describe_dropped_range(rng: tuple[str | None, str | None]) -> str:
     """One line for the top of an answer whose query-named date range matched nothing."""
     after, before = rng
@@ -414,9 +441,25 @@ class SearchDiagnostics:
     # (after, before) of a date range the QUERY produced that matched no chunk and was dropped
     date_filter_dropped: tuple[str | None, str | None] | None = None
     oldest_indexed_at: str | None = None
+    limits: str = ""  # one line naming every limit the search was asked under, "" for none
 
-    def format_message(self) -> str:
-        """Format diagnostic information as a user-facing message."""
+    def format_message(self, facts_note: str = "") -> str:
+        """Format diagnostic information as a user-facing message.
+
+        ``facts_note`` is saved_facts_note()'s text; a store with facts and no
+        chunks is not empty, so it takes the no-match text with the note. Facts
+        that cannot be read leave today's message, with a line that says so.
+        """
+        if facts_note == SAVED_FACTS_UNREADABLE:
+            return f"{self.format_message()}\n{facts_note}"
+        if facts_note and self.reason in ("empty_index", "no_matches"):
+            lines = ["No results found — no chunks matched your query terms."]
+            lines.append(f"  Index: {self.total_chunks} chunks across {self.total_sessions} sessions")
+            if self.limits:
+                lines.append(f"  {self.limits}")
+            lines.append(facts_note)
+            return "\n".join(lines)
+
         if self.reason == "empty_index":
             return "No results found — index is empty. Run `recall_setup` or `recall_build` first."
 
@@ -429,12 +472,86 @@ class SearchDiagnostics:
             if not self.embeddings_available:
                 lines.append("  Warning: semantic search unavailable — using keyword matching only.")
                 lines.append("  Broad or abstract queries may not match. Try exact terms from conversations.")
-            if self.date_filter_active:
+            if self.limits:
+                lines.append(f"  {self.limits}")
+            elif self.date_filter_active:
                 lines.append("  Note: date filter was active — try widening the date range")
             lines.append("  Try: broader terms, different keywords, or check `recall_stats`")
             return "\n".join(lines)
 
         return "No results found."
+
+
+# Facts that stand, or are in question, are the ones a miss may list; every
+# other status (retracted, superseded, contradicted, stale, archived, any later
+# one) was put down and stays out.
+_LISTED_FACT_STATUSES = ("active", "contested")
+SAVED_FACTS_LIMIT = 4000  # characters of fact lines, newlines included
+SAVED_FACTS_UNREADABLE = "The saved facts could not be read, so none are listed."
+
+
+def knowledge_expired(node: dict, today: str) -> bool:
+    """True when ``node``'s end date (valid_until) is before ``today`` (YYYY-MM-DD),
+    unless SYNAPT_DISABLE_KNOWLEDGE_EXPIRY is set. An end date that cannot be
+    read does not expire the node."""
+    valid_until = node.get("valid_until")
+    if not valid_until or _env_flag("SYNAPT_DISABLE_KNOWLEDGE_EXPIRY"):
+        return False
+    try:
+        return valid_until[:10] < today
+    except (TypeError, IndexError):
+        return False
+
+
+def saved_facts_note(db, limit: int = SAVED_FACTS_LIMIT) -> str:
+    """The note a keyword miss adds when saved facts exist: how many there are,
+    and all of them, newest first, when their lines fit in ``limit`` characters.
+
+    A keyword search misses a fact saved in other words, and "no match" alone
+    reads as "nothing saved". Only facts the search itself would show are
+    counted: a fact whose end date has passed stays out (knowledge_expired()).
+    Returns "" when no listable fact exists, so a store with none says what it
+    said before, and SAVED_FACTS_UNREADABLE when the facts cannot be read.
+    """
+    if db is None:
+        return ""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    try:
+        # Count from the end dates alone before loading any fact: a list line is at least "- " and a newline
+        # joins two, so n facts take at least 3n - 1 characters and more than (limit + 1) // 3 never fit.
+        n = sum(
+            1 for valid_until in db.load_knowledge_end_dates(_LISTED_FACT_STATUSES)
+            if not knowledge_expired({"valid_until": valid_until}, today)
+        )
+        if n > (limit + 1) // 3:
+            nodes = None
+        else:
+            nodes = [
+                node for status in _LISTED_FACT_STATUSES
+                for node in db.load_knowledge_nodes(status)
+                if not knowledge_expired(node, today)
+            ]
+            n = len(nodes)
+    except Exception:  # a damaged fact takes away the note, never the answer
+        return SAVED_FACTS_UNREADABLE
+    if not n:
+        return ""
+    head = (
+        f"This search matched words, not meaning, and {n} saved "
+        f"{'fact exists' if n == 1 else 'facts exist'}, so the answer may be saved in other words."
+    )
+    if nodes is None:
+        return f"{head} They are too many to list here; ask again in other words."
+    nodes.sort(key=lambda n: (n.get("created_at") or "", n.get("id") or ""), reverse=True)
+    lines = []
+    for node in nodes:
+        mark = "[contested] " if node.get("status") == "contested" else ""
+        # One line per fact: a fact with line breaks cannot pass for a result block.
+        lines.append(f"- {mark}{' '.join(str(node.get('content') or '').split())}")
+    listing = "\n".join(lines)
+    if len(listing) > limit:
+        return f"{head} They are too many to list here; ask again in other words."
+    return f"{head} All {n}:\n{listing}"
 
 
 @dataclass
@@ -1530,6 +1647,7 @@ class TranscriptIndex:
         self._last_search_summary: SearchResultSummary | None = None
         self._last_conflicts: list[tuple[dict, dict]] = []
         self._last_knowledge_semantic_used = False
+        self._facts_left_out: set = set()  # ids of saved facts the dates of the last search left out
 
         # Query result cache — avoids re-computing BM25/embedding/RRF for
         # identical queries within the same index lifetime. LRU with max 32 entries.
@@ -1645,6 +1763,9 @@ class TranscriptIndex:
         # disabled | active | unavailable | building | not built
         self._embedding_status: str = "disabled"
         self._embedding_reason: str = ""
+        # True when the store holds vectors (of chunks or of knowledge) and no
+        # provider was found to read them: search runs on words alone.
+        self._vectors_unread: bool = False
         # (chunks embedded so far, chunks to embed) while a build runs; the
         # build thread writes it, search and stats read it.
         self._embedding_progress: tuple[int, int] = (0, 0)
@@ -1705,7 +1826,7 @@ class TranscriptIndex:
                         self._db.get_knowledge_embeddings()
                     ) if self._db is not None else False
                     if has_knowledge_embeddings:
-                        from synapt.recall.embeddings import get_embedding_provider
+                        from synapt.recall.embeddings import INSTALL_MEANING, get_embedding_provider
                         provider = get_embedding_provider()
                         if provider:
                             self._embed_provider = provider
@@ -1717,16 +1838,15 @@ class TranscriptIndex:
                             )
                         else:
                             self._embedding_status = "unavailable"
+                            self._vectors_unread = True
                             self._embedding_reason = (
-                                "No embedding provider found. "
-                                "Install sentence-transformers for semantic search: "
-                                "pip install sentence-transformers"
+                                f"No embedding provider found. For search by meaning, {INSTALL_MEANING}."
                             )
                     else:
                         self._embedding_status = "not built"
                         self._embedding_reason = NOT_BUILT_REASON
                 else:
-                    from synapt.recall.embeddings import get_embedding_provider
+                    from synapt.recall.embeddings import INSTALL_MEANING, get_embedding_provider
                     provider = get_embedding_provider()
                     if provider:
                         self._embed_provider = provider
@@ -1735,10 +1855,9 @@ class TranscriptIndex:
                         # _ensure_embeddings_loaded() on first search call.
                     else:
                         self._embedding_status = "unavailable"
+                        self._vectors_unread = True
                         self._embedding_reason = (
-                            "No embedding provider found. "
-                            "Install sentence-transformers for semantic search: "
-                            "pip install sentence-transformers"
+                            f"No embedding provider found. For search by meaning, {INSTALL_MEANING}."
                         )
             except Exception as e:
                 # Its kind, not its text (SQLite's words pass, cut before a stored text they quote): the text can hold
@@ -2289,6 +2408,7 @@ class TranscriptIndex:
     # Query-time constants
     CROSS_LINK_DISCOUNT = 0.7      # score multiplier for expanded results
     CROSS_LINK_MAX_EXPAND = int(os.environ.get("SYNAPT_CROSS_LINK_MAX_EXPAND", "3"))
+    CROSS_LINKS_PER_SOURCE = 3     # links followed from one result
     # CROSS_LINK_DIVERSITY and SEGMENT_* removed — dual-view RRF was
     # hurting non-cross-session queries.  Link expansion alone is simpler
     # and doesn't disrupt the natural search ordering.
@@ -2375,10 +2495,62 @@ class TranscriptIndex:
         logger.info("Built %d cross-session links for %d chunks", len(links), len(rowids))
         return len(links)
 
+    @staticmethod
+    def _first_allowed(search, limit: int, allowed) -> list:
+        """The first *limit* rows of a ranked search whose key (the first item) is in *allowed*; all of them for None.
+
+        ``search(n)`` gives the best *n* rows, and every row for None. A window applied after the cut loses a row it
+        allows whenever *limit* rows it leaves out come first, and a store drops the rows a running chat replaces after
+        its own cut, so a short page is not the end of the list: whenever fewer than *limit* are kept, ask for every row.
+        """
+        rows = search(limit)
+        if allowed is None:
+            return rows
+        kept = [row for row in rows if row[0] in allowed]
+        if len(kept) < limit:
+            kept = [row for row in search(None) if row[0] in allowed]
+        return kept[:limit]
+
+    def _nearest_rows(self, q_emb: list[float], limit: int, window: set[int] | None) -> list[tuple[int, float]]:
+        """The database rows nearest in meaning to *q_emb*, best first: the first *limit* that *window* allows."""
+        from synapt.recall.hybrid import embedding_search, embedding_search_numpy
+
+        if self._emb_matrix is not None:
+            matrix, rowids = self._emb_matrix, self._emb_rowids
+            return self._first_allowed(
+                lambda n: embedding_search_numpy(q_emb, matrix, rowids, limit=len(rowids) if n is None else n),
+                limit, window,
+            )
+        vectors = self._all_embeddings
+        return self._first_allowed(
+            lambda n: embedding_search(q_emb, vectors, limit=len(vectors) if n is None else n), limit, window,
+        )
+
+    def _allowed(self, date_filter: set[int] | None, depth: str, agent_id: str | None) -> set[int] | None:
+        """The chunk indexes a search may show, or None when it may show all of them.
+
+        Inside the dates; only journal lines for a summary; for an agent, its own chunks and those of no agent.
+        """
+        summary, agent = depth == "summary", agent_id not in (None, "*")
+        if date_filter is None and not summary and not agent:
+            return None
+        return {
+            i for i in (range(len(self.chunks)) if date_filter is None else date_filter)
+            if not (summary and self.chunks[i].turn_index >= 0)
+            and not (agent and self.chunks[i].agent_id not in (None, agent_id))
+        }
+
+    def _allowed_rows(self, allowed: set[int] | None) -> set[int] | None:
+        """The database rows of the chunks in *allowed*, or None for None."""
+        if allowed is None:
+            return None
+        return {self._idx_to_rowid[i] for i in allowed if i in self._idx_to_rowid}
+
     def _expand_cross_session(
         self,
         candidates: list[tuple[int, float]],
         max_chunks: int,
+        allowed: set[int] | None = None,
     ) -> list[tuple[int, float]]:
         """Expand results via pre-computed cross-session similarity links.
 
@@ -2431,7 +2603,11 @@ class TranscriptIndex:
             if chunk.id not in chunk_id_to_idx:
                 chunk_id_to_idx[chunk.id] = i
 
-        neighbors = self._db.get_cross_links_batch(source_ids)
+        # A link may not bring what the search itself leaves out, so under a filter every link of a source is read
+        # and the first ones *allowed* holds are followed.
+        neighbors = self._db.get_cross_links_batch(
+            source_ids, limit_per=self.CROSS_LINKS_PER_SOURCE if allowed is None else len(self.chunks),
+        )
         expansions = 0
         for src_id in source_ids:
             src_idx = chunk_id_to_idx.get(src_id)
@@ -2440,8 +2616,8 @@ class TranscriptIndex:
             src_score = next(
                 (s for i, s in result if i == src_idx), 0.0,
             )
-            for tgt_id, sim in neighbors.get(src_id, []):
-                tgt_idx = chunk_id_to_idx.get(tgt_id)
+            links = [(chunk_id_to_idx.get(tgt_id), sim) for tgt_id, sim in neighbors.get(src_id, [])]
+            for tgt_idx, sim in self._first_allowed(lambda _n: links, self.CROSS_LINKS_PER_SOURCE, allowed):
                 if tgt_idx is None or tgt_idx in seen:
                     continue
                 exp_score = src_score * sim * self.CROSS_LINK_DISCOUNT
@@ -2719,28 +2895,20 @@ class TranscriptIndex:
         return result
 
     def _admitted(
-        self, rows: list[tuple[int, float]], date_filter: set[int] | None, depth: str, agent_id: str | None, read: bool = True,
+        self, rows: list[tuple[int, float]], allowed: set[int] | None, read: bool = True,
     ) -> list[tuple[int, float]]:
-        """Search rows as (chunk index, score), without those the date, depth or agent filter leaves out.
+        """Search rows as (chunk index, score), only those *allowed* holds.
 
-        With *read* off the headers decide and no text is read. A turn whose text has been read is shown as context
-        of the next one, so reading an added line this early would make a line of today longer.
+        With *read* on the text of each is read. A turn whose text has been read is shown as context of the next
+        one, so reading an added line this early would make a line of today longer.
         """
         kept: list[tuple[int, float]] = []
         for rowid, score in rows:
             idx = self._rowid_to_idx.get(rowid)
-            if idx is None:
+            if idx is None or (allowed is not None and idx not in allowed):
                 continue
-            if date_filter is not None and idx not in date_filter:
-                continue
-            chunk = self._get_chunk(idx) if read else self.chunks[idx]
-            # In summary mode, only include journal chunks (turn_index == -1)
-            if depth == "summary" and chunk.turn_index >= 0:
-                continue
-            # Agent scoping: when agent_id is set, only return chunks owned
-            # by this agent or legacy chunks (agent_id=None)
-            if agent_id not in (None, "*") and chunk.agent_id is not None and chunk.agent_id != agent_id:
-                continue
+            if read:
+                self._get_chunk(idx)
             kept.append((idx, score))
         return kept
 
@@ -2762,8 +2930,10 @@ class TranscriptIndex:
         rows = [row for row in more if row[0] not in shown]
         return self._rerank_candidates(query, rows)[:room] if rows and room > 0 else []
 
-    def _with_neighbours(self, rows: list[tuple[int, float]], context: int, seen: set[int]) -> list[tuple[int, float]]:
-        """Each line with the turns around it (grep -C), without those in *seen*."""
+    def _with_neighbours(
+        self, rows: list[tuple[int, float]], context: int, seen: set[int], allowed: set[int] | None = None,
+    ) -> list[tuple[int, float]]:
+        """Each line with the turns around it (grep -C), without those in *seen* and only those *allowed* holds."""
         expanded = []
         for idx, score in rows:
             if idx >= len(self.chunks):
@@ -2779,6 +2949,8 @@ class TranscriptIndex:
                 # Find chunk with matching session_id and turn_index
                 for ci, c in enumerate(self.chunks):
                     if c.session_id == sid and c.turn_index == target_ti and ci not in seen:
+                        if allowed is not None and ci not in allowed:
+                            break
                         # Context chunks get the matched chunk's score (discounted)
                         ctx_score = score if offset == 0 else score * 0.5
                         expanded.append((ci, ctx_score))
@@ -2899,18 +3071,20 @@ class TranscriptIndex:
 
         return filtered
 
-    def _get_preceding_turn(self, chunk: TranscriptChunk) -> TranscriptChunk | None:
-        """Find the chunk with turn_index - 1 in the same session (O(1) lookup)."""
+    def _get_preceding_turn(self, chunk: TranscriptChunk, allowed: set[int] | None = None) -> TranscriptChunk | None:
+        """Find the chunk with turn_index - 1 in the same session (O(1) lookup), if *allowed* holds it."""
         if chunk.turn_index == 0:
             return None
         prev = self._turn_lookup.get((chunk.session_id, chunk.turn_index - 1))
         if prev is None or prev.agent_id not in (None, chunk.agent_id):
             return None  # another agent's turn is not context for this one
+        idx = self._id_to_idx.get(prev.id)
+        if allowed is not None and idx not in allowed:
+            return None  # a turn the filters keep out is not context either
         if not self._lazy_chunks:
             return prev
         # The lookup holds headers. A side-table turn is read here, since the caller shows its text; a base turn
         # shows only when something else has read it, as before the side table had headers.
-        idx = self._id_to_idx.get(prev.id)
         return self._get_chunk(idx) if idx is not None and self._idx_to_rowid.get(idx, 0) < 0 else prev
 
     def lookup(
@@ -3013,6 +3187,7 @@ class TranscriptIndex:
                 else None
             )
             return cached_result
+        self._facts_left_out = set()
 
         # Query intent classification — adjusts search parameters based on
         # the type of information being sought (recency, embedding weight,
@@ -3128,6 +3303,11 @@ class TranscriptIndex:
                 self._last_diagnostics or SearchDiagnostics(total_chunks=len(self.chunks)),
                 date_filter_dropped=dropped_range,
             )
+        limits = _describe_limits(
+            after, before, agent_id, depth, max_sessions, len(self.sessions), bool(self._facts_left_out),
+        )
+        if not result and limits and self._last_diagnostics is not None:
+            self._last_diagnostics = replace(self._last_diagnostics, limits=limits)
 
         # Cache the result (LRU eviction when full)
         if len(self._query_cache) >= self._query_cache_max:
@@ -3238,6 +3418,17 @@ class TranscriptIndex:
                 if n.get("confidence", 0) >= min_confidence
             ]
 
+        allowed = self._allowed(date_filter, depth, agent_id)
+        window = self._allowed_rows(allowed)
+
+        def words(text: str, limit: int) -> list[tuple[int, float]]:
+            return self._first_allowed(lambda n: self._db.fts_search(text, limit=-1 if n is None else n), limit, window)
+
+        def raw(expression: str, limit: int) -> list[tuple[int, float]]:
+            return self._first_allowed(
+                lambda n: self._db.fts_search_raw(expression, limit=-1 if n is None else n), limit, window,
+            )
+
         # Concise mode: search clusters directly, return only summaries
         if depth == "concise":
             if self._embed_provider:  # a keyword-only search has nothing to fill the vectors with
@@ -3246,10 +3437,15 @@ class TranscriptIndex:
                 query, max_chunks, max_tokens, knowledge_results,
                 include_archived,
                 semantic_search_used=semantic_search_used,
+                allowed=allowed,
+                hits=() if allowed is None else raw(_escape_fts_query(query, use_or=True), max_chunks * 9),
             )
 
-        fts_results = self._db.fts_search(query, limit=max_chunks * 10)
-        sentence_ends = _sentence_end_rows(self._db.fts_search_raw, query, max_chunks * 10 - len(fts_results))
+        fts_results = words(query, max_chunks * 10)
+        if not fts_results and window is not None and len(_any_word_tokens(query)) > 1:
+            # all words may be found only outside the filter; then any word will do, as when they are found nowhere
+            fts_results = raw(_escape_fts_query(query, use_or=True), max_chunks * 10)
+        sentence_ends = _sentence_end_rows(raw, query, max_chunks * 10 - len(fts_results))
 
         # Entity-anchored supplementary search: when the query mentions
         # entities, run two additional searches:
@@ -3270,7 +3466,6 @@ class TranscriptIndex:
         if query_entities and not _env_flag("SYNAPT_DISABLE_ENTITY_COLLECTION"):
             from synapt.recall.storage import (
                 _build_entity_anchored_query,
-                _escape_fts_tokens,
                 _FTS_WEIGHTS,
             )
             entity_tokens = sorted(query_entities)  # deterministic ordering
@@ -3286,9 +3481,7 @@ class TranscriptIndex:
                 anchored_q = _build_entity_anchored_query(entity_tokens, content_tokens)
                 if anchored_q:
                     try:
-                        anchored_rows = self._db.fts_search_raw(
-                            anchored_q, limit=max_chunks * 8,
-                        )
+                        anchored_rows = raw(anchored_q, max_chunks * 8)
                         for rowid, score in anchored_rows:
                             if rowid not in seen_rowids:
                                 fts_results.append((rowid, score * t2_discount))
@@ -3313,9 +3506,7 @@ class TranscriptIndex:
                     per_ent_q = _build_entity_anchored_query([ent], content_tokens)
                     if per_ent_q:
                         try:
-                            per_ent_rows = self._db.fts_search_raw(
-                                per_ent_q, limit=max_chunks * 4,
-                            )
+                            per_ent_rows = raw(per_ent_q, max_chunks * 4)
                             for rowid, score in per_ent_rows:
                                 if rowid not in seen_rowids:
                                     fts_results.append((rowid, score * t25_discount))
@@ -3339,24 +3530,23 @@ class TranscriptIndex:
             t3_limit_single = max_chunks * 8 if is_aggregation else max_chunks * 5
             if len(entity_tokens) >= 2:
                 for ent in entity_tokens:
-                    ent_fts = self._db.fts_search(ent, limit=t3_limit_multi)
+                    ent_fts = words(ent, t3_limit_multi)
                     for rowid, score in ent_fts:
                         if rowid not in seen_rowids:
                             fts_results.append((rowid, score * t3_discount_multi))
                             seen_rowids.add(rowid)
             else:
                 entity_query = " ".join(entity_tokens)
-                entity_fts = self._db.fts_search(entity_query, limit=t3_limit_single)
+                entity_fts = words(entity_query, t3_limit_single)
                 for rowid, score in entity_fts:
                     if rowid not in seen_rowids:
                         fts_results.append((rowid, score * t3_discount_single))
                         seen_rowids.add(rowid)
 
-        # Convert rowids to chunk indices, applying date, depth, and agent filters
-        _agent_filter = agent_id not in (None, "*")
-        candidates = self._admitted(fts_results, date_filter, depth, agent_id)
+        # Convert rowids to chunk indices, only those the filters allow
+        candidates = self._admitted(fts_results, allowed)
         shown = {rowid for rowid, _ in fts_results}
-        more = self._admitted([row for row in sentence_ends if row[0] not in shown], date_filter, depth, agent_id, read=False)
+        more = self._admitted([row for row in sentence_ends if row[0] not in shown], allowed, read=False)
         reference_candidates = sorted(candidates, key=lambda x: x[1], reverse=True)
 
         # Recency decay — applied BEFORE RRF intentionally.
@@ -3375,10 +3565,7 @@ class TranscriptIndex:
             self._ensure_embeddings_loaded()
         if self._embed_provider and self._has_chunk_embeddings():
             try:
-                from synapt.recall.hybrid import (
-                    embedding_search, embedding_search_numpy,
-                    weighted_rrf_merge,
-                )
+                from synapt.recall.hybrid import weighted_rrf_merge
                 q_emb = self._embed_provider.embed_single(query)
 
                 # BM25/FTS ranked list (idx, score)
@@ -3386,31 +3573,10 @@ class TranscriptIndex:
                 bm25_ranked_ref = reference_candidates
 
                 # Embedding ranked list (rowid, sim) → convert to (idx, sim)
-                if self._emb_matrix is not None:
-                    emb_raw = embedding_search_numpy(
-                        q_emb, self._emb_matrix, self._emb_rowids,
-                        limit=max_chunks * 10,
-                    )
-                else:
-                    emb_raw = embedding_search(
-                        q_emb, self._all_embeddings, limit=max_chunks * 10,
-                    )
+                emb_raw = self._nearest_rows(q_emb, max_chunks * 10, window)
                 semantic_search_used = True
-                emb_ranked = []
-                emb_ranked_ref = []
-                for rowid, sim in emb_raw:
-                    idx = self._rowid_to_idx.get(rowid)
-                    if idx is None:
-                        continue
-                    if date_filter is not None and idx not in date_filter:
-                        continue
-                    emb_chunk = self._get_chunk(idx)
-                    if depth == "summary" and emb_chunk.turn_index >= 0:
-                        continue
-                    if _agent_filter and emb_chunk.agent_id is not None and emb_chunk.agent_id != agent_id:
-                        continue
-                    emb_ranked_ref.append((idx, sim))
-                    emb_ranked.append((idx, sim))
+                emb_ranked = self._admitted(emb_raw, allowed)
+                emb_ranked_ref = list(emb_ranked)
                 emb_ranked = self._decay_candidates(emb_ranked, half_life, now=now)
 
                 # Weighted RRF merge — emb_weight from intent classification
@@ -3456,7 +3622,7 @@ class TranscriptIndex:
 
         # Cross-session expansion: follow pre-computed links to ensure
         # results span multiple sessions when initial retrieval clusters.
-        top = self._expand_cross_session(top, max_chunks)
+        top = self._expand_cross_session(top, max_chunks, allowed)
 
         # Pass extra candidates to _format_results to compensate for
         # near-duplicate filtering — the token budget is the real limiter.
@@ -3464,12 +3630,12 @@ class TranscriptIndex:
         # surrounding chunks from the same session.
         dedup_headroom = _dedup_limit(max_chunks)
         if context > 0:
-            top = self._with_neighbours(top, context, set())
+            top = self._with_neighbours(top, context, set(), allowed)
         top = top[:dedup_headroom]
         room = dedup_headroom - len(top)
         more = self._added_after(top, more, room, query)
         if context > 0:
-            more = self._with_neighbours(more, context, {idx for idx, _ in top})[:room]
+            more = self._with_neighbours(more, context, {idx for idx, _ in top}, allowed)[:room]
         return self._format_results(
             [*top, *more], max_tokens, added={idx for idx, _ in more},
             knowledge_results=knowledge_results,
@@ -3477,6 +3643,7 @@ class TranscriptIndex:
             max_knowledge=max_knowledge,
             intent=intent,
             agent_id=agent_id,
+            allowed=allowed,
         )
 
     def _concise_lookup(
@@ -3487,27 +3654,48 @@ class TranscriptIndex:
         knowledge_results: list[dict] | None = None,
         include_archived: bool = False,
         semantic_search_used: bool = False,
+        allowed: set[int] | None = None,
+        hits: list[tuple[int, float]] | tuple = (),
     ) -> str:
         """Search clusters directly and return only summaries.
 
         Used by depth="concise" — shows high-level topic overview without
         individual chunk details. Each cluster is rendered as a compact block.
+
+        With *allowed* (the chunks the filters let in), a topic is found and ranked by its chunks among *hits* (database
+        rows already in *allowed*) and shows only their words; a hit in no topic shows as its turn, cut short.
         """
-        cluster_hits = self._db.cluster_fts_search(
-            query, limit=max_chunks * 3, include_archived=include_archived, sentence_ends=False,
-        )
-        # Fallback: if cluster FTS found nothing, search chunks and map to
-        # parent clusters so concise mode has the same coverage as full mode.
-        if not cluster_hits and self._db:
-            cluster_hits = self._db.chunk_fts_to_clusters(
-                query, limit=max_chunks * 3, include_archived=include_archived,
+        loose: list[int] = []
+        if allowed is not None:
+            score_by_id: dict[str, tuple[float, int]] = {}
+            for rowid, score in hits:
+                idx = self._rowid_to_idx.get(rowid)
+                if idx is not None:
+                    score_by_id.setdefault(self.chunks[idx].id, (score, idx))
+            best: dict[str, float] = {}
+            topical: set[str] = set()
+            for chunk_id, cluster_id in self._db.clusters_for_chunk_ids(list(score_by_id), include_archived):
+                topical.add(chunk_id)
+                best[cluster_id] = max(best.get(cluster_id, float("-inf")), score_by_id[chunk_id][0])
+            cluster_hits = sorted(best.items(), key=lambda item: item[1], reverse=True)[:max_chunks * 3]
+            loose = [idx for chunk_id, (_, idx) in score_by_id.items() if chunk_id not in topical][:max_chunks]
+            more_hits = []
+        else:
+            cluster_hits = self._db.cluster_fts_search(
+                query, limit=max_chunks * 3, include_archived=include_archived, sentence_ends=False,
             )
-        # What only the end of a sentence brings in comes after all of the above and takes only the room left
-        found = {cluster_id for cluster_id, _ in cluster_hits}
-        more_hits = [row for row in self._db.cluster_fts_search(
-            query, limit=max_chunks * 3, include_archived=include_archived,
-        ) if row[0] not in found]
-        if not cluster_hits and not knowledge_results and not more_hits:
+            # Fallback: if cluster FTS found nothing, search chunks and map to
+            # parent clusters so concise mode has the same coverage as full mode.
+            if not cluster_hits and self._db:
+                cluster_hits = self._db.chunk_fts_to_clusters(
+                    query, limit=max_chunks * 3, include_archived=include_archived,
+                )
+            # What only the end of a sentence brings in comes after all of the above and takes only the room left
+            found = {cluster_id for cluster_id, _ in cluster_hits}
+            more_hits = [row for row in self._db.cluster_fts_search(
+                query, limit=max_chunks * 3, include_archived=include_archived,
+            ) if row[0] not in found]
+        if not cluster_hits and not knowledge_results and not more_hits and not loose:
             self._last_diagnostics = SearchDiagnostics(
                 total_chunks=len(self.chunks),
                 total_sessions=len(self.sessions),
@@ -3561,7 +3749,7 @@ class TranscriptIndex:
         MIN_CLUSTER_SURVIVORS = 2
         reserved_tokens = 0
         for cluster_id, score, info in ranked_hits[:MIN_CLUSTER_SURVIVORS]:
-            reserved_tokens += len(self._format_cluster_block(cluster_id, info, query=query)) // 4
+            reserved_tokens += len(self._format_cluster_block(cluster_id, info, query=query, allowed=allowed)) // 4
         knowledge_ceiling = max(0, max_tokens - reserved_tokens)
 
         # Knowledge nodes first, but never past the reserved cluster floor.
@@ -3593,7 +3781,7 @@ class TranscriptIndex:
 
             # Cluster summaries — pass query for snippet extraction
             for cluster_id, score, info in hits:
-                block = self._format_cluster_block(cluster_id, info, query=query)
+                block = self._format_cluster_block(cluster_id, info, query=query, allowed=allowed)
                 block_tokens = len(block) // 4
                 if token_count + block_tokens > max_tokens and len(lines) > 1:
                     break
@@ -3605,6 +3793,16 @@ class TranscriptIndex:
                     "score": score,
                 })
                 wm.record("cluster", cluster_id, info.get("topic", ""))
+
+        for idx in loose:
+            chunk = self._get_chunk(idx)
+            header = self._format_chunk_block(idx).split("\n", 1)[0]
+            turn = f"User: {chunk.user_text}\nAssistant: {chunk.assistant_text}"
+            block = f"{header}\n{_extract_snippet(turn, query)}"
+            if token_count + len(block) // 4 > max_tokens and len(lines) > 1:
+                break
+            lines.append(block)
+            token_count += len(block) // 4
 
         # Record access (fire-and-forget)
         for item in access_items:
@@ -3669,21 +3867,11 @@ class TranscriptIndex:
 
         scores = self._ensure_bm25().score(query_tokens)
 
-        # In summary mode, zero out non-journal chunks
-        if depth == "summary":
-            for i, chunk in enumerate(self.chunks):
-                if chunk.turn_index >= 0:
-                    scores[i] = 0.0
-
-        if date_filter is not None:
+        # Zero out the chunks the filters leave out
+        allowed = self._allowed(date_filter, depth, agent_id)
+        if allowed is not None:
             for i in range(len(scores)):
-                if i not in date_filter:
-                    scores[i] = 0.0
-
-        # Agent scoping: zero out chunks not owned by this agent
-        if agent_id not in (None, "*"):
-            for i, chunk in enumerate(self.chunks):
-                if chunk.agent_id is not None and chunk.agent_id != agent_id:
+                if i not in allowed:
                     scores[i] = 0.0
 
         reference_ranked = sorted(
@@ -3712,22 +3900,13 @@ class TranscriptIndex:
 
                 # Embedding ranked list (using in-memory embeddings)
                 emb_dict = {i: emb for i, emb in enumerate(self._embeddings)}
-                emb_raw = embedding_search(q_emb, emb_dict, limit=max_chunks * 10)
+                emb_raw = self._first_allowed(
+                    lambda n: embedding_search(q_emb, emb_dict, limit=len(emb_dict) if n is None else n),
+                    max_chunks * 10, allowed,
+                )
                 semantic_search_used = True
-                emb_ranked = [
-                    (i, s) for i, s in emb_raw
-                    if date_filter is None or i in date_filter
-                ]
+                emb_ranked = list(emb_raw)
                 emb_ranked_ref = list(emb_ranked)
-                if depth == "summary":
-                    emb_ranked = [
-                        (i, s) for i, s in emb_ranked
-                        if self._get_chunk(i).turn_index < 0
-                    ]
-                    emb_ranked_ref = [
-                        (i, s) for i, s in emb_ranked_ref
-                        if self._get_chunk(i).turn_index < 0
-                    ]
 
                 reference_ranked = weighted_rrf_merge(
                     bm25_ranked_ref, emb_ranked_ref, emb_weight=emb_weight,
@@ -3755,10 +3934,10 @@ class TranscriptIndex:
 
         # Cross-encoder reranking (Phase 2): after threshold (see fts_global)
         top = self._rerank_candidates(query, top)
-        top = self._expand_cross_session(top, max_chunks)
+        top = self._expand_cross_session(top, max_chunks, allowed)
 
         dedup_headroom = _dedup_limit(max_chunks)
-        return self._format_results(top[:dedup_headroom], max_tokens, query=query, agent_id=agent_id)
+        return self._format_results(top[:dedup_headroom], max_tokens, query=query, agent_id=agent_id, allowed=allowed)
 
     def _progressive_lookup(
         self,
@@ -3838,17 +4017,19 @@ class TranscriptIndex:
         hits: list[tuple[int, float]] = []
         sessions_searched = 0
         BM25_THRESHOLD = 2.0
-        _agent_filter = agent_id not in (None, "*")
         searched: set[str] = set()
+        allowed = self._allowed(date_filter, depth, agent_id)
+        window = self._allowed_rows(allowed)
 
         for session_id in self._session_order:
             if sessions_searched >= max_sessions:
                 break
 
-            fts_results = self._db.fts_search_by_session(
-                query, [session_id], limit=max_chunks * 5,
+            fts_results = self._first_allowed(
+                lambda n: self._db.fts_search_by_session(query, [session_id], limit=-1 if n is None else n),
+                max_chunks * 5, window,
             )
-            session_hits = self._admitted(fts_results, date_filter, depth, agent_id)
+            session_hits = self._admitted(fts_results, allowed)
 
             if not session_hits:
                 continue
@@ -3863,8 +4044,13 @@ class TranscriptIndex:
 
         # Sentence ends: from the sessions above, then from the newest others while max_sessions allows
         shown = {idx for idx, _ in hits}
-        sentence_ends = _sentence_end_rows(self._db.fts_search_raw, query, max_chunks * 2 - len(hits))
-        more = [row for row in self._admitted(sentence_ends, date_filter, depth, agent_id, read=False) if row[0] not in shown]
+        sentence_ends = _sentence_end_rows(
+            lambda expression, limit: self._first_allowed(
+                lambda n: self._db.fts_search_raw(expression, limit=-1 if n is None else n), limit, window,
+            ),
+            query, max_chunks * 2 - len(hits),
+        )
+        more = [row for row in self._admitted(sentence_ends, allowed, read=False) if row[0] not in shown]
         holding = {self.chunks[idx].session_id for idx, _ in more} - searched
         searched.update([sid for sid in self._session_order if sid in holding][:max(0, max_sessions - len(searched))])
         more = [row for row in more if self.chunks[row[0]].session_id in searched]
@@ -3886,36 +4072,12 @@ class TranscriptIndex:
             self._ensure_embeddings_loaded()
         if self._embed_provider and self._has_chunk_embeddings():
             try:
-                from synapt.recall.hybrid import (
-                    embedding_search, embedding_search_numpy,
-                    weighted_rrf_merge,
-                )
+                from synapt.recall.hybrid import weighted_rrf_merge
                 q_emb = self._embed_provider.embed_single(query)
-                if self._emb_matrix is not None:
-                    emb_raw = embedding_search_numpy(
-                        q_emb, self._emb_matrix, self._emb_rowids,
-                        limit=max_chunks * 5,
-                    )
-                else:
-                    emb_raw = embedding_search(
-                        q_emb, self._all_embeddings, limit=max_chunks * 5,
-                    )
+                emb_raw = self._nearest_rows(q_emb, max_chunks * 5, window)
                 semantic_search_used = True
-                emb_ranked = []
-                emb_ranked_ref = []
-                for rowid, sim in emb_raw:
-                    idx = self._rowid_to_idx.get(rowid)
-                    if idx is None:
-                        continue
-                    if date_filter is not None and idx not in date_filter:
-                        continue
-                    emb_chunk = self._get_chunk(idx)
-                    if depth == "summary" and emb_chunk.turn_index >= 0:
-                        continue
-                    if _agent_filter and emb_chunk.agent_id is not None and emb_chunk.agent_id != agent_id:
-                        continue
-                    emb_ranked_ref.append((idx, sim))
-                    emb_ranked.append((idx, sim))
+                emb_ranked = self._admitted(emb_raw, allowed)
+                emb_ranked_ref = list(emb_ranked)
                 emb_ranked = self._decay_candidates(emb_ranked, half_life, now=now)
 
                 bm25_ranked = sorted(hits, key=lambda x: x[1], reverse=True)
@@ -3945,7 +4107,7 @@ class TranscriptIndex:
 
         # Cross-encoder reranking (Phase 2): after threshold (see fts_global)
         hits = self._rerank_candidates(query, hits)
-        hits = self._expand_cross_session(hits, max_chunks)[:max_chunks]
+        hits = self._expand_cross_session(hits, max_chunks, allowed)[:max_chunks]
         room = max_chunks - len(hits)
         more = self._added_after(hits, more, room, query)
 
@@ -3956,6 +4118,7 @@ class TranscriptIndex:
             max_knowledge=max_knowledge,
             intent=intent,
             agent_id=agent_id,
+            allowed=allowed,
         )
 
     def _progressive_lookup_bm25(
@@ -3974,19 +4137,7 @@ class TranscriptIndex:
     ) -> str:
         """Progressive session search using in-memory BM25 (legacy fallback)."""
         bm25_scores = self._ensure_bm25().score(query_tokens)
-
-        # In summary mode, zero out raw transcript chunks (keep journal only)
-        if depth == "summary":
-            for i, chunk in enumerate(self.chunks):
-                if chunk.turn_index >= 0:
-                    bm25_scores[i] = 0.0
-
-        # Agent scoping: zero out chunks not owned by this agent
-        if agent_id not in (None, "*"):
-            for i, chunk in enumerate(self.chunks):
-                if chunk.agent_id is not None and chunk.agent_id != agent_id:
-                    bm25_scores[i] = 0.0
-
+        allowed = self._allowed(date_filter, depth, agent_id)
         reference_scores = list(bm25_scores)
 
         if half_life > 0:
@@ -3996,7 +4147,7 @@ class TranscriptIndex:
 
         session_chunk_indices: dict[str, list[int]] = {}
         for i, chunk in enumerate(self.chunks):
-            if date_filter is not None and i not in date_filter:
+            if allowed is not None and i not in allowed:
                 continue
             session_chunk_indices.setdefault(chunk.session_id, []).append(i)
 
@@ -4035,13 +4186,15 @@ class TranscriptIndex:
 
         # Cross-encoder reranking (Phase 2): after threshold (see fts_global)
         hits = self._rerank_candidates(query, hits)
-        hits = self._expand_cross_session(hits, max_chunks)
+        hits = self._expand_cross_session(hits, max_chunks, allowed)
 
         return self._format_results(
             hits[:max_chunks], max_tokens,
             query=query,
             agent_id=agent_id,
+            allowed=allowed,
         )
+
 
     def _session_time_bounds(self, session_id: str) -> tuple[str, str] | None:
         """The earliest and latest chunk timestamp of one session, as the chunk date filter reads timestamps.
@@ -4077,6 +4230,7 @@ class TranscriptIndex:
         if before and min(lo for lo, _ in bounds) >= before:
             return True
         return False
+
 
     def _search_knowledge(
         self,
@@ -4182,9 +4336,11 @@ class TranscriptIndex:
             # Knowledge nodes are already distilled facts, so a single token
             # overlap (e.g. a person's name) is a meaningful signal.
             query_tokens = set(_search_tokens(query))
-            min_matches = max(1, round(len(query_tokens) * 0.2))
+            # Words with letters beyond a to z count when they match and do not raise the bar: a question may name one
+            # English word of a fact among many of its own.
+            min_matches = max(1, round(sum(map(str.isascii, query_tokens)) * 0.2))
             plain_tokens = set(_tokenize(query))
-            plain_min = max(1, round(len(plain_tokens) * 0.2))
+            plain_min = max(1, round(sum(map(str.isascii, plain_tokens)) * 0.2))
             # Coverage gate: with keyword hits present, only a strong
             # embedding match (>0.4) bypasses the token-overlap requirement —
             # the merged ranking has keyword context, so weak semantic extras
@@ -4230,18 +4386,12 @@ class TranscriptIndex:
                 if node_id in seen_ids:
                     continue
                 # Skip expired nodes unless include_historical is set
-                valid_until = node.get("valid_until")
                 if (
-                    valid_until
-                    and not include_historical
-                    and not _env_flag("SYNAPT_DISABLE_KNOWLEDGE_EXPIRY")
+                    not include_historical
                     and not (intent == "temporal" and (after or before))
+                    and knowledge_expired(node, now_iso)
                 ):
-                    try:
-                        if valid_until[:10] < now_iso:
-                            continue  # Expired — skip
-                    except (TypeError, IndexError):
-                        pass  # Invalid date format — don't filter
+                    continue  # Expired — skip
                 temporal_overlap = True
                 has_temporal_bounds = False
                 if after or before:
@@ -4250,9 +4400,8 @@ class TranscriptIndex:
                     temporal_overlap, has_temporal_bounds = (
                         _knowledge_overlaps_temporal_window(node, after, before)
                     )
-                    if not temporal_overlap:
-                        continue
-                    if self._knowledge_evidence_outside(node, after, before):
+                    if not temporal_overlap or self._knowledge_evidence_outside(node, after, before):
+                        self._facts_left_out.add(node.get("id"))
                         continue
                 node_content = node.get("content", "")
                 node_tokens = set(_search_tokens(node_content))
@@ -4624,9 +4773,11 @@ class TranscriptIndex:
         intent: str = "",
         agent_id: str | None = None,
         added: set[int] | frozenset[int] = frozenset(),
+        allowed: set[int] | None = None,
     ) -> str:
         """Format ranked chunk indices into a context string.
 
+        A topic shows only the words of its chunks in *allowed* (all of them for None).
         The lines in *added*, and the facts marked so, are those that only the end of a sentence brings in.
         They are chosen after all others and by the limits those set, so none takes the room of a line of today.
 
@@ -4731,7 +4882,7 @@ class TranscriptIndex:
                     if not indices:
                         continue
                     i = indices[0]
-                    if i in ranked_indices:
+                    if i in ranked_indices or (allowed is not None and i not in allowed):
                         continue
                     chunk = self._get_chunk(i)
                     # Agent scoping: skip source chunks from other agents
@@ -4768,7 +4919,7 @@ class TranscriptIndex:
                 match_toks = query_toks | node_toks
                 for sid in source_sessions:
                     for i in _chunks_by_session.get(sid, []):
-                        if i in ranked_indices:
+                        if i in ranked_indices or (allowed is not None and i not in allowed):
                             continue
                         chunk = self._get_chunk(i)
                         if chunk.turn_index < 0:
@@ -4784,7 +4935,7 @@ class TranscriptIndex:
                 source_candidates.sort(key=lambda x: x[1], reverse=True)
                 for i, overlap in source_candidates[:max_per_node]:
                     source_score = base_score * 0.6
-                    cblock = self._format_chunk_block(i, intent=intent, query=query)
+                    cblock = self._format_chunk_block(i, intent=intent, query=query, allowed=allowed)
                     emit_items.append(
                         (source_score, cblock, "chunk", self._get_chunk(i).id, self._get_chunk(i).timestamp)
                     )
@@ -4792,7 +4943,7 @@ class TranscriptIndex:
                     sources.add(i)
 
         for cluster_id, (cluster_info, member_indices, max_score) in cluster_groups.items():
-            block = self._format_cluster_block(cluster_id, cluster_info, query=query)
+            block = self._format_cluster_block(cluster_id, cluster_info, query=query, allowed=allowed)
             sort_ts = cluster_info.get("date_start", "") or cluster_info.get("date_end", "")
             emit_items.append((max_score, block, "cluster", cluster_id, sort_ts))
 
@@ -4817,7 +4968,7 @@ class TranscriptIndex:
                 elif intent == "status" and "Next steps:" in chunk.assistant_text:
                     score *= 1.5
                     score *= self._status_recency_multiplier(chunk.timestamp)
-            block = self._format_chunk_block(idx, intent=intent, query=query)
+            block = self._format_chunk_block(idx, intent=intent, query=query, allowed=allowed)
             emit_items.append((score, block, "chunk", chunk.id, chunk.timestamp))
 
         # Apply adaptive score boosts before final sort:
@@ -5131,18 +5282,33 @@ class TranscriptIndex:
         cluster_id: str,
         cluster_info: dict,
         query: str = "",
+        allowed: set[int] | None = None,
     ) -> str:
         """Format a cluster as a summary block.
 
         When *query* is provided, the summary text is snippet-extracted to show
         only the most query-relevant sentence plus surrounding context, rather
         than the full (often noisy) cluster summary.
+
+        When some of its chunks lie outside *allowed*, the stored heading and summary were written from those too, so
+        the block is made from the chunks inside alone: their dates, count and sessions, and their words as summary.
         """
         topic = cluster_info.get("topic", "unknown")
         date_start = (cluster_info.get("date_start") or "")[:10]
         date_end = (cluster_info.get("date_end") or "")[:10]
         chunk_count = cluster_info.get("chunk_count", 0)
         session_ids = cluster_info.get("session_ids", [])
+        inside = None
+        if allowed is not None and self._db:
+            members = [self._id_to_idx.get(cid) for cid in self._db.get_cluster_chunks(cluster_id)]
+            if any(idx not in allowed for idx in members):
+                inside = [self._get_chunk(idx) for idx in members if idx in allowed]
+        if inside is not None:
+            stamps = sorted(c.timestamp for c in inside if c.timestamp)
+            topic = f"part of a topic of {chunk_count} chunks"
+            date_start, date_end = (stamps[0][:10], stamps[-1][:10]) if stamps else ("", "")
+            chunk_count = len(inside)
+            session_ids = sorted({c.session_id for c in inside})
 
         # Date range display
         if date_start and date_end and date_start != date_end:
@@ -5157,12 +5323,15 @@ class TranscriptIndex:
 
         # Try to get a stored summary
         summary = None
-        if self._db:
+        if inside is not None:
+            from synapt.recall.clustering import generate_concat_summary
+            summary = generate_concat_summary(inside, max_tokens=200) if inside else ""
+        elif self._db:
             stored = self._db.get_cluster_summary(cluster_id)
             if stored and not stored["stale"]:
                 summary = stored["summary"]
 
-        if not summary:
+        if not summary and inside is None:
             # Generate concat summary from FULL cluster membership (not just
             # search result hits) so the summary is representative of the
             # whole cluster. Read-only: don't cache during search — summaries
@@ -5252,8 +5421,8 @@ class TranscriptIndex:
         end = min(len(text), best_end + margin)
         return (begin, end)
 
-    def _format_chunk_block(self, idx: int, intent: str = "", query: str = "") -> str:
-        """Format a single chunk as a display block.
+    def _format_chunk_block(self, idx: int, intent: str = "", query: str = "", allowed: set[int] | None = None) -> str:
+        """Format a single chunk as a display block; the turn before it shows only if *allowed* holds it.
 
         When *query* is provided, attempts to extract the best-matching
         sentence span and emits a focused snippet instead of the full turn.
@@ -5324,7 +5493,7 @@ class TranscriptIndex:
         # the preceding turn context to save tokens.
         is_subchunk = chunk.user_text.startswith("(context:")
         if not is_subchunk:
-            prev = self._get_preceding_turn(chunk)
+            prev = self._get_preceding_turn(chunk, allowed)
             if prev and prev.user_text:
                 ctx = prev.user_text[:200]
                 if len(prev.user_text) > 200:
@@ -6152,7 +6321,7 @@ def _repair_stopped_import(store: Path) -> None:
         return
     pairs = before.keys() & incoming.keys()
     if len(pairs) != 1:
-        raise ValueError(
+        raise ShownValueError(
             f"No recall store at {store}. Earlier stores: {', '.join(map(str, before.values()))}. "
             f"Unfinished imports: {', '.join(map(str, incoming.values()))}. Nothing was changed. "
             f"To go back to an earlier store, rename it to {store}. To start empty, move all of these away."
@@ -6426,7 +6595,7 @@ def _worktree_name(project_dir: Path | None = None) -> str:
         env_name = os.environ.get("SYNAPT_RECALL_WORKTREE")
         if env_name:
             if "/" in env_name or "\\" in env_name or env_name in (".", ".."):
-                raise ValueError(
+                raise ShownValueError(
                     f"SYNAPT_RECALL_WORKTREE must be a bare namespace label, "
                     f"got {env_name!r}. A path component here would relocate "
                     f"per-worktree files outside worktrees/."
@@ -6882,7 +7051,7 @@ def _resolve_root_and_source(project_dir: Path | None = None) -> tuple[Path | No
             continue
         resolved = Path(env_val).expanduser().resolve()
         if not resolved.is_dir():
-            raise ValueError(
+            raise ShownValueError(
                 f"{var} points at a directory that does not exist: "
                 f"{resolved}. Refusing to resolve under a mistyped root — "
                 f"unset the variable or create the workspace first."
@@ -7271,7 +7440,7 @@ def project_data_dir(project_dir: Path | None = None) -> Path:
             # on purpose: an explicitly-passed project_dir is a deliberate root
             # (export/import --path) and the caller owns that choice, just as it
             # suppresses the env override above.
-            raise ValueError(
+            raise ShownValueError(
                 "recall could not resolve a workspace root and refuses to mint a "
                 f"store at $HOME ({root}). Set GRIPSPACE_ROOT (gr exports it on "
                 "spawn) or SYNAPT_RECALL_ROOT, or run from inside the workspace."

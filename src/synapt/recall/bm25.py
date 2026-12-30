@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from typing import List
 
 
@@ -90,18 +91,71 @@ def _stem(word: str) -> str:
 # Tokenization
 # ---------------------------------------------------------------------------
 
+# Looked at one by one, so only those beyond ASCII: a whole index is split with this.
+_SIGN_BEYOND_ASCII = re.compile(r"[^\w\x00-\x7f]")
+
+
+def lowered_words(text: str, also: str = "") -> List[str]:
+    """The words of *text* in small letters, in any alphabet; full stops, underscores and the signs in *also* stay in.
+
+    A vowel sign or an accent written as a character of its own belongs to its word: without it a Hindi word falls
+    apart. A single character is a word only in an alphabet without capitals, as in Chinese; elsewhere it is noise.
+    """
+    text = text.lower()
+    if text.isascii():
+        return [w for w in _apart(text, also) if len(w) > 1]
+    text = _SIGN_BEYOND_ASCII.sub(lambda m: m[0] if unicodedata.category(m[0])[0] == "M" else " ", text)
+    return [w for w in _apart(text, also)
+            if (len(w) > 1 and (w.isascii() or any(c.isalnum() for c in w))) or unicodedata.category(w[0]) == "Lo"]
+
+
+def _apart(text: str, also: str) -> List[str]:
+    return re.sub(rf"[^a-z0-9_.{re.escape(also)}\x80-\U0010ffff]", " ", text).split()
+
+
+_A_TO_Z_PIECE = re.compile(r"[a-z0-9_.+]+")
+
+
+def _goes_on_a_latin_word(sign: str) -> bool:
+    """Whether *sign*, beyond ASCII, is a Latin letter such as é, or an accent stored as a character of its own."""
+    return unicodedata.name(sign, "").startswith("LATIN ") or unicodedata.category(sign) == "Mn"
+
+
+def pieces_in(word: str) -> List[str]:
+    """The English words, file names and numbers written straight against other letters in *word*, as ``docker`` in ``dockerを再起動``.
+
+    Letters beside a Latin letter with an accent are a part of that word (``ance`` in ``échéance``) and are left out, but
+    for four and more at the start: endings of other languages are written on English words (``commitów``).
+    """
+    if word.isascii():
+        return []
+    pieces = []
+    for m in _A_TO_Z_PIECE.finditer(word):
+        beside = word[max(m.start() - 1, 0):m.start()] + word[m.end():m.end() + 1]
+        piece = m[0].strip(".")
+        if len(piece) > 1 and (
+                not piece.isalpha() or not any(map(_goes_on_a_latin_word, beside)) or (m.start() == 0 and len(piece) > 3)):
+            pieces.append(piece)
+    return pieces
+
+
+def a_to_z_part(text: str) -> str:
+    """*text* with everything beyond ASCII taken out."""
+    return text if text.isascii() else re.sub(r"[^\x00-\x7f]", " ", text)
+
+
 def _tokenize(text: str) -> List[str]:
-    """Lowercase alphanumeric tokenization with suffix stripping.
+    """Tokenization into small-letter words with suffix stripping. A piece glued into a word follows it (see pieces_in).
 
     Only stems pure-alphabetic tokens (English words). Tokens containing
     dots, underscores, or digits are code identifiers / file paths and
     are kept as-is to avoid mangling ``api_index.py`` → ``api_index.pi``.
     """
-    tokens = re.sub(r"[^a-zA-Z0-9_.]", " ", text.lower()).split()
+    words = lowered_words(text)
+    if not text.isascii():
+        words = [w for word in words for w in ((word,) if word.isascii() else (word, *pieces_in(word)))]
     result = []
-    for t in tokens:
-        if len(t) <= 1:
-            continue
+    for t in words:
         if t.isalpha():
             result.append(_stem(t))
         else:
@@ -111,7 +165,7 @@ def _tokenize(text: str) -> List[str]:
 
 def _search_tokens(text: str) -> List[str]:
     """``_tokenize`` for matching a query with a text: the full stop that ends a sentence is no part of the word."""
-    return _tokenize(re.sub(r"\.+(?![a-zA-Z0-9_.])", " ", text))
+    return _tokenize(re.sub(r"\.+(?![\w.])", " ", text))
 
 
 def _word_forms(word: str) -> str:

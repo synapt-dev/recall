@@ -78,10 +78,14 @@ class RedactResult:
     backup_dir: Path | None = None   # the masked backup taken before the rewrite
     backup_left: int = 0      # occurrences of the value left in the backup (jsonl + its tables)
     chunks_left: int = -1     # transcript chunks still holding it; NOT touched by this command; -1 = not measured
+    set_aside_left: int = 0   # occurrences of the value left in the file of facts a rewrite set aside
+    set_aside_file: Path | None = None   # that file, when there is one
+    set_aside_renamed: list = field(default_factory=list)   # (old id, new id) of each set-aside fact rewritten
 
     @property
     def clean(self) -> bool:
-        return (self.jsonl_left == 0 and self.db_left == 0 and self.fts_left == 0 and self.backup_left == 0)
+        return (self.jsonl_left == 0 and self.db_left == 0 and self.fts_left == 0 and self.backup_left == 0
+                and self.set_aside_left == 0)
 
 
 def _safe_load(line: str):
@@ -319,10 +323,12 @@ def make_masked_backup(jsonl_path: Path, db_path: Path | None, value: str, stamp
     not derivable from the jsonl are kept (``knowledge`` and ``pending_contradictions``), masked, in a
     small database; ``chunks`` (transcripts) are neither backed up nor touched here. Returns the dir.
     """
+    from synapt.recall.knowledge import set_aside_path
+
     bdir = jsonl_path.parent / "redact-backups" / stamp
     bdir.mkdir(parents=True, exist_ok=False)
     out: list[str] = []
-    for line in jsonl_path.read_text(encoding="utf-8").splitlines(keepends=True):
+    for line in jsonl_path.read_text(encoding="utf-8").splitlines(keepends=True) if jsonl_path.exists() else ():
         rec = _safe_load(line)
         if isinstance(rec, dict):
             out.append(json.dumps(_scrub_fields(rec, value, CONTENT_KEYS)) + "\n")   # content values only, as the live rewrite
@@ -331,6 +337,15 @@ def make_masked_backup(jsonl_path: Path, db_path: Path | None, value: str, stamp
                 line = line.replace(f, MARKER)
             out.append(line)
     (bdir / jsonl_path.name).write_text("".join(out), encoding="utf-8")
+    aside = set_aside_path(jsonl_path)
+    if aside.exists():
+        # The set-aside file holds a person's facts too; its copy is masked in every place and made owner-only.
+        text = aside.read_bytes().decode("utf-8", "replace")
+        for f in sorted(_forms(value), key=len, reverse=True):
+            text = text.replace(f, MARKER)
+        fd = os.open(bdir / aside.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
     if db_path is not None and db_path.exists():
         src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
         dst = sqlite3.connect(str(bdir / "tables.db"))
@@ -386,28 +401,87 @@ def count_chunks(db_path: Path | None, value: str) -> int:
         con.close()
 
 
+def _aside_tags(entry: dict) -> list:
+    tags = entry.get("tags")
+    return tags if isinstance(tags, list) else []
+
+
+def redact_set_aside(jsonl_path: Path, node_id: str, value: str, renamed: list | None = None) -> int:
+    """Rewrite each fact set aside beside ``jsonl_path`` that holds ``value`` in its text or its tags, as the store's
+    content fields, and lost ``node_id`` or comes back under it; every other entry is kept. The entry takes its key
+    and its id again from the new text, so the next rewrite of the store, which reads the same redacted line, finds it
+    already there; each (old id, new id) goes into *renamed*. Returns how many were rewritten."""
+    from synapt.recall.knowledge import CARRIED, _set_aside_entry, edit_set_aside
+    from synapt.recall.scrub import scrub_text
+
+    def edit(entries):
+        out, changed = [], 0
+        for e in entries:
+            tags = _aside_tags(e)
+            if node_id in (e["id"], e["new_id"]) and (
+                    value in e["text"] or any(isinstance(t, str) and value in t for t in tags)):
+                text = scrub_text(e["text"].replace(value, MARKER))
+                carried = {k: e[k] for k in CARRIED if k in e}
+                if "tags" in e and isinstance(e["tags"], list):
+                    carried["tags"] = [t.replace(value, MARKER) if isinstance(t, str) else t for t in tags]
+                old = e["new_id"]
+                e = dict(e, **_set_aside_entry(e["id"], text, e["status"], e.get("created_at"), e.get("category"),
+                                               carried))
+                if renamed is not None and e["new_id"] != old:
+                    renamed.append((old, e["new_id"]))
+                changed += 1
+            out.append(e)
+        return out, changed
+
+    return edit_set_aside(jsonl_path, edit) or 0
+
+
+def _has_rows(jsonl_path: Path, node_id: str) -> bool:
+    return jsonl_path.exists() and any(
+        isinstance(r, dict) and r.get("id") == node_id
+        for r in (_safe_load(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines()))
+
+
 def redact_node_value(node_id: str, value: str, jsonl_path: Path, db_path: Path | None) -> RedactResult:
-    """Redact ``value`` from every row of ``node_id``, then count what is left. Counts only."""
+    """Redact ``value`` from every row of ``node_id``, then count what is left. Counts only.
+
+    The facts a rewrite set aside are reached too: one that lost ``node_id``, or comes back under it. For the second,
+    the rows of the id it lost are redacted as well, since the store still holds its words there until it is tidied.
+    """
+    from synapt.recall.knowledge import _read_set_aside, set_aside_path
+
     if not value:
         raise EmptyValue()
+    file = set_aside_path(jsonl_path)
+    aside = _read_set_aside(file)
+    ids = [node_id] + sorted({e["id"] for e in aside if e["new_id"] == node_id} - {node_id})
+    ids = [i for i in ids if _has_rows(jsonl_path, i)]
     # A missing node is refused before ANY write, the masked backup included.
-    if not any(
-        isinstance(r, dict) and r.get("id") == node_id
-        for r in (_safe_load(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines())
-    ):
+    if not ids and not any(node_id in (e["id"], e["new_id"]) for e in aside):
         raise NodeNotFound(node_id)
     # A value in a structural field is refused before ANY write, the masked backup included.
-    places = structural_places(jsonl_path, db_path, node_id, value)
+    places = {p for i in ids for p in structural_places(jsonl_path, db_path, i, value)}
+    # In an entry, as in the store, the sessions and turns are structural: a value there is refused, not rewritten.
+    for e in aside:
+        if node_id in (e["id"], e["new_id"]):
+            for k in ("source_sessions", "source_turns"):
+                if any(value in leaf for leaf in _leaves(e.get(k))):
+                    places.add(f"set-aside:{k}")
+    places = sorted(places)
     if places:
         raise StructuralValue(places)
     stamp = _utc_stamp()
     bdir = make_masked_backup(jsonl_path, db_path, value, stamp)
-    rows = redact_jsonl(jsonl_path, node_id, value)
+    rows = sum(redact_jsonl(jsonl_path, i, value) for i in ids)
     if db_path is not None and db_path.exists():
-        redact_db(db_path, node_id, value)
+        for i in ids:
+            redact_db(db_path, i, value)
+    renamed: list = []
+    rows += redact_set_aside(jsonl_path, node_id, value, renamed)
     jsonl_left, db_left, fts_left = count_left(jsonl_path, db_path, value)
+    aside_left = _count_in_text(file.read_bytes().decode("utf-8", "replace"), value) if file.exists() else 0
     return RedactResult(rows, jsonl_left, db_left, fts_left, bdir, count_backup_left(bdir, value),
-                        count_chunks(db_path, value))
+                        count_chunks(db_path, value), aside_left, file if file.exists() else None, renamed)
 
 
 # --- the store's file: old bytes ---

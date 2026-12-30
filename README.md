@@ -66,6 +66,8 @@ The base install is small (about 40 MB in our test) and its search is keyword-on
 
 **Optional second step, semantic search:** `uv tool install "synapt[all]"` adds the embedding provider, the integrations and the code index. It is several GB: the closest install we measured, the `full-runtime` extra (which `all` includes), was about 6 GB and eight minutes on a CPU-only Linux box, much of it GPU packages (torch, nvidia), and `all` adds more. In that test it fell back to keyword search without saying why. We are fixing that; until then, start with the base install.
 
+The code index alone is the `code-index` extra (`uv tool install "synapt[code-index]"`). Its parsers come with the package, one small package per language (Python, JavaScript, TypeScript, Rust, Go), so `synapt code` needs no download at first use.
+
 `synapt init` changes nothing outside the project. To also write the Claude hooks for automatic archive and build, run `synapt init --install-hooks`; the `claude mcp add` line above is the MCP registration, and `synapt init --register-mcp` runs it for you.
 
 ### If you are an AI agent setting this up
@@ -390,7 +392,7 @@ Works with `RunnableWithMessageHistory`, `ConversationChain`, and any LangChain 
 
 ### CrewAI
 
-`SynaptMemory` provides long-term memory storage for CrewAI crews. Records are kept on disk and saved to recall as well. Known limit: its search does not rank by meaning yet; with CrewAI 1.15.17 every record gets the same similarity.
+`SynaptMemory` provides long-term memory storage for CrewAI crews. Records are kept on disk and saved to recall as well. Search ranks records by the embeddings CrewAI saves with them.
 
 ```bash
 pip install "synapt[crewai]"
@@ -594,6 +596,13 @@ synapt recall hidden
 ```
 
 `synapt recall hidden` lists the saved facts that an earlier build hid although their words differ.
+It then lists, by id only, the facts a build set aside because a later fact took their id;
+`--show <id>` prints the words and tags of one and changes nothing, `--restore <id>` brings one back
+with its confidence, tags, sessions, turns and dates, and
+`--drop <id>` removes the last saved copy of one (the session transcript it came from may still hold its words). They are kept in
+`.synapt/recall/knowledge-set-aside.jsonl`, which is never exported and which `synapt recall redact` reaches too.
+Last, it lists superseded or contradicted facts with no record that the tool put them down, with their words;
+consolidate will not write these back by itself, and `--restore <id>` brings one back.
 
 File history and timelines are MCP tools your agent calls:
 
@@ -615,6 +624,21 @@ recall_channel(action="claim", channel="dev", message="m_abc123")
 ### 3. Dashboard
 
 Expose the same shared operational memory in a browser-facing mission-control surface.
+
+The dashboard has no login, so it answers only its own page: a request
+addressed to a host name other than an IP address or `localhost`, or sent from
+a page on another site or another port, is refused. A request the browser
+marks as sent by another site is refused too, except opening its pages from a
+link; over plain http to a LAN address or a machine name a browser may not send
+that mark. No other site can show the dashboard inside a frame. With `--host`
+set to another address than this machine, anyone on that network can still use
+the dashboard, since it has no login; do not do that on a network you do not
+trust. If you open it by a machine name or through a proxy, name that host when
+you start it:
+
+```bash
+synapt dashboard --allow-host mybox.local
+```
 
 ### 4. Spawn / orchestration
 

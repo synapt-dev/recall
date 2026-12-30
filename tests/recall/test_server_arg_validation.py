@@ -159,3 +159,32 @@ def test_a_plain_fastmcp_instance_is_unprotected():
     # a future FastMCP upgrade that changes this default trips a visible
     # failure here rather than in ValidatingFastMCP's tests.
     assert content_blocks[0].text is not None
+
+
+def test_a_client_call_through_the_real_server_reaches_the_check():
+    """The rows above call ValidatingFastMCP.call_tool by hand, so they would
+    stay green if mcp stopped routing a wire call to the override (for
+    example by binding FastMCP's own call_tool as the handler). This one sends
+    both calls from a client session over mcp's in-memory transport, so mcp
+    itself must reach the check."""
+    from datetime import timedelta
+
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    async def _calls():
+        async with create_connected_server_and_client_session(
+            _build_server(), read_timeout_seconds=timedelta(seconds=30)
+        ) as client:
+            refused = await client.call_tool(
+                "_sample_tool", {"action": "write", "accomplishments": "did the thing"}
+            )
+            answered = await client.call_tool(
+                "_sample_tool", {"action": "write", "done": "did the thing"}
+            )
+            return refused, answered
+
+    refused, answered = asyncio.run(_calls())
+    assert refused.isError, refused.content[0].text
+    assert "accomplishments" in refused.content[0].text
+    assert not answered.isError, answered.content[0].text
+    assert "done=did the thing" in answered.content[0].text

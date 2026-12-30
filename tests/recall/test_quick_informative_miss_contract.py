@@ -18,6 +18,7 @@ class _QuickMissDiagnostics:
     oldest_indexed_at: str | None
     embeddings_available: bool = False
     semantic_search_used: bool = False
+    date_filter_active: bool = False
     reason: str = "no_matches"
 
     def format_message(self) -> str:

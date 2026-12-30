@@ -627,7 +627,10 @@ class TestRecallContradict:
             result = recall_contradict(action="list")
         assert "No pending contradictions" in result
 
-    def test_list_shows_pending(self, tmp_path):
+    def test_list_shows_pending(self, tmp_path, monkeypatch):
+        # list asks knowledge.jsonl too whether the old fact still stands, so the
+        # store is declared, as for the confirm below.
+        monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(tmp_path))
         from synapt.recall.server import recall_contradict
         db = _make_db(tmp_path)
         # Add a knowledge node and a contradiction
@@ -781,8 +784,8 @@ class TestRecallContradict:
         assert active[0]["lineage_id"] == "lineage-root"
         assert active[0]["version"] == 2
 
-    def test_confirm_missing_old_node_no_crash(self, tmp_path, monkeypatch):
-        """Confirming a contradiction for a deleted old node does not crash."""
+    def test_confirm_missing_old_node_changes_nothing_and_says_so(self, tmp_path, monkeypatch):
+        """Confirming a contradiction whose old node no store holds writes nothing, and the entry stays open."""
         from synapt.recall.server import recall_contradict
         # A confirm reads knowledge.jsonl for its fact first; keep it under tmp_path.
         monkeypatch.setenv("SYNAPT_RECALL_ROOT", str(tmp_path))
@@ -800,9 +803,17 @@ class TestRecallContradict:
                     action="resolve", contradiction_id=cid,
                     resolution="confirmed",
                 )
-        # Should succeed (contradiction resolved) even though supersession
-        # couldn't find the old node — it silently skips
-        assert "confirmed" in result
+                before = [c["id"] for c in db.list_pending_contradictions()]
+                closed = recall_contradict(
+                    action="resolve", contradiction_id=cid,
+                    resolution="dismissed",
+                )
+        # The word "confirmed" alone stands in both answers, the true and the false one.
+        assert "Nothing was changed" in result and "NOT confirmed" in result
+        assert "superseded" not in result
+        assert before == [cid], "the entry stays pending after the refused confirm"
+        assert not db.load_knowledge_nodes() and not (tmp_path / ".synapt" / "recall" / "knowledge.jsonl").exists()
+        assert "ismissed" in closed and not db.list_pending_contradictions()
 
 
 # ---------------------------------------------------------------------------

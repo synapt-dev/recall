@@ -376,7 +376,8 @@ def test_a_bad_retry_setting_brings_no_address_along(monkeypatch, tmp_path, syna
     failed = _outcome(lambda: emb.LocalEmbeddings(device="cpu").embed(["a"]))
 
     assert failed is not None, "a failed load raised nothing"
-    assert failed["kind"] == "ValueError" and "soon" in failed["text"]
+    # A ValueError still, marked as recall's own refusal so the tool door shows it whole.
+    assert failed["kind"] == "ShownValueError" and "soon" in failed["text"]
     assert "<planted" not in failed["text"] and "<planted" not in failed["printed"]
     assert "<planted" not in synapt_log()
 

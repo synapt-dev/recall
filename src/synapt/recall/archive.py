@@ -60,6 +60,8 @@ _LOCAL_FILES = (
     "sync-refused.txt",
     "upload_manifest.json",
 )
+# Facts a rewrite set aside (knowledge.SET_ASIDE_NAME): never exported, kept by a replace, and counted as data.
+_KEPT_BY_REPLACE = ("knowledge-set-aside.jsonl",)
 
 
 def _data_dir(project_dir: Path) -> Path:
@@ -643,10 +645,12 @@ def _merge_reminders(src_path: Path, dst_path: Path) -> dict:
     return said
 
 
-def _write_knowledge_jsonl(nodes: list[dict], path: Path, keep: list[bytes] = (), held=None) -> None:
+def _write_knowledge_jsonl(nodes: list[dict], path: Path, keep: list[bytes] = (), held=None,
+                           set_aside: list | None = None) -> None:
     """Rewrite ``knowledge.jsonl`` from deduplicated knowledge nodes, then the lines *keep* that held no fact, as they were.
 
-    *held* is the save lock the caller took on *path* before it read the file; without one this takes it.
+    *held* is the save lock the caller took on *path* before it read the file; without one this takes it. What the
+    rewrite sets aside goes into *set_aside* (see ``knowledge._replace_store``).
     """
     from synapt.recall.knowledge import _replace_store, _store_locked
 
@@ -654,10 +658,10 @@ def _write_knowledge_jsonl(nodes: list[dict], path: Path, keep: list[bytes] = ()
     text = "".join(json.dumps(node, sort_keys=True) + "\n" for node in ordered).encode("utf-8")
     data = text + b"".join(line + b"\n" for line in keep)
     if held is not None:
-        _replace_store(held, path, data)
+        _replace_store(held, path, data, set_aside)
         return
     with _store_locked(path, create=True) as f:
-        _replace_store(f, path, data)
+        _replace_store(f, path, data, set_aside)
 
 
 def _merge_knowledge_nodes(local_nodes: list[dict], imported_nodes: list[dict]) -> list[dict]:
@@ -931,6 +935,15 @@ def _rebuild_merged_index(
                     new_node_id=item.get("new_node_id"),
                 )
             db.save_manifest(merged_manifest)
+            # What consolidation took on either side stays taken; written here, so a merge that stops before the
+            # swap leaves the store's own list as it was.
+            from synapt.recall.consolidate import merged_consolidation_state
+            from synapt.recall.sharding import live_store_path
+            for key, value in merged_consolidation_state(
+                    live_store_path(local_index_dir), sorted(local_index_dir.parent.glob("worktrees/*/journal.jsonl")),
+                    live_store_path(imported_index_dir),
+                    sorted(imported_index_dir.parent.glob("worktrees/*/journal.jsonl"))).items():
+                db.set_metadata(key, value)
         finally:
             db.close()
 
@@ -950,7 +963,7 @@ def _rebuild_merged_index(
 
 
 def store_holds_data(store: Path) -> bool:
-    """True when *store* has any file besides locks, logs, settings and sync state. A linked folder counts as data."""
+    """True when *store* has any file besides locks, a build's running marker, logs, settings and sync state. A linked folder counts as data."""
     if not store.is_dir():
         return False
     for path in store.rglob("*"):
@@ -959,7 +972,9 @@ def store_holds_data(store: Path) -> bool:
             continue
         if rel.parts[0].endswith(".lock.waiting") or path.name.endswith((".lock", ".log")):
             continue
-        if rel.as_posix() not in _LOCAL_FILES + ("hook-runs.jsonl", "build-deferrals.jsonl", "spawn_state.json"):
+        if rel.as_posix() not in _LOCAL_FILES + (
+            "hook-runs.jsonl", "build-deferrals.jsonl", "spawn_state.json", "build.running",
+        ):
             return True
     return False
 
@@ -1044,6 +1059,11 @@ def import_notes(summary: dict) -> list[str]:
     if summary.get("build_owed"):
         notes.append("Your index was missing or empty, so your earlier turns are not in the merged one. "
                      "Run `synapt recall build` to bring them back.")
+    if summary.get("set_aside"):
+        notes.append(summary["set_aside"])
+    if summary.get("knowledge_not_written"):
+        notes.append(f"Your saved facts file was NOT rewritten and is as it was: {summary['knowledge_not_written']}. "
+                     "The index holds the facts of the archive; import it again when the file can be written.")
     return notes
 
 
@@ -1112,7 +1132,7 @@ def import_recall_archive(
                 if src_wt.exists() and not dst_wt.exists():
                     src_wt.rename(dst_wt)
 
-            for name in _LOCAL_FILES:
+            for name in _LOCAL_FILES + _KEPT_BY_REPLACE:
                 if (data_dir / name).is_file():
                     shutil.copy2(data_dir / name, extracted_dir / name)
             kept = _swap_in_store(extracted_dir, data_dir)
@@ -1182,7 +1202,11 @@ def import_recall_archive(
         if imported_summaries.is_file() and not (data_dir / imported_summaries.name).exists():
             shutil.copy2(imported_summaries, data_dir / imported_summaries.name)
 
-        from synapt.recall.knowledge import _store_locked, kept_lines, left_out, read_nodes, unreadable_lines
+        from synapt.recall.knowledge import (
+            SetAsideFailed, _store_locked, kept_lines, left_out, read_nodes, set_aside_note, unreadable_lines)
+
+        set_aside: list = []
+        not_set_aside = ""
 
         # Regenerate knowledge.jsonl from merged DB state if we have one.
         merged_chunks, _manifest, merged_nodes, _pending = _load_index_state(data_dir / "index", with_text=False)
@@ -1211,7 +1235,13 @@ def import_recall_archive(
                 # the index.
                 late = {n.id: n.to_dict() for n in read_nodes(kn) if n.to_dict() != saved.get(n.id)}
                 merged_nodes = [n for n in merged_nodes if n.get("id") not in late] + list(late.values())
-                _write_knowledge_jsonl([n for n in merged_nodes if n.get("id") not in hidden], kn, keep, held)
+                try:
+                    _write_knowledge_jsonl([n for n in merged_nodes if n.get("id") not in hidden], kn, keep, held,
+                                           set_aside)
+                except SetAsideFailed as exc:
+                    # The file stays as it was; the index already holds the merged facts, and the next import of
+                    # the same archive writes the file.
+                    not_set_aside = str(exc)
 
         summary = dict(manifest)
         summary.update(merged_index_stats)
@@ -1222,6 +1252,8 @@ def import_recall_archive(
         summary["mode"] = "merge"
         summary["saved_lines_unreadable"] = unreadable
         summary.update(reminders_said)
+        summary["set_aside"] = set_aside_note(set_aside, kn)
+        summary["knowledge_not_written"] = not_set_aside
         summary["settings_skipped"] = settings_skipped
         summary["session_count"] = len({c.session_id for c in merged_chunks})
         return summary

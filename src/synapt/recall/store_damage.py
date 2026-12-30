@@ -19,7 +19,7 @@ ALL_READ = "store files: all lines read"
 def store_files(project_dir: Path | None = None) -> list[tuple[Path, object]]:
     """Each store file there is, with the function that numbers the lines its reader cannot read.
 
-    Every worktree's journal, the facts, the corrections, every channel log and
+    Every worktree's journal, the facts, those set aside, the corrections, every channel log and
     every cross-org inbox. A folder that cannot be resolved, or that the store-path
     policy refuses, is left out; none is made.
     """
@@ -36,7 +36,9 @@ def store_files(project_dir: Path | None = None) -> list[tuple[Path, object]]:
     if (data_dir / "journal.jsonl").is_file():
         journals.insert(0, data_dir / "journal.jsonl")  # the layout before worktrees
     files += [(p, journal.damaged_line_numbers) for p in journals]
-    files.append((knowledge._knowledge_path(project_dir), knowledge.damaged_line_numbers))
+    facts = knowledge._knowledge_path(project_dir)
+    files.append((facts, knowledge.damaged_line_numbers))
+    files.append((knowledge.set_aside_path(facts), knowledge.set_aside_damaged_line_numbers))
     files.append((corrections._corrections_path(project_dir), corrections.damaged_line_numbers))
     for folder, numbers in ((rooms_folder, channel.damaged_line_numbers),
                             (lambda: direct._cross_org_root(project_dir), direct.damaged_line_numbers)):

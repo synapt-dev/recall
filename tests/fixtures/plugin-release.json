@@ -1,0 +1,24 @@
+{
+  "plugins": {
+    "claude-plugin": {
+      "files": {
+        ".claude-plugin/plugin.json": "c769fe55b6ca9b14c2d56925d6e452c4b9f794155af033a9d7129c707f1d3d5a",
+        ".mcp.json": "7ed6361ac9217a385e08b6b89bbdd812b94a99ca77ed5d6ef769bf89b94093b8",
+        "hooks/hooks.json": "c799d279264d2c88e17188e3a904d1f4310590e6a6fd8019b4211304f21faa7c",
+        "project-settings.json": "2f07e0aa44846e826a8e2d004f9ab1fa13b4060ab62de81499c4e85cd710f45c",
+        "skills/recall/SKILL.md": "28a3bdca2531b0304a07ce2d535922bb4b5a52c0eccb56fed053c716b935f825"
+      },
+      "version": "0.3.0"
+    },
+    "codex-plugin": {
+      "files": {
+        ".codex-plugin/plugin.json": "d7c661a6380e0e5605df298e05435e73849ae9875c0f0c7e9314481dd51fcf33",
+        ".mcp.json": "6875c6810211d6d7016bcb3d80536821ecc5fce684a9f5a80d5350eed4531310",
+        "AGENTS.md": "ee38ad9329f4301f51923b25e8af5de7df29c315ee65ecd6f47857b270e6102c",
+        "hooks/hooks.json": "465edfe53fa594a5062f1d9a6762e92afdced15294862acd0128daa8ca7f49a1"
+      },
+      "version": "0.3.0"
+    }
+  },
+  "recall": "0.31.2"
+}

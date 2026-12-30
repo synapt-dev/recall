@@ -35,6 +35,8 @@ import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
+from synapt._models._utils import ShownError, ShownRuntimeError
+
 logger = logging.getLogger(__name__)
 
 GENERATIONS_DIRNAME = "generations"
@@ -87,7 +89,7 @@ def _atomic_replace_with_retry(src, dst, **schedule) -> None:
     _retry_on_windows(lambda: os.replace(src, dst), **schedule)
 
 
-class PointerUnreadable(PermissionError):
+class PointerUnreadable(ShownError, PermissionError):
     """CURRENT could not be read on any try. Never None in its place: None means "no generation yet", and a
     reader that took it would search the flat layout, an empty or an older store, without a word.
 
@@ -516,7 +518,7 @@ def _rebuild_and_publish(index_dir: Path, chunks: list, max_retries: int, part: 
         # safe to discard and retry against whatever is CURRENT now.
         shutil.rmtree(gen_path, ignore_errors=True)
         if attempt >= max_retries:
-            raise RuntimeError(
+            raise ShownRuntimeError(
                 f"rebuild_and_publish: lost the CAS race {attempt} times in a "
                 f"row against {index_dir} -- giving up rather than retrying forever"
             )
