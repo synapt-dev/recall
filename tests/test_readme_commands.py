@@ -14,9 +14,12 @@ pattern and stops with "no matches found".
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import subprocess
 import sys
+import textwrap
 from html import unescape
 from pathlib import Path
 
@@ -98,8 +101,13 @@ def pasted_lines(text: str, html: bool = False) -> list[str]:
         shell = [block for block in blocks if any(_COMMAND.match(line) for line in block)]
         return [line for block in shell for line in block if _COMMAND.match(line) or line.lstrip().startswith("#")]
     found: list[str] = []
-    inside = False
+    inside, until = False, ""
     for line in text.splitlines():
+        if until:  # a here-document with a quoted end word: the shell reads nothing in it
+            until = "" if line.strip() == until else until
+            continue
+        opened = re.search(r"<<'(\w+)'\s*$", line) if inside else None
+        until = opened.group(1) if opened else ""
         if line.strip().startswith("```"):
             inside = not inside and bool(_FENCE_OPEN.match(line.strip()))
         elif inside and line.strip():
@@ -126,6 +134,29 @@ def test_the_paste_checks_see_both_faults_and_pass_the_quoted_form():
     assert [has_note(line) for line in pasted_lines(alone)] == [True, False]
     alone = "<pre><code># each repo's log\nsynapt init</code></pre>"
     assert [has_note(line) for line in pasted_lines(alone, html=True)] == [True, False]
+
+
+def test_the_paste_checks_skip_only_a_quoted_here_document():
+    text = "```bash\npython3 - <<'PY'\nx[0] = 1\nPY\npip install synapt[x]\ncat <<PY\ny[0]\nPY\n```\n"
+    assert pasted_lines(text) == ["python3 - <<'PY'", "pip install synapt[x]", "cat <<PY", "y[0]", "PY"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the README gives these steps for macOS and Linux")
+def test_the_readme_step_takes_out_our_hooks_and_keeps_the_rest(tmp_path, monkeypatch):
+    from synapt.recall import cli
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    path = tmp_path / ".claude" / "settings.json"
+    path.parent.mkdir()
+    mine = {"type": "command", "command": "echo mine"}
+    before = {"theme": "dark", "hooks": {"PreCompact": [{"matcher": "", "hooks": [mine]}], "Stop": [{"hooks": [mine]}]}}
+    path.write_text(json.dumps(before), encoding="utf-8")
+    assert cli._install_global_hooks("/a b/synapt") == 3
+    assert path.read_text(encoding="utf-8").count("synapt") == 3
+    section = README.read_text(encoding="utf-8").split("## Remove recall and all its data")[1]
+    step = re.search(r"python3 - <<'PY'\n(.*?)\n *PY\n", section, re.S).group(1)
+    subprocess.run([sys.executable, "-c", textwrap.dedent(step)], check=True, timeout=60)
+    assert json.loads(path.read_text(encoding="utf-8")) == before
 
 
 def test_the_readme_and_the_docs_pages_give_the_paste_checks_lines_to_read():

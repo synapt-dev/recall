@@ -573,14 +573,89 @@ command for each. Two flags add the edits outside it, and each says what it will
 write before it does:
 
 - `--register-mcp` registers the Synapt MCP server in Claude Code (runs
-  `claude mcp add`, which edits Claude Code's MCP config; `--global` makes it
-  user-wide)
+  `claude mcp add`, which writes `.mcp.json` in the project; `--global` makes it
+  user-wide and edits Claude Code's own config instead)
 - `--install-hooks` writes bounded `SessionStart`, bounded `SessionEnd`
   checkpoint capture, and `PreCompact` hooks into `~/.claude/settings.json`,
   each calling the absolute path of the `synapt` it was run from. A settings
   file that is not valid JSON is left untouched.
 
 `synapt recall setup` remains available as the explicit recall-scoped equivalent.
+
+## Remove recall and all its data
+
+There is no command for this yet. These are the steps by hand, for macOS and Linux. They delete saved facts, journals
+and copies of transcripts for good, so keep a copy first if you may want them back.
+
+1. **Close** Claude Code, Codex and anything else that runs `synapt`, so that nothing writes while you delete.
+
+2. **Take the hooks out** of `~/.claude/settings.json`, if you used `--install-hooks`. This keeps every other setting
+   and leaves the old file beside it as `settings.json.before`:
+
+   ```bash
+   python3 - <<'PY'
+   import json, pathlib, shutil
+   path = pathlib.Path.home() / ".claude" / "settings.json"
+   shutil.copy2(path, path.with_name("settings.json.before"))
+   settings = json.loads(path.read_text(encoding="utf-8"))
+   ours = lambda hook: all(word in hook.get("command", "") for word in ("synap", " recall "))
+   for event, groups in list(settings.get("hooks", {}).items()):
+       for group in groups:
+           group["hooks"] = [hook for hook in group.get("hooks", []) if not ours(hook)]
+       settings["hooks"][event] = [group for group in groups if group["hooks"]]
+       if not settings["hooks"][event]:
+           del settings["hooks"][event]
+   path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+   PY
+   ```
+
+3. **Take the server out** of your assistant. In Claude Code, run these in each project; one that finds nothing says so:
+
+   ```bash
+   claude mcp remove synapt -s local
+   claude mcp remove synapt -s project
+   claude mcp remove synapt -s user
+   ```
+
+   A project's `.mcp.json` stays, without our entry; delete it if nothing else is in it. If you installed the plugin:
+
+   ```bash
+   claude plugin uninstall synapt-recall@synapt-plugins
+   claude plugin marketplace remove synapt-plugins
+   ```
+
+   In Codex, delete the `[mcp_servers.synapt]` and `[mcp_servers.synapt.env]` parts of `~/.codex/config.toml`.
+
+4. **Find the data.** Each project has its own `.synapt` folder; put your code folder in place of `~` to search less:
+
+   ```bash
+   find ~ -type d \( -name .synapt -o -name .synapse-recall \) -prune 2>/dev/null
+   ```
+
+5. **Delete it.** In each project from that list, delete the folder, and the `.synapt/` line in `.gitignore`:
+
+   ```bash
+   rm -rf .synapt
+   ```
+
+   `~/.synapt` holds your settings, team messages and the data of the framework integrations. Other synapt tools can
+   keep files there too, so look before you delete it:
+
+   ```bash
+   ls ~/.synapt
+   rm -rf ~/.synapt
+   ```
+
+6. **Remove the program**, the way you installed it: `uv tool uninstall synapt`, `pipx uninstall synapt` or
+   `pip uninstall synapt`.
+
+What these steps do not reach:
+
+- your assistant's own transcripts, in `~/.claude/projects` and `~/.codex/sessions`; recall only read them
+- a Hugging Face dataset, if you set up sync: delete it on their site
+- archives you made with `synapt recall export`, a store kept elsewhere through `SYNAPT_RECALL_ROOT`, and your backups
+- models an extra downloaded, in `~/.cache/huggingface`, which other programs may use too
+- pictures and files uploaded in the dashboard, in `synapt-uploads` in the system's temporary folder
 
 ## Product tiers
 
