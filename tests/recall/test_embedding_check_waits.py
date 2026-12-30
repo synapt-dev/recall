@@ -684,9 +684,8 @@ def test_a_fill_that_always_fails_is_tried_once_more_then_never(tmp_path, provid
     assert _vectors(store)["The ferry leaves at noon"] == 0
 
 
-def test_a_check_that_meets_a_damaged_turn_names_the_column_not_the_turn(tmp_path, provider, caplog):
-    """The check reads every turn, and SQLite's error quotes a turn that is not UTF-8 whole. The search goes on with
-    the vectors on disk, and the log names the column and none of the turn's words."""
+def _damaged_store(tmp_path, damaged_vector: float, other_vector: float | None = None) -> int:
+    """260 turns whose vectors match their text, then one turn's text damaged. Returns how many there are."""
     count, damaged = 260, 40  # the opening itself reads the newest 200 turns, so an older one meets the check first
     db = RecallDB(tmp_path / "recall.db")
     chunks = [TranscriptChunk(
@@ -694,7 +693,9 @@ def test_a_check_that_meets_a_damaged_turn_names_the_column_not_the_turn(tmp_pat
         user_text=f"note {i} about the {'harbour' if i == count - 1 else 'boats'}", assistant_text="yes",
         tools_used=[], files_touched=[]) for i in range(count)]
     db.save_chunks(chunks)
-    db.save_embeddings({r: _emb(1.0 + r % 5) for (r,) in db._conn.execute("SELECT rowid FROM chunks").fetchall()})
+    db.save_embeddings({r: _emb(other_vector or 1.0 + r % 5) for (r,) in db._conn.execute("SELECT rowid FROM chunks").fetchall()})
+    far = db._conn.execute("SELECT rowid FROM chunks WHERE id = ?", (f"s:t{damaged}",)).fetchone()[0]
+    db.save_embeddings({far: _emb(damaged_vector)})
     db.set_metadata("embedding_hash", db.content_hash())
     for (name,) in db._conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
         db._conn.execute(f'DROP TRIGGER "{name}"')
@@ -703,6 +704,14 @@ def test_a_check_that_meets_a_damaged_turn_names_the_column_not_the_turn(tmp_pat
     db._conn.commit()
     db.close()
     assert changed == 1
+    return count
+
+
+def test_a_check_that_meets_a_damaged_turn_names_the_column_not_the_turn(tmp_path, provider, caplog):
+    """The check reads every turn, and SQLite's error quotes a turn that is not UTF-8 whole. The search goes on with
+    the vectors on disk, and the log names the column and none of the turn's words."""
+    # The damaged turn points away from the query: the other vectors tie, and a tie's order differs by machine.
+    count = _damaged_store(tmp_path, damaged_vector=-1.0)
     with caplog.at_level(logging.WARNING):
         index = _open(tmp_path)
         assert index._embedding_check_pending and not _warnings(caplog)  # control: the opening did not meet it
@@ -711,6 +720,15 @@ def test_a_check_that_meets_a_damaged_turn_names_the_column_not_the_turn(tmp_pat
         "Embedding check failed: Could not decode to UTF-8 column 'user_text'"]
     assert "pa#ss" not in caplog.text
     assert index._embedding_status == "active" and len(index._emb_rowids) == count  # the vectors on disk serve
+
+
+def test_a_search_whose_best_matches_hold_the_damaged_turn_answers_by_words(tmp_path, provider, caplog):
+    """The damaged turn is the one vector near the query, so the search has to read it: it goes on by words."""
+    _damaged_store(tmp_path, damaged_vector=1.0, other_vector=-1.0)
+    with caplog.at_level(logging.WARNING):
+        assert "harbour" in _plain(_open(tmp_path))
+    assert [r.getMessage().split(":")[0] for r in _warnings(caplog)] == [
+        "Embedding check failed", "Hybrid search failed, using BM25 only"]
 
 
 def test_the_shared_backfill_names_the_error_kind_not_its_text(tmp_path, provider, monkeypatch, caplog):
