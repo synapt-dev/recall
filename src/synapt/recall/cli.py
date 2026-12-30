@@ -4363,7 +4363,11 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
 
     if getattr(args, "list_merges", False):
         from synapt.recall.consolidate import list_merges
+        from synapt.recall.knowledge import _knowledge_path
 
+        if not _knowledge_path(working_folder()).exists():
+            print("[consolidate] No saved facts here, so there is nothing to merge.")
+            return
         path, count = list_merges(working_folder())
         print(f"[consolidate] {count} saved fact(s) say the same words as another and would be merged. "
               f"Nothing was changed. The list: {path}")

@@ -9,7 +9,8 @@ All notable changes to synapt are documented here.
   the old ones again, and the last step compared every pair one by one for over 20 minutes, so a run with a time
   limit was stopped before it saved its merges, while the decision log already named them. The old facts are now
   embedded once a run, only facts that say the same words are compared, and the log is written after the merges are
-  saved. The same facts merge as before, and a full build still lists the look-alikes.
+  saved. The same facts merge as before, and a full build still lists the look-alikes;
+  it is only faster where numpy is installed.
 - **`synapt recall consolidate --list-merges`** writes the merges the next run would make to `merge-list.json` beside
   the saved facts, with the call that brings each one back, and changes nothing.
 - **A fact corrected in 0.25.2 or older stays corrected after an upgrade.** Those releases wrote a confirmed

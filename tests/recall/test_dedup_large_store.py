@@ -6,6 +6,7 @@ Everything here is made up; the store is in a temporary folder.
 """
 import json
 import random
+import sys
 import warnings
 
 import pytest
@@ -136,6 +137,36 @@ def test_merges_the_same_when_nobody_asks_for_look_alikes(root, provider, seed):
     assert sorted(merged) == sorted(want)
 
 
+class _NoNumpy:
+    def find_spec(self, name, path=None, target=None):
+        if name.partition(".")[0] == "numpy":
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+
+
+@pytest.fixture
+def no_numpy(monkeypatch):
+    """A plain install: numpy comes with the extras only."""
+    for name in [n for n in sys.modules if n.partition(".")[0] == "numpy"]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [_NoNumpy(), *sys.meta_path])
+    with pytest.raises(ModuleNotFoundError):
+        import numpy  # noqa: F401
+
+
+@pytest.mark.parametrize("with_vectors", [True, False])
+def test_without_numpy_a_build_finds_the_same(root, no_numpy, monkeypatch, with_vectors):
+    provider = Provider() if with_vectors else None
+    monkeypatch.setattr(embeddings, "get_embedding_provider", lambda *a, **k: provider)
+    _save(root, _made_up(120, 5))
+    nodes = K.read_nodes(K._knowledge_path(root), status="active")
+    want_merged, want_alike = _every_pair(
+        nodes, {n.id: Provider._of(n.content) if with_vectors else [0.0] for n in nodes}, 0.7, 0.85)
+    assert want_merged and want_alike
+    merged, alike = [], []
+    assert K.dedup_knowledge_nodes(project_dir=root, merged_pairs=merged, lookalikes=alike) == len(want_merged)
+    assert (merged, alike) == (want_merged, want_alike)
+
+
 def test_close_in_meaning_only_is_still_found(root, monkeypatch):
     a, b = "gateway listens on 8081", "port of the entry service: 8081"
     provider = Provider({a: [1.0, 0.0], b: [0.99, 0.1], "cache is cold": [0.0, 1.0]})
@@ -255,6 +286,18 @@ def test_the_list_names_each_merge_and_changes_nothing(root, provider, capsys, m
     assert len(K.read_nodes(K._knowledge_path(root), status="active")) == 4
     cli.main()
     assert json.loads(listed.read_text(encoding="utf-8")) == [], "a new list takes the place of the old one"
+
+
+def test_a_list_where_nothing_was_saved_says_so_and_writes_nothing(root, tmp_path, capsys, monkeypatch):
+    from synapt.recall import cli
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.chdir(empty)
+    monkeypatch.setattr("sys.argv", ["synapt recall", "consolidate", "--list-merges"])
+    cli.main()
+    assert "No saved facts" in capsys.readouterr().out
+    assert not list(empty.rglob("merge-list*"))
 
 
 def test_a_saved_fact_is_embedded_once_in_a_run(root, provider):

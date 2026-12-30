@@ -1221,8 +1221,9 @@ def _later_alike(
     Comparing all pairs one by one in Python took over 20 minutes at 8,000 facts, so numpy looks
     for the close vectors, a block at a time. It may name a pair too many, never one too few: the
     caller measures each named pair again. Vectors of different widths are not compared.
+    A plain install has no numpy: then every pair of one width is named, and the caller's own
+    measure decides, as slowly as before.
     """
-    import numpy as np
     from synapt.recall.clustering import _jaccard
 
     by_width: dict[int, list[int]] = {}
@@ -1230,6 +1231,11 @@ def _later_alike(
         if emb_map.get(node.id) is not None:
             by_width.setdefault(len(emb_map[node.id]), []).append(i)
     close: dict[int, list[int]] = {}
+    try:
+        import numpy as np
+    except ImportError:
+        close = {i: at[k + 1:] for at in by_width.values() for k, i in enumerate(at)}
+        by_width = {}
     for at in by_width.values():
         vectors = np.array([emb_map[nodes[i].id] for i in at], dtype=np.float64)
         lengths = np.linalg.norm(vectors, axis=1, keepdims=True)
