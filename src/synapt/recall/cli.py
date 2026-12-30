@@ -72,6 +72,7 @@ from synapt.recall.core import (
     format_size,
     TranscriptIndex,
     build_index,
+    capture_stop,
     project_data_dir,
     project_index_dir,
     working_folder,
@@ -3297,12 +3298,17 @@ def cmd_stats(args: argparse.Namespace) -> None:
     from synapt.recall.sharding import is_sharded
 
     index_dir = _resolve_index_dir(args)
+    stop = None
+    with contextlib.suppress(Exception):  # the line is told where it can be; the stats stand without it
+        stop = capture_stop()
     if (
         not (index_dir / "recall.db").exists()
         and not (index_dir / "manifest.json").exists()
         and not is_sharded(index_dir)
     ):
         print(f"Error: no index found at {index_dir}", file=sys.stderr)
+        if stop is not None:
+            print(stop.line(), file=sys.stderr)
         sys.exit(1)
 
     from synapt.recall.sharded_db import open_for_stats
@@ -3327,6 +3333,8 @@ def cmd_stats(args: argparse.Namespace) -> None:
     print("=" * 40)
     print(f"  Project:          {Path.cwd()}")
     print(f"  Index:            {index_dir}")
+    if stop is not None:
+        print(f"  {stop.line()}")
     print(f"  Chunks:           {stats.get('chunk_count', 0)}")
     print(f"  Sessions:         {stats.get('session_count', 0)}")
     print(f"  Avg chunks/sess:  {stats.get('avg_chunks_per_session', 0):.1f}")
@@ -5727,8 +5735,17 @@ def cmd_hook(args: argparse.Namespace) -> None:
     if event == "session-start":
         include_continuity = _session_start_continuity_allowed(source)
 
-    # Opt-out check
-    if (project_data_dir() / "no-auto-capture").exists():
+    # Opt-out check: a no-auto-capture from the working folder up to the checkout's top, or in the store in use.
+    # Said, not silent: session start prints one line and nothing else, and writes nothing.
+    stop = capture_stop()
+    if stop is None and event == "precompact":
+        # It keeps the chats of the project the session started in, so a no there holds wherever the session stands now.
+        stop = capture_stop(_precompact_project(payload))
+    if stop is not None:
+        if stop.unreadable:
+            print(stop.line(), file=sys.stderr)
+        if event == "session-start":
+            print(stop.line())
         return
 
     if event == "session-start":
@@ -5822,6 +5839,11 @@ def cmd_hook(args: argparse.Namespace) -> None:
                 earlier = _import_leftovers(store)[0]
                 if earlier and not _is_initialized_store(store):
                     banners.append(f"INFO: this store is empty. An earlier one is at {', '.join(map(str, earlier.values()))}")
+            except Exception:
+                pass
+            try:
+                from synapt.recall.core import other_store_notices
+                banners.extend(other_store_notices(project_data_dir(project)))
             except Exception:
                 pass
 
@@ -6175,6 +6197,9 @@ def cmd_setup(args: argparse.Namespace) -> None:
 
     project = working_folder()
     print(f"[setup] Project: {project}")
+    with contextlib.suppress(Exception):
+        if (stop := capture_stop()) is not None:
+            print(f"[setup] {stop.line()} Setup goes on: a command typed by hand still captures.")
     print()
 
     register_mcp = bool(getattr(args, "register_mcp", False))

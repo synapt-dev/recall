@@ -331,6 +331,13 @@ class TestSyncClaudeMemorySourceOnStartup:
     -- several tests call register_tools() directly against whatever
     memory directory happens to exist on the machine running the suite)."""
 
+    @pytest.fixture(autouse=True)
+    def _no_stop(self, monkeypatch):
+        # The rows below look at the receipt's line; the rows under a no-auto-capture are in test_no_capture_roads.py.
+        from synapt.recall import server
+
+        monkeypatch.setattr(server, "capture_stop", lambda: None)
+
     def test_no_receipt_logs_nothing(self, monkeypatch, capsys):
         from synapt.recall import server
 

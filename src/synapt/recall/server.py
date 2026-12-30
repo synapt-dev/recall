@@ -59,6 +59,7 @@ from synapt.recall.core import (
     TranscriptIndex,
     atomic_json_write,
     backfill_knowledge_embeddings,
+    capture_stop,
     describe_root_source,
     format_size,
     project_data_dir,
@@ -2690,6 +2691,9 @@ def recall_setup(install_hooks: bool = False, no_hook: bool = False) -> str:
     not_ignored = _ensure_gitignore(cwd, store)
     steps.append(f"NOT ignored by git: {not_ignored}"
                  if not_ignored else ".synapt/ ensured in .gitignore")
+    with contextlib.suppress(Exception):
+        if (stop := capture_stop()) is not None:
+            steps.append(f"{stop.line()} Setup goes on: a command asked for still captures.")
 
     # 2. Archive transcripts + build index
     try:
@@ -2809,6 +2813,9 @@ def recall_stats() -> str:
     from synapt.recall.sharding import is_sharded
 
     index_dir = project_index_dir()
+    stop = None
+    with contextlib.suppress(Exception):
+        stop = capture_stop()
 
     # Check for recall.db, legacy manifest.json, or the sharded layout
     if (
@@ -2816,7 +2823,8 @@ def recall_stats() -> str:
         and not (index_dir / "manifest.json").exists()
         and not is_sharded(index_dir)
     ):
-        return f"No index found at {index_dir}. Run `synapt recall setup` first."
+        missing = f"No index found at {index_dir}. Run `synapt recall setup` first."
+        return f"{missing}\n{stop.line()}" if stop else missing
 
     from synapt.recall.sharded_db import ShardedRecallDB, open_for_stats
 
@@ -2848,6 +2856,8 @@ def recall_stats() -> str:
             f"Sessions: {stats.get('session_count', 0)}",
             f"Avg chunks/session: {stats.get('avg_chunks_per_session', 0):.1f}",
         ]
+        if stop is not None:
+            lines.append(stop.line())
         if stats.get("date_range"):
             dr = stats["date_range"]
             lines.append(f"Date range: {dr['earliest'][:10]} to {dr['latest'][:10]}")
@@ -6309,6 +6319,10 @@ def _sync_claude_memory_source_on_startup() -> None:
     import sys
 
     try:
+        # Under a no-auto-capture the person's memory files are not copied into the index: one line, once a start.
+        if (stop := capture_stop()) is not None:
+            print(stop.line(), file=sys.stderr)
+            return
         from synapt.recall.claude_memory_source import admit_and_index_claude_memory
 
         started = time.monotonic()

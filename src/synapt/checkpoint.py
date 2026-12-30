@@ -16,6 +16,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from synapt.no_capture import capture_stop
 from synapt.out_of_git import keep_out_of_git
 from synapt.scrub import scrub_text, strip_system_artifacts
 
@@ -599,7 +600,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--event-json", default="-", help="Hook event JSON path, or - for stdin")
     args = parser.parse_args(argv)
     try:
-        write_checkpoint(_read_event(args.event_json))
+        payload = _read_event(args.event_json)
+        # A no-auto-capture holds whoever calls: one line on stderr, nothing written. A payload that names no event
+        # cannot tell a hook from a person, and in doubt the no holds.
+        folders = [Path(_string(payload, "cwd", os.getcwd()) or os.getcwd())]
+        # The words are those of the project the session started in, so a no there holds wherever it ends.
+        started = os.environ.get("CLAUDE_PROJECT_DIR")
+        if started and Path(started).is_dir():
+            folders.append(Path(started))
+        for folder in folders:
+            stop = capture_stop(folder, lambda: checkpoint_path(folder).parents[2])
+            if stop is not None:
+                print(stop.line(), file=sys.stderr)
+                return 0
+        write_checkpoint(payload)
     except Exception as exc:
         print(f"synapt recall checkpoint: {exc}", file=sys.stderr)
         return 1

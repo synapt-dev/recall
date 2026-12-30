@@ -582,6 +582,18 @@ write before it does:
 
 `synapt recall setup` remains available as the explicit recall-scoped equivalent.
 
+To switch automatic capture off, put a file named `no-auto-capture` in a folder's `.synapt/recall` folder, at
+the top of a git checkout for the whole checkout. It holds for that folder and every folder below it, up to the
+checkout's top, a subfolder with a store of its own included, and the one in the store recall uses holds wherever
+that store lies. It stops what the `SessionStart`, `PreCompact` and `SessionEnd` hooks capture, and the copy of your
+Claude Code memory files the MCP server makes when it starts; session start then prints one line naming the file.
+Commands you type by hand, such as `synapt recall build`, still work. To undo it, delete the file.
+
+The file does not remove what recall kept before. That stays until you delete the folder's `.synapt/recall`, which
+takes everything in that store with it, saved facts and this file too. A chat belongs to the folder it was started in:
+if you start one where recall records and move into a folder with the file, the chat is still kept, whole, the next time
+recall looks at the folder it was started in.
+
 ## Remove recall and all its data
 
 There is no command for this yet. These are the steps by hand, for macOS and Linux. They delete saved facts, journals

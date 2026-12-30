@@ -36,6 +36,8 @@ from pathlib import Path
 from typing import Optional
 
 from synapt._models._utils import MODEL_FETCH_HINT, ShownValueError, error_kind_line, sqlite_error_text
+from synapt.no_capture import NO_AUTO_CAPTURE, CaptureStop, _git_top_holding, _no_capture_in
+from synapt.no_capture import capture_stop as _capture_stop
 from synapt.recall._transcript_line import read_entry
 from synapt.recall.scrub import scrub_text, scrub_value
 
@@ -6285,6 +6287,30 @@ def _is_initialized_store(recall_dir: Path) -> bool:
     return False
 
 
+# A person's own files in a .synapt/recall folder, as patterns under it: the file that switches capture off, reminders,
+# settings, copied transcripts. Files other tools or recall's machinery leave there (spawn_state.json, hook-runs.jsonl,
+# catch-up-gave-nothing.txt, locks) are not among them.
+OWN_FILES = ("no-auto-capture", "reminders.json", "config.json", "worktrees/*/transcripts/*.jsonl")
+
+
+def _holds_own_files(recall_dir: Path) -> bool:
+    """True when *recall_dir* is an initialized store or holds one of OWN_FILES as a regular file, empty or not.
+
+    The walk up, the look down and the line for a store further up ask this, so a subfolder whose folder holds only
+    the file that switches capture off keeps its no. _is_initialized_store stays the question "does it hold history".
+    The look down asks this of up to LOOK_DOWN_FOLDERS folders at every start, most of them without a store, so a
+    folder that is not there is answered by one question.
+    """
+    if not recall_dir.is_dir():
+        return False
+    if _is_initialized_store(recall_dir):
+        return True
+    try:
+        return any(p.is_file() for pattern in OWN_FILES for p in recall_dir.glob(pattern))
+    except OSError:
+        return False
+
+
 BEFORE_IMPORT_PREFIX = "recall.before-import-"
 INCOMING_PREFIX = "recall.incoming-"
 INDEX_BEFORE_PREFIX = "index.before-import-"
@@ -6382,8 +6408,8 @@ def _repair_missing_index(store: Path) -> None:
 
 def _nearest_existing_store_root(path: Path, stop_at: Path | None = None) -> Path | None:
     """Walk up from *path* and return the NEAREST ancestor (including
-    *path* itself) that already has an initialized ``.synapt/recall``
-    store, stopping at *stop_at* (inclusive) if given, else at ``$HOME``
+    *path* itself) whose ``.synapt/recall`` store holds history or own
+    files, stopping at *stop_at* (inclusive) if given, else at ``$HOME``
     or the filesystem root. Returns ``None`` if none exists in that range.
 
     A store deliberately initialized at a root NESTED under an agent desk
@@ -6417,7 +6443,7 @@ def _nearest_existing_store_root(path: Path, stop_at: Path | None = None) -> Pat
     current = path.resolve()
     while True:
         store = current / ".synapt" / "recall"
-        if _is_initialized_store(store) or _import_stopped_midway(store):
+        if _holds_own_files(store) or _import_stopped_midway(store):
             return current
         if current == limit or current == home or current == current.parent:
             return None
@@ -7183,27 +7209,17 @@ def _walk_around(root: Path, *, walks: bool) -> tuple[Path | None, Path | None, 
     return nearest_store_root, boundary, top
 
 
-def _git_top_holding(folder: Path) -> Path | None:
-    """The nearest folder at or above *folder*, short of $HOME, that holds a .git (a folder, or a worktree's or
-    submodule's file)."""
-    home = Path.home().resolve()
-    for candidate in (folder, *folder.parents):
-        if candidate == home:
-            return None
-        if os.path.lexists(candidate / ".git"):  # not Path.exists(): on 3.10 it raises in a folder that cannot be read
-            return candidate
-    return None
-
-
 # The look down from a checkout's top for a store a subfolder made before recall used the top: folders this deep
 # below the top, at most this many of them. A store made deeper is not named.
 LOOK_DOWN_DEPTH = 2
 LOOK_DOWN_FOLDERS = 2000
+# The stores found below named in the session-start banner; the others are counted.
+BELOW_NAMED = 2
 _LOOK_DOWN_SKIP = frozenset({"node_modules", "venv", "build", "dist", "target", "__pycache__"})
 
 
 def _stores_below(top: Path) -> list[Path]:
-    """The initialized stores in folders below *top*, at most LOOK_DOWN_DEPTH deep and LOOK_DOWN_FOLDERS looked at.
+    """The stores holding history or own files in folders below *top*, at most LOOK_DOWN_DEPTH deep and LOOK_DOWN_FOLDERS looked at.
 
     Never enters a dot folder, a folder in _LOOK_DOWN_SKIP, or one holding its own .git (another project), and goes
     past a folder it cannot read.
@@ -7230,7 +7246,7 @@ def _stores_below(top: Path) -> list[Path]:
                     looked += 1
                     if os.path.lexists(child / ".git"):
                         continue
-                    if _is_initialized_store(child / ".synapt" / "recall"):
+                    if _holds_own_files(child / ".synapt" / "recall"):
                         found.append(child / ".synapt" / "recall")
                 except OSError:
                     continue
@@ -7241,10 +7257,20 @@ def _stores_below(top: Path) -> list[Path]:
 
 _other_stores_said: set[tuple[str, str]] = set()
 _TOPS_LOOKED_BELOW: set[str] = set()
+# The same news for the session-start banners, each with the store in use it speaks of, kept even when the stderr line
+# was said before in the process. One process can meet several projects, and a start shows only its own store's.
+_other_store_notices: list[tuple[Path, str]] = []
 
 
-def _say_other_store(used: Path, other: Path, line: str) -> None:
-    """Print *line* on stderr, once per process for the pair of stores."""
+def other_store_notices(used: Path) -> list[str]:
+    """The notices about stores near *used*, the store in use."""
+    return [notice for store, notice in _other_store_notices if store == used]
+
+
+def _say_other_store(used: Path, other: Path, line: str, notice: str | None = None) -> None:
+    """Print *line* on stderr, once per process for the pair of stores; keep *notice* for session start."""
+    if notice is not None and (used, notice) not in _other_store_notices:
+        _other_store_notices.append((used, notice))
     key = (str(used), str(other))
     if key in _other_stores_said:
         return
@@ -7262,10 +7288,12 @@ def _name_other_stores(used_root: Path, boundary: Path | None, top: Path | None,
     gains after that is named by the next process.
     """
     used = used_root / ".synapt" / "recall"
-    if boundary is not None and boundary != used_root and _is_initialized_store(boundary / ".synapt" / "recall"):
+    if boundary is not None and boundary != used_root and _holds_own_files(boundary / ".synapt" / "recall"):
         _say_other_store(
             used, boundary / ".synapt" / "recall",
             f"recall: using the store at {used}, the nearest on the way up; another store is at "
+            f"{boundary / '.synapt' / 'recall'}.",
+            f"INFO: recall is using the store at {used}, the nearest on the way up. Another store is at "
             f"{boundary / '.synapt' / 'recall'}.",
         )
     if top is not None and used_root == top and str(top) not in _TOPS_LOOKED_BELOW:
@@ -7280,6 +7308,17 @@ def _name_other_stores(used_root: Path, boundary: Path | None, top: Path | None,
                 f"recall: using the store at {used}; another store is at {other}, which recall uses from "
                 f"{other.parent.parent} and the folders below it.",
             )
+        # One banner for all of them, two named: session start cuts its whole text at a byte budget, and a banner
+        # for each store below would push the journal out of it.
+        if below:
+            notice = f"INFO: recall is using the store at {used}." + "".join(
+                f" Another store is at {other}; recall uses that one from {other.parent.parent} and the folders "
+                "below it." for other in below[:BELOW_NAMED]
+            )
+            if len(below) > BELOW_NAMED:
+                notice += f" Recall found these and {len(below) - BELOW_NAMED} more below this folder."
+            if (used, notice) not in _other_store_notices:
+                _other_store_notices.append((used, notice))
     if roots_left_out:
         for var in ("SYNAPT_RECALL_ROOT", "GRIPSPACE_ROOT"):
             value = os.environ.get(var)
@@ -7369,6 +7408,20 @@ def store_used_from(folder: Path) -> Path:
     """The store recall uses when run in *folder* with no root set. Only looks; nothing is made or moved."""
     folder = folder.resolve()
     return (_root_around(folder, walks=True) or folder) / ".synapt" / "recall"
+
+
+def capture_stop(folder: Path | None = None) -> CaptureStop | None:
+    """The no-auto-capture that switches automatic capture off for *folder* (the working folder when None), or None.
+
+    One in the folder or in any folder above it, up to the top of the git checkout holding it, holds for everything
+    below it: a subfolder with a store of its own is covered by a no at the top. The one in the store in use counts
+    as well, wherever that store lies (a linked worktree's main folder, a gripspace root, the project around a
+    submodule). synapt.no_capture.capture_stop looks; this hands it the store in use. The SessionEnd checkpoint,
+    which may not import recall, hands it the store it writes to.
+    """
+    start = (folder or Path.cwd()).resolve()
+    return _capture_stop(
+        start, lambda: project_data_dir() if folder is None else project_data_dir(_WorkingFolder(start)))
 
 
 def project_data_dir(project_dir: Path | None = None) -> Path:

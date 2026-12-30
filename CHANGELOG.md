@@ -125,12 +125,15 @@ All notable changes to synapt are documented here.
   to add search by meaning: install `"synapt[all]"` (several GB) the way you installed synapt (uv
   tool, pipx or pip). It says nothing about it when an embedding provider is at work. The line takes the place of
   the setup lines about the same; `synapt recall stats` still reports it when asked.
-- **Recall started in a subfolder of a git checkout now uses the checkout's store.** It takes the
+- **Recall started in a subfolder of a git checkout now uses the checkout's store.** If you already
+  use recall from a subfolder of a git checkout, it keeps using the memory saved there; a subfolder
+  you have not used before now shares the checkout's memory instead of starting empty. It takes the
   nearest store on the way up to the checkout's top, or makes one at the top, and no longer makes a
-  store of its own in the subfolder. A store you already have in a subfolder stays where it is and
+  store of its own in the subfolder. A folder whose `.synapt/recall` holds only your own recall
+  files (the `no-auto-capture` file, reminders, settings or copied transcripts) counts as a store too. A store you already have in a subfolder stays where it is and
   is still used from there and from the folders below it, for as long as it is there; nothing is
   moved or merged, so history already split over two stores stays split, and when another store is
-  near the one in use recall names both in one line. A submodule, or a repository made with
+  near the one in use recall names both, at session start and in one line on stderr. A submodule, or a repository made with
   `--separate-git-dir`, goes on using a store that already lies above it, one in the home folder
   included; with none above, its store now goes at its own top, no longer inside the outer
   project's `.git` or beside the separate git folder, and a store recall made there before is
@@ -155,6 +158,12 @@ All notable changes to synapt are documented here.
 - **The Claude Code and Codex plugins are now 0.3.1, so an update brings their new start hook.** The hook that
   starts recall after a compaction is a file of the plugin, and Claude Code keeps the copy it has until the
   plugin's version changes. A release now stops if a plugin's files changed and its version did not.
+- **A `no-auto-capture` file holds for every folder below it, up to the checkout's top.** Put in
+  `.synapt/recall` at the top of a git checkout, it now switches automatic capture off in every
+  subfolder too, one with a store of its own included; the one in the store in use still counts. In
+  0.31.1 only the file in the store in use counted, so a subfolder with its own store went on
+  capturing under a no at the top. Session start now prints one line naming the file instead of
+  saying nothing; `stats` and `setup` name it too. Commands typed by hand still work.
 
 ### Fixed
 - **A build after a first search makes the vectors at once.** With search by meaning installed, `synapt recall
@@ -209,6 +218,12 @@ All notable changes to synapt are documented here.
   an error that names the word and the call to send instead, and nothing is read, written or cleared.
   A field sent at its default (empty, null or false) passes as before, and `reminder_id=""` on clear
   still clears nothing.
+- **Under a `no-auto-capture` file, the SessionEnd checkpoint and the MCP server's memory sync write nothing.** Both
+  went on under a no: the `SessionEnd` hook wrote `checkpoint.json` with your last words, and the MCP server copied
+  your Claude Code memory files into its index when it started. Both now ask the same file. The checkpoint says one
+  line on stderr, whoever starts it, the server one line naming the file.
+  The `PreCompact` and `SessionEnd` hooks also ask it for the project the session started in, when the session has moved
+  to another folder.
 - **After one section of a memory file is edited, recall keeps finding your memory files.** When Claude
   edited one section of a memory file with two headings, the next start of recall could no longer index
   the memory files, and nothing in any of them was found from then on; the one sign was a line on stderr,

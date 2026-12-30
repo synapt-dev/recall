@@ -362,16 +362,12 @@ def test_R9_a_run_with_nothing_to_rebuild_leaves_a_row_that_says_so(precompact_e
 
 def test_R9b_a_store_that_refuses_the_row_does_not_fail_the_hook(precompact_env, monkeypatch, capsys):
     monkeypatch.setattr(cli, "project_transcript_dirs", lambda project: [])
-    real = cli.project_data_dir
-    calls = []
 
-    def _refuses_second(*a, **k):
-        calls.append(1)
-        if len(calls) > 1:
-            raise RuntimeError("store refused for the test")
-        return real(*a, **k)
+    def _refuses(*a, **k):
+        raise RuntimeError("store refused for the test")
 
-    monkeypatch.setattr(cli, "project_data_dir", _refuses_second)
+    # The row's own look-up; the opt-out check before it asks through core.
+    monkeypatch.setattr(cli, "project_data_dir", _refuses)
     cli.cmd_hook(_args())
     err = capsys.readouterr().err
     assert "no transcripts" in err and "store refused for the test" in err
