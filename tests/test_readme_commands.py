@@ -14,9 +14,12 @@ pattern and stops with "no matches found".
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import subprocess
 import sys
+import textwrap
 from html import unescape
 from pathlib import Path
 
@@ -98,8 +101,13 @@ def pasted_lines(text: str, html: bool = False) -> list[str]:
         shell = [block for block in blocks if any(_COMMAND.match(line) for line in block)]
         return [line for block in shell for line in block if _COMMAND.match(line) or line.lstrip().startswith("#")]
     found: list[str] = []
-    inside = False
+    inside, until = False, ""
     for line in text.splitlines():
+        if until:  # a here-document with a quoted end word: the shell reads nothing in it
+            until = "" if line.strip() == until else until
+            continue
+        opened = re.search(r"<<'(\w+)'\s*$", line) if inside else None
+        until = opened.group(1) if opened else ""
         if line.strip().startswith("```"):
             inside = not inside and bool(_FENCE_OPEN.match(line.strip()))
         elif inside and line.strip():
@@ -126,6 +134,102 @@ def test_the_paste_checks_see_both_faults_and_pass_the_quoted_form():
     assert [has_note(line) for line in pasted_lines(alone)] == [True, False]
     alone = "<pre><code># each repo's log\nsynapt init</code></pre>"
     assert [has_note(line) for line in pasted_lines(alone, html=True)] == [True, False]
+
+
+def test_the_paste_checks_skip_only_a_quoted_here_document():
+    text = "```bash\npython3 - <<'PY'\nx[0] = 1\nPY\npip install synapt[x]\ncat <<PY\ny[0]\nPY\n```\n"
+    assert pasted_lines(text) == ["python3 - <<'PY'", "pip install synapt[x]", "cat <<PY", "y[0]", "PY"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the README gives these steps for macOS and Linux")
+def test_the_readme_step_takes_out_our_hooks_and_keeps_the_rest(tmp_path, monkeypatch):
+    from synapt.recall import cli
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    path = tmp_path / ".claude" / "settings.json"
+    path.parent.mkdir()
+    mine = {"type": "command", "command": "echo mine"}
+    before = {"theme": "dark", "hooks": {"PreCompact": [{"matcher": "", "hooks": [mine]}], "Stop": [{"hooks": [mine]}]}}
+    path.write_text(json.dumps(before), encoding="utf-8")
+    assert cli._install_global_hooks("/a b/synapt") == 3
+    assert path.read_text(encoding="utf-8").count("synapt") == 3
+    section = README.read_text(encoding="utf-8").split("## Remove recall and all its data")[1]
+    step = re.search(r"python3 - <<'PY'\n(.*?)\n *PY\n", section, re.S).group(1)
+    subprocess.run([sys.executable, "-c", textwrap.dedent(step)], check=True, timeout=60)
+    assert json.loads(path.read_text(encoding="utf-8")) == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the README gives these steps for macOS and Linux")
+def test_a_second_run_of_the_hook_step_keeps_the_first_copy(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    path = tmp_path / ".claude" / "settings.json"
+    path.parent.mkdir()
+    text = json.dumps({"hooks": {"Stop": [{"hooks": [{"command": "synapt recall hook stop"}]}]}})
+    path.write_text(text, encoding="utf-8")
+    section = README.read_text(encoding="utf-8").split("## Remove recall and all its data")[1]
+    step = textwrap.dedent(re.search(r"python3 - <<'PY'\n(.*?)\n *PY\n", section, re.S).group(1))
+    for _ in range(2):
+        subprocess.run([sys.executable, "-c", step], check=True, timeout=60)
+    assert "synapt" not in path.read_text(encoding="utf-8")
+    assert path.with_name("settings.json.before").read_text(encoding="utf-8") == text
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the README gives these steps for macOS and Linux")
+def test_the_readme_steps_find_and_delete_every_store_also_under_its_older_names(tmp_path):
+    home = tmp_path / "a home"
+    stores = [".synapt/channels", ".synapse-recall/app", "p1/.synapt/recall", "p2/.synapse-recall", "p 3/.synapse/recall"]
+    for store in stores:
+        (home / store).mkdir(parents=True)
+        (home / store / "chunks.jsonl").write_text("SAID IN A SESSION", encoding="utf-8")
+    (home / "p 3/.synapse/other.txt").write_text("not ours", encoding="utf-8")
+    section = README.read_text(encoding="utf-8").split("## Remove recall and all its data")[1]
+    boxes = [box.strip() for box in re.findall(r"^ *```bash\n(.*?)^ *```", section, re.S | re.M)]
+    find, = [box for box in boxes if box.startswith("find ")]
+    project, last = [box for box in boxes if box.startswith("rm ")]
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+
+    def run(command: str) -> str:
+        return subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True, timeout=60, check=True).stdout
+
+    listed = run(find).splitlines()
+    assert len(listed) == len(stores)
+    for path in listed:
+        if Path(path).parent != home:
+            assert project.count("/path/to/project/.synapt") == 1
+            run(project.replace("/path/to/project/.synapt", path))
+    assert sorted(p.name for p in home.iterdir() if p.name.startswith(".")) == [".synapse-recall", ".synapt"]
+    run(last)
+    assert [p.name for p in home.rglob("*") if p.is_file()] == ["other.txt"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the README gives these steps for macOS and Linux")
+def test_the_readme_says_the_search_covers_the_home_only_and_works_for_another_folder(tmp_path):
+    home, disk = tmp_path / "home", tmp_path / "disk"
+    home.mkdir()
+    (disk / "p/.synapt/recall").mkdir(parents=True)
+    section = README.read_text(encoding="utf-8").split("## Remove recall and all its data")[1]
+    step = re.search(r"^4\. .*?(?=^5\. )", section, re.S | re.M).group(0)
+    assert "home folder only" in step and "in place of `~`" in step
+    find = re.search(r"^ *(find .*)$", step, re.M).group(1)
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+    listed = [subprocess.run(["sh", "-c", c], env=env, capture_output=True, text=True, timeout=60, check=True).stdout.split()
+              for c in (find, find.replace("~", f"'{disk}'", 1))]
+    assert listed == [[], [str(disk / "p/.synapt")]]
+
+
+def deletes_beside_another_command(text: str) -> list[str]:
+    """The shell fences that hold an rm -r and one more line: a copy button takes them all, so nobody looks first."""
+    fences = re.findall(r"^ *```(?:bash|sh|shell|console|zsh)\n(.*?)^ *```", text, re.S | re.M)
+    return [f for f in fences if re.search(r"\brm\s+-\w*r", f) and len(re.split(r"\n|;|&&|\|", f.strip())) > 1]
+
+
+def test_no_page_deletes_a_folder_in_the_same_box_as_another_command():
+    assert deletes_beside_another_command("```bash\nls ~/.x\nrm -rf ~/.x\n```\n")
+    assert deletes_beside_another_command("- a\n\n   ```bash\n   cd x && rm -rf .x\n   ```\n")
+    assert not deletes_beside_another_command("```bash\nls ~/.x\n```\nThen:\n```bash\nrm -rf ~/.x\n```\n")
+    readme = README.read_text(encoding="utf-8")
+    assert readme.count("   rm -rf ") == 2
+    assert deletes_beside_another_command(readme) == []
 
 
 def test_the_readme_and_the_docs_pages_give_the_paste_checks_lines_to_read():
