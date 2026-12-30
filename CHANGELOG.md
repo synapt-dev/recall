@@ -396,6 +396,11 @@ All notable changes to synapt are documented here.
   A turn from outside the dates or of another agent was still shown as a neighbour from `context=`, as the
   "User previously asked" line over a hit, and as the source snippet of a saved fact; those turns are now left
   out, and whether the saved fact comes is not changed. Searches without these filters give the same answer as before.
+- **A search finds a line although a chat still running hides many better matches.** While a chat is open,
+  recall reads its turns from the chat itself and hides the older copies it holds of that chat. When those
+  hidden copies were the best matches for a word, a plain search could answer empty although another chat
+  held the word. The search now looks past the hidden lines until it has as many results as asked for or
+  there are no more. Searches while no chat is running give the same answer as before.
 - **`synapt recall stats` names each store file with lines recall cannot read.** A line
   the reader of its file passes over was skipped without a word. Stats now says, per
   file, how many lines and which: `journal.jsonl: 1 line can't be read (line 2); it is
