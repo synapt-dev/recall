@@ -634,6 +634,9 @@ and copies of transcripts for good, so keep a copy first if you may want them ba
    find ~ -type d \( -name .synapt -o -name .synapse-recall -o -path '*/.synapse/recall' \) -prune 2>/dev/null
    ```
 
+   This looks in your home folder only. If you have projects elsewhere, on another disk for instance, run it once more
+   with that folder in place of `~`.
+
 5. **Delete it**, one folder at a time. Leave the two that lie right in your home, `~/.synapt` and `~/.synapse-recall`,
    for the end. Put each other path from that list in place of `/path/to/project/.synapt`, and take the `.synapt/`
    line out of the project's `.gitignore`:
@@ -662,7 +665,8 @@ What these steps do not reach:
 
 - your assistant's own transcripts, in `~/.claude/projects` and `~/.codex/sessions`; recall only read them
 - a Hugging Face dataset, if you set up sync: delete it on their site
-- archives you made with `synapt recall export`, a store kept elsewhere through `SYNAPT_RECALL_ROOT`, and your backups
+- archives you made with `synapt recall export`, and your backups
+- a store kept elsewhere, through `SYNAPT_RECALL_ROOT` or a `.synapt` that is a link
 - models an extra downloaded, in `~/.cache/huggingface`, which other programs may use too
 - pictures and files uploaded in the dashboard, in `synapt-uploads` in the system's temporary folder
 

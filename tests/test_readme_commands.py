@@ -202,6 +202,21 @@ def test_the_readme_steps_find_and_delete_every_store_also_under_its_older_names
     assert [p.name for p in home.rglob("*") if p.is_file()] == ["other.txt"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the README gives these steps for macOS and Linux")
+def test_the_readme_says_the_search_covers_the_home_only_and_works_for_another_folder(tmp_path):
+    home, disk = tmp_path / "home", tmp_path / "disk"
+    home.mkdir()
+    (disk / "p/.synapt/recall").mkdir(parents=True)
+    section = README.read_text(encoding="utf-8").split("## Remove recall and all its data")[1]
+    step = re.search(r"^4\. .*?(?=^5\. )", section, re.S | re.M).group(0)
+    assert "home folder only" in step and "in place of `~`" in step
+    find = re.search(r"^ *(find .*)$", step, re.M).group(1)
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+    listed = [subprocess.run(["sh", "-c", c], env=env, capture_output=True, text=True, timeout=60, check=True).stdout.split()
+              for c in (find, find.replace("~", f"'{disk}'", 1))]
+    assert listed == [[], [str(disk / "p/.synapt")]]
+
+
 def deletes_beside_another_command(text: str) -> list[str]:
     """The shell fences that hold an rm -r and one more line: a copy button takes them all, so nobody looks first."""
     fences = re.findall(r"^ *```(?:bash|sh|shell|console|zsh)\n(.*?)^ *```", text, re.S | re.M)
