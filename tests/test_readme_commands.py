@@ -159,6 +159,49 @@ def test_the_readme_step_takes_out_our_hooks_and_keeps_the_rest(tmp_path, monkey
     assert json.loads(path.read_text(encoding="utf-8")) == before
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the README gives these steps for macOS and Linux")
+def test_a_second_run_of_the_hook_step_keeps_the_first_copy(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    path = tmp_path / ".claude" / "settings.json"
+    path.parent.mkdir()
+    text = json.dumps({"hooks": {"Stop": [{"hooks": [{"command": "synapt recall hook stop"}]}]}})
+    path.write_text(text, encoding="utf-8")
+    section = README.read_text(encoding="utf-8").split("## Remove recall and all its data")[1]
+    step = textwrap.dedent(re.search(r"python3 - <<'PY'\n(.*?)\n *PY\n", section, re.S).group(1))
+    for _ in range(2):
+        subprocess.run([sys.executable, "-c", step], check=True, timeout=60)
+    assert "synapt" not in path.read_text(encoding="utf-8")
+    assert path.with_name("settings.json.before").read_text(encoding="utf-8") == text
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the README gives these steps for macOS and Linux")
+def test_the_readme_steps_find_and_delete_every_store_also_under_its_older_names(tmp_path):
+    home = tmp_path / "a home"
+    stores = [".synapt/channels", ".synapse-recall/app", "p1/.synapt/recall", "p2/.synapse-recall", "p 3/.synapse/recall"]
+    for store in stores:
+        (home / store).mkdir(parents=True)
+        (home / store / "chunks.jsonl").write_text("SAID IN A SESSION", encoding="utf-8")
+    (home / "p 3/.synapse/other.txt").write_text("not ours", encoding="utf-8")
+    section = README.read_text(encoding="utf-8").split("## Remove recall and all its data")[1]
+    boxes = [box.strip() for box in re.findall(r"^ *```bash\n(.*?)^ *```", section, re.S | re.M)]
+    find, = [box for box in boxes if box.startswith("find ")]
+    project, last = [box for box in boxes if box.startswith("rm ")]
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+
+    def run(command: str) -> str:
+        return subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True, timeout=60, check=True).stdout
+
+    listed = run(find).splitlines()
+    assert len(listed) == len(stores)
+    for path in listed:
+        if Path(path).parent != home:
+            assert project.count("/path/to/project/.synapt") == 1
+            run(project.replace("/path/to/project/.synapt", path))
+    assert sorted(p.name for p in home.iterdir() if p.name.startswith(".")) == [".synapse-recall", ".synapt"]
+    run(last)
+    assert [p.name for p in home.rglob("*") if p.is_file()] == ["other.txt"]
+
+
 def deletes_beside_another_command(text: str) -> list[str]:
     """The shell fences that hold an rm -r and one more line: a copy button takes them all, so nobody looks first."""
     fences = re.findall(r"^ *```(?:bash|sh|shell|console|zsh)\n(.*?)^ *```", text, re.S | re.M)

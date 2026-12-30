@@ -590,13 +590,15 @@ and copies of transcripts for good, so keep a copy first if you may want them ba
 1. **Close** Claude Code, Codex and anything else that runs `synapt`, so that nothing writes while you delete.
 
 2. **Take the hooks out** of `~/.claude/settings.json`, if you used `--install-hooks`. This keeps every other setting
-   and leaves the old file beside it as `settings.json.before`:
+   and leaves the file as it was beside it, as `settings.json.before`:
 
    ```bash
    python3 - <<'PY'
    import json, pathlib, shutil
    path = pathlib.Path.home() / ".claude" / "settings.json"
-   shutil.copy2(path, path.with_name("settings.json.before"))
+   before = path.with_name("settings.json.before")
+   if not before.exists():
+       shutil.copy2(path, before)
    settings = json.loads(path.read_text(encoding="utf-8"))
    ours = lambda hook: all(word in hook.get("command", "") for word in ("synap", " recall "))
    for event, groups in list(settings.get("hooks", {}).items()):
@@ -626,21 +628,22 @@ and copies of transcripts for good, so keep a copy first if you may want them ba
 
    In Codex, delete the `[mcp_servers.synapt]` and `[mcp_servers.synapt.env]` parts of `~/.codex/config.toml`.
 
-4. **Find the data.** Each project has its own `.synapt` folder; put your code folder in place of `~` to search less:
+4. **Find the data.** Each project has its own `.synapt` folder; the other two names are from older versions:
 
    ```bash
-   find ~ -type d \( -name .synapt -o -name .synapse-recall \) -prune 2>/dev/null
+   find ~ -type d \( -name .synapt -o -name .synapse-recall -o -path '*/.synapse/recall' \) -prune 2>/dev/null
    ```
 
-5. **Delete it**, one project at a time, and leave `~/.synapt` for the end. Put a path from that list in place of
-   `/path/to/project/.synapt`, and take the `.synapt/` line out of the project's `.gitignore`:
+5. **Delete it**, one folder at a time. Leave the two that lie right in your home, `~/.synapt` and `~/.synapse-recall`,
+   for the end. Put each other path from that list in place of `/path/to/project/.synapt`, and take the `.synapt/`
+   line out of the project's `.gitignore`:
 
    ```bash
    rm -rf "/path/to/project/.synapt"
    ```
 
    `~/.synapt` holds your settings, team messages and the data of the framework integrations. Other synapt tools can
-   keep files there too, so look first:
+   keep files there too, and `~/.synapse-recall` is from an older version. So look first:
 
    ```bash
    ls -A ~/.synapt
@@ -649,7 +652,7 @@ and copies of transcripts for good, so keep a copy first if you may want them ba
    Do you know everything in that list, and can all of it go? Then:
 
    ```bash
-   rm -rf ~/.synapt
+   rm -rf ~/.synapt ~/.synapse-recall
    ```
 
 6. **Remove the program**, the way you installed it: `uv tool uninstall synapt`, `pipx uninstall synapt` or
