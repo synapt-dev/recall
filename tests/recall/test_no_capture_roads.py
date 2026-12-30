@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -57,7 +58,7 @@ def transcript(home: Path) -> Path:
     return path
 
 
-def checkpoint(base: Path, cwd: Path, shape: str = "hook") -> tuple[list[str], subprocess.CompletedProcess]:
+def checkpoint(base: Path, cwd: Path, shape: str = "hook", **extra: str) -> tuple[list[str], subprocess.CompletedProcess]:
     """`synapt recall checkpoint --event-json -` as the SessionEnd hook starts it: its own process, the payload on
     stdin. *shape*: "hook" names the event; "unnamed" is the same payload without it; "empty" is {}; "none" sends
     nothing on stdin."""
@@ -70,7 +71,7 @@ def checkpoint(base: Path, cwd: Path, shape: str = "hook") -> tuple[list[str], s
     run = ("import sys; sys.argv = ['synapt', 'recall', 'checkpoint', '--event-json', '-']; "
            "from synapt.cli import main; main()")
     done = subprocess.run([sys.executable, "-c", run], cwd=cwd, input=stdin, text=True,
-                          capture_output=True, timeout=120, env=_env(base))
+                          capture_output=True, timeout=120, env=_env(base, **extra))
     written = changed(before, contents(home))
     print(f"ROW checkpoint in {cwd}: exit {done.returncode}, stdout {done.stdout!r}, stderr {done.stderr!r}, "
           f"written {written}")
@@ -112,6 +113,30 @@ def test_checkpoint_hook_without_a_no_still_writes_the_last_words(base, home):
     repo = checkout(base / "repo")
     seed_store(repo / "pkg")
     written, done = checkpoint(base, repo / "pkg")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+    assert holds_words(home, written), written
+
+
+def test_checkpoint_of_a_session_started_under_a_no_writes_nothing_in_the_folder_it_moved_to(base, home):
+    # The client names the project the session started in; the payload's cwd is where it stands at its end.
+    started, moved_to = checkout(base / "started"), checkout(base / "moved")
+    no = say_no(started)
+    written, done = checkpoint(base, moved_to, CLAUDE_PROJECT_DIR=str(started))
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", said(no) + "\n")
+    assert written == []
+
+
+def test_checkpoint_of_a_session_that_moved_into_a_no_writes_nothing(base, home):
+    started, moved_to = checkout(base / "started"), checkout(base / "moved")
+    no = say_no(moved_to)
+    written, done = checkpoint(base, moved_to, CLAUDE_PROJECT_DIR=str(started))
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", said(no) + "\n")
+    assert written == []
+
+
+def test_checkpoint_of_a_session_that_moved_without_a_no_still_writes_the_last_words(base, home):
+    started, moved_to = checkout(base / "started"), checkout(base / "moved")
+    written, done = checkpoint(base, moved_to, CLAUDE_PROJECT_DIR=str(started))
     assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
     assert holds_words(home, written), written
 
@@ -169,6 +194,59 @@ def test_build_typed_by_hand_under_a_no_writes_what_it_writes_without_one(base, 
     assert any("recall.db" in w for w in written), written
     assert sorted(w.split("/", 2)[2] for w in written_no if w.startswith("work/a/")) == \
         sorted(w.split("/", 2)[2] for w in written if w.startswith("work/b/"))
+
+
+# ---------------------------------------------------------------------------
+# PreCompact works for the project the session started in, not for the folder the session stands in
+# ---------------------------------------------------------------------------
+
+def precompact(base: Path, project: Path, cwd: Path, told_by: str) -> tuple[list[str], subprocess.CompletedProcess]:
+    """`synapt recall hook precompact` started in *cwd* for a session of *project*, which the client names in
+    CLAUDE_PROJECT_DIR (*told_by* "variable") or in the payload's cwd ("payload")."""
+    home = base.parent
+    chats = home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(project.resolve()))
+    chats.mkdir(parents=True, exist_ok=True)
+    (chats / "s-pre.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+        {"type": "user", "sessionId": "s-pre", "uuid": "u0", "timestamp": "2026-01-01T00:00:00Z", "cwd": str(project),
+         "message": {"role": "user", "content": WORDS}},
+        {"type": "assistant", "sessionId": "s-pre", "uuid": "a0", "parentUuid": "u0", "cwd": str(project),
+         "timestamp": "2026-01-01T00:00:30Z",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "an answer"}]}}]), encoding="utf-8")
+    payload = {"session_id": "s-pre", "hook_event_name": "PreCompact", "trigger": "auto"}
+    extra = {"CLAUDE_PROJECT_DIR": str(project)} if told_by == "variable" else {}
+    payload["cwd"] = str(cwd if told_by == "variable" else project)
+    before = contents(home)
+    run = ("import sys; sys.argv = ['synapt', 'recall', 'hook', 'precompact']; "
+           "from synapt.cli import main; main()")
+    done = subprocess.run([sys.executable, "-c", run], cwd=cwd, input=json.dumps(payload), text=True,
+                          capture_output=True, timeout=300, env=_env(base, **extra))
+    written = changed(before, contents(home))
+    print(f"ROW precompact for {project} in {cwd}: exit {done.returncode}, written {written}, "
+          f"stderr {done.stderr[-400:]!r}")
+    return written, done
+
+
+@pytest.mark.parametrize("told_by", ["variable", "payload"])
+def test_precompact_under_a_no_in_the_sessions_project_writes_nothing_from_another_folder(base, home, told_by):
+    project, elsewhere = checkout(base / "project"), checkout(base / "elsewhere")
+    say_no(project)
+    written, done = precompact(base, project, elsewhere, told_by)
+    assert (done.returncode, written) == (0, [])
+
+
+def test_precompact_of_a_session_that_moved_into_a_no_writes_nothing(base, home):
+    project, moved_to = checkout(base / "project"), checkout(base / "moved")
+    say_no(moved_to)
+    written, done = precompact(base, project, moved_to, "variable")
+    assert (done.returncode, written) == (0, [])
+
+
+@pytest.mark.parametrize("told_by", ["variable", "payload"])
+def test_precompact_without_a_no_still_keeps_the_sessions_project_from_another_folder(base, home, told_by):
+    project, elsewhere = checkout(base / "project"), checkout(base / "elsewhere")
+    written, done = precompact(base, project, elsewhere, told_by)
+    assert done.returncode == 0
+    assert "work/project/.synapt/recall/index/recall.db" in written, written
 
 
 # ---------------------------------------------------------------------------

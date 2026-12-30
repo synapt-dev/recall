@@ -5738,6 +5738,9 @@ def cmd_hook(args: argparse.Namespace) -> None:
     # Opt-out check: a no-auto-capture from the working folder up to the checkout's top, or in the store in use.
     # Said, not silent: session start prints one line and nothing else, and writes nothing.
     stop = capture_stop()
+    if stop is None and event == "precompact":
+        # It keeps the chats of the project the session started in, so a no there holds wherever the session stands now.
+        stop = capture_stop(_precompact_project(payload))
     if stop is not None:
         if stop.unreadable:
             print(stop.line(), file=sys.stderr)

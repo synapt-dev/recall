@@ -205,6 +205,8 @@ All notable changes to synapt are documented here.
   went on under a no: the `SessionEnd` hook wrote `checkpoint.json` with your last words, and the MCP server copied
   your Claude Code memory files into its index when it started. Both now ask the same file. The checkpoint says one
   line on stderr, whoever starts it, the server one line naming the file.
+  The `PreCompact` and `SessionEnd` hooks also ask it for the project the session started in, when the session has moved
+  to another folder.
 - **After one section of a memory file is edited, recall keeps finding your memory files.** When Claude
   edited one section of a memory file with two headings, the next start of recall could no longer index
   the memory files, and nothing in any of them was found from then on; the one sign was a line on stderr,

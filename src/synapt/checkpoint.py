@@ -603,11 +603,16 @@ def main(argv: list[str] | None = None) -> int:
         payload = _read_event(args.event_json)
         # A no-auto-capture holds whoever calls: one line on stderr, nothing written. A payload that names no event
         # cannot tell a hook from a person, and in doubt the no holds.
-        cwd = Path(_string(payload, "cwd", os.getcwd()) or os.getcwd())
-        stop = capture_stop(cwd, lambda: checkpoint_path(cwd).parents[2])
-        if stop is not None:
-            print(stop.line(), file=sys.stderr)
-            return 0
+        folders = [Path(_string(payload, "cwd", os.getcwd()) or os.getcwd())]
+        # The words are those of the project the session started in, so a no there holds wherever it ends.
+        started = os.environ.get("CLAUDE_PROJECT_DIR")
+        if started and Path(started).is_dir():
+            folders.append(Path(started))
+        for folder in folders:
+            stop = capture_stop(folder, lambda: checkpoint_path(folder).parents[2])
+            if stop is not None:
+                print(stop.line(), file=sys.stderr)
+                return 0
         write_checkpoint(payload)
     except Exception as exc:
         print(f"synapt recall checkpoint: {exc}", file=sys.stderr)

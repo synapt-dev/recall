@@ -589,6 +589,11 @@ that store lies. It stops what the `SessionStart`, `PreCompact` and `SessionEnd`
 Claude Code memory files the MCP server makes when it starts; session start then prints one line naming the file.
 Commands you type by hand, such as `synapt recall build`, still work. To undo it, delete the file.
 
+The file does not remove what recall kept before. That stays until you delete the folder's `.synapt/recall`, which
+takes everything in that store with it, saved facts and this file too. A chat belongs to the folder it was started in:
+if you start one where recall records and move into a folder with the file, the chat is still kept, whole, the next time
+recall looks at the folder it was started in.
+
 ## Product tiers
 
 synapt is one memory system with a clear adoption ladder:
