@@ -3513,6 +3513,7 @@ class RecallDB:
         self,
         query: str,
         limit: int = 100,
+        any_word: bool = False,
     ) -> list[tuple[int, float]]:
         """Full-text search via FTS5 with BM25 scoring.
 
@@ -3523,8 +3524,9 @@ class RecallDB:
         Multi-term queries use AND first; if AND returns no results and
         the query has 2+ tokens, retries with OR so that chunks matching
         *any* term are surfaced rather than returning nothing.
+        *any_word* asks with OR at once: for a caller that can show no row holding them all.
         """
-        fts_query = _escape_fts_query(query)
+        fts_query = _escape_fts_query(query, use_or=any_word)
         if not fts_query:
             return []
 
@@ -3581,12 +3583,14 @@ class RecallDB:
         query: str,
         session_ids: list[str],
         limit: int = 100,
+        any_word: bool = False,
     ) -> list[tuple[int, float]]:
         """FTS5 search restricted to specific sessions.
 
         Returns list of (rowid, score) tuples.
+        *any_word* as in :meth:`fts_search`.
         """
-        fts_query = _escape_fts_query(query)
+        fts_query = _escape_fts_query(query, use_or=any_word)
         if not fts_query or not session_ids:
             return []
 

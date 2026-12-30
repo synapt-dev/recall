@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 
 from synapt.recall.sharding import is_sharded, list_shards, shard_name_for_index
 from synapt.recall.storage import (
-    RecallDB, _ReadByQuery, _chunk_content_digest, _chunks_newest_first, _schema_reads_alone, load_embedding_matrix,
+    RecallDB, _ReadByQuery, _chunk_content_digest, _any_word_tokens, _chunks_newest_first, _schema_reads_alone,
+    load_embedding_matrix,
 )
 
 
@@ -181,6 +182,26 @@ class ShardedRecallDB:
             chunk_id, session_id = refs.get(rowid, (None, None))
             if chunk_id not in replaced and session_id not in suppressed:
                 visible.append((rowid, score))
+        return visible
+
+    def _visible_base_page(self, db: RecallDB, search, limit: int, suppressed: set[str], several: bool = False):  # noqa: ANN001, ANN205, E501
+        """The first *limit* or more base hits a reader can see, of ``search(n)``, the best *n* of *db*.
+
+        The hidden rows are dropped after the store's own cut, so a full page that lost some of them is not the end
+        of the list: ask for a longer page, and only then for every hit. A page that shows *limit* lines, or that is
+        shorter than asked, is the answer. When every hit is hidden and the question has *several* words, any of them
+        will do, as in a store that never held the hidden rows.
+        """
+        visible: list = []
+        for how in ({}, {"any_word": True}) if several else ({},):
+            hits: list = []
+            for ask in (limit, 4 * limit, -1) if limit > 0 else (limit,):
+                hits = list(search(ask, **how))
+                visible = self._visible_base_hits(db, hits, suppressed)
+                if len(visible) >= limit or len(hits) < ask:
+                    break
+            if visible or not hits:
+                break
         return visible
 
     def _merge_overlay_chunks(self, chunks, overlay):  # noqa: ANN001, ANN201
@@ -1059,6 +1080,7 @@ class ShardedRecallDB:
         """FTS search across all shards, merging results by score.
         """
         suppressed = self._suppressed_base_sessions()
+        several = len(_any_word_tokens(query)) > 1
         overlay_results = [
             (self._overlay_rowid(rowid), score)
             for rowid, score in self._index.query_tail_fts_search(query, limit).copy()
@@ -1066,15 +1088,18 @@ class ShardedRecallDB:
         if self._data_dbs:
             all_results = list(overlay_results)
             for shard_idx, db in self._iter_data_shards():
-                shard_hits = db.fts_search(query, limit=limit, **kwargs)
+                shard_hits = self._visible_base_page(
+                    db, lambda n, db=db, **how: db.fts_search(query, limit=n, **kwargs, **how), limit, suppressed, several,
+                )
                 all_results.extend(
-                    (self._encode_chunk_rowid(shard_idx, rowid), score)
-                    for rowid, score in self._visible_base_hits(db, shard_hits, suppressed)
+                    (self._encode_chunk_rowid(shard_idx, rowid), score) for rowid, score in shard_hits
                 )
             # Sort by score descending (score is element [1])
             all_results.sort(key=lambda r: r[1], reverse=True)
             return _up_to(all_results, limit)
-        base = self._visible_base_hits(self._index, self._index.fts_search(query, limit=limit, **kwargs), suppressed)
+        base = self._visible_base_page(
+            self._index, lambda n, **how: self._index.fts_search(query, limit=n, **kwargs, **how), limit, suppressed, several,
+        )
         merged = base + overlay_results
         merged.sort(key=lambda row: row[1], reverse=True)
         return _up_to(merged, limit)
@@ -1091,14 +1116,17 @@ class ShardedRecallDB:
         if self._data_dbs:
             all_results = list(overlay)
             for shard_idx, db in self._iter_data_shards():
-                shard_hits = db.fts_search_raw(fts_query, limit=limit)
+                shard_hits = self._visible_base_page(
+                    db, lambda n, db=db: db.fts_search_raw(fts_query, limit=n), limit, suppressed,
+                )
                 all_results.extend(
-                    (self._encode_chunk_rowid(shard_idx, rowid), score)
-                    for rowid, score in self._visible_base_hits(db, shard_hits, suppressed)
+                    (self._encode_chunk_rowid(shard_idx, rowid), score) for rowid, score in shard_hits
                 )
             all_results.sort(key=lambda r: r[1], reverse=True)
             return _up_to(all_results, limit)
-        base = self._visible_base_hits(self._index, self._index.fts_search_raw(fts_query, limit=limit), suppressed)
+        base = self._visible_base_page(
+            self._index, lambda n: self._index.fts_search_raw(fts_query, limit=n), limit, suppressed,
+        )
         merged = base + overlay
         merged.sort(key=lambda row: row[1], reverse=True)
         return _up_to(merged, limit)
@@ -1111,6 +1139,7 @@ class ShardedRecallDB:
     ) -> list[tuple[int, float]]:
         """Session-scoped FTS search across all data shards."""
         suppressed = self._suppressed_base_sessions()
+        several = len(_any_word_tokens(query)) > 1
         overlay = [
             (self._overlay_rowid(rowid), score)
             for rowid, score in self._index.query_tail_fts_search_by_session(
@@ -1120,16 +1149,19 @@ class ShardedRecallDB:
         if self._data_dbs:
             all_results = list(overlay)
             for shard_idx, db in self._iter_data_shards():
-                shard_hits = db.fts_search_by_session(query, session_ids, limit=limit)
+                shard_hits = self._visible_base_page(
+                    db, lambda n, db=db, **how: db.fts_search_by_session(query, session_ids, limit=n, **how), limit, suppressed,
+                    several,
+                )
                 all_results.extend(
-                    (self._encode_chunk_rowid(shard_idx, rowid), score)
-                    for rowid, score in self._visible_base_hits(db, shard_hits, suppressed)
+                    (self._encode_chunk_rowid(shard_idx, rowid), score) for rowid, score in shard_hits
                 )
             all_results.sort(key=lambda r: r[1], reverse=True)
             return _up_to(all_results, limit)
-        base = self._visible_base_hits(self._index, self._index.fts_search_by_session(
-            query, session_ids, limit=limit
-        ), suppressed)
+        base = self._visible_base_page(
+            self._index, lambda n, **how: self._index.fts_search_by_session(query, session_ids, limit=n, **how), limit,
+            suppressed, several,
+        )
         merged = base + overlay
         merged.sort(key=lambda row: row[1], reverse=True)
         return _up_to(merged, limit)
