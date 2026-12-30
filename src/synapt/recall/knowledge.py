@@ -16,6 +16,7 @@ import os
 import sqlite3
 import stat
 import uuid
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
@@ -1192,6 +1193,70 @@ def format_knowledge_for_session_start(
     return "\n".join(lines)
 
 
+def _groups_of_same_words(nodes: list[KnowledgeNode]) -> list[list[int]]:
+    """Positions of the facts that say the same words (_same_fact), one list for each such group."""
+    from synapt.recall.consolidate import _same_fact_words
+
+    groups: dict[tuple[str, ...], list[int]] = {}
+    for i, node in enumerate(nodes):
+        groups.setdefault(tuple(_same_fact_words(node.content)), []).append(i)
+    return [ks for ks in groups.values() if len(ks) > 1]
+
+
+def _later_in_group(groups: list[list[int]]) -> list[tuple[int, list[int]]]:
+    """Each position with the later ones of its group, in the order of the facts."""
+    return sorted((i, ks[at + 1:]) for ks in groups for at, i in enumerate(ks))
+
+
+def _later_alike(
+    nodes: list[KnowledgeNode],
+    kw_sets: dict[str, set[str]],
+    emb_map: dict[str, list[float]],
+    threshold: float,
+    embedding_threshold: float,
+    block: int = 256,
+) -> Iterator[tuple[int, list[int]]]:
+    """Each position with the later ones that either measure may flag, in the order of the facts.
+
+    Comparing all pairs one by one in Python took over 20 minutes at 8,000 facts, so numpy looks
+    for the close vectors, a block at a time. It may name a pair too many, never one too few: the
+    caller measures each named pair again. Vectors of different widths are not compared.
+    A plain install has no numpy: then every pair of one width is named, and the caller's own
+    measure decides, as slowly as before.
+    """
+    from synapt.recall.clustering import _jaccard
+
+    by_width: dict[int, list[int]] = {}
+    for i, node in enumerate(nodes):
+        if emb_map.get(node.id) is not None:
+            by_width.setdefault(len(emb_map[node.id]), []).append(i)
+    close: dict[int, list[int]] = {}
+    try:
+        import numpy as np
+    except ImportError:
+        close = {i: at[k + 1:] for at in by_width.values() for k, i in enumerate(at)}
+        by_width = {}
+    for at in by_width.values():
+        vectors = np.array([emb_map[nodes[i].id] for i in at], dtype=np.float64)
+        lengths = np.linalg.norm(vectors, axis=1, keepdims=True)
+        vectors = np.divide(vectors, lengths, out=np.zeros_like(vectors), where=lengths > 0)
+        for start in range(0, len(at), block):
+            sims = vectors[start:start + block] @ vectors.T
+            for row, col in zip(*np.nonzero(sims >= embedding_threshold - 1e-9)):
+                if col > start + row:
+                    close.setdefault(at[start + row], []).append(at[col])
+
+    words = [kw_sets[n.id] for n in nodes]
+    for i, mine in enumerate(words):
+        js = set(close.get(i, ()))
+        for j in range(i + 1, len(words)):
+            few, many = sorted((len(mine), len(words[j])))
+            # few / many is the most the measure can reach
+            if (few / many if many else 0.0) >= threshold and _jaccard(mine, words[j]) >= threshold:
+                js.add(j)
+        yield i, sorted(js)
+
+
 def dedup_knowledge_nodes(
     threshold: float = 0.7,
     project_dir: Path | None = None,
@@ -1200,6 +1265,7 @@ def dedup_knowledge_nodes(
     merged_pairs: list | None = None,
     lookalikes: list | None = None,
     set_aside: list | None = None,
+    planned: list[tuple[KnowledgeNode, KnowledgeNode]] | None = None,
 ) -> int:
     """Merge active knowledge nodes that say the same words.
 
@@ -1221,6 +1287,9 @@ def dedup_knowledge_nodes(
     the duplicate are transferred to the survivor and confidence is
     recomputed. merged_pairs (when given) gets (duplicate content,
     survivor content) for each merge.
+
+    With *planned* (a list) nothing is written: it gets the merges as
+    (duplicate, survivor) facts, and the store and the log stay as they are.
 
     Logs every merge decision to ``dedup_decisions.jsonl``.
 
@@ -1245,6 +1314,10 @@ def dedup_knowledge_nodes(
     # Pre-compute keyword sets
     kw_sets = {n.id: _extract_keywords(n.content) for n in active}
 
+    # Only facts with the same words can merge. Unless the caller wants the look-alikes too,
+    # nothing else has to be compared.
+    same_words = None if lookalikes is not None else _groups_of_same_words(active)
+
     # Pre-compute embeddings (best-effort — falls back to Jaccard-only).
     # Try SQLite cache first (cheap), then fresh embedding (expensive).
     emb_map: dict[str, list[float]] = {}
@@ -1265,8 +1338,9 @@ def dedup_knowledge_nodes(
         except Exception:
             pass  # DB missing or corrupt — will embed fresh below
 
-        # Embed any nodes not yet in the cache
-        missing = [n for n in active if n.id not in emb_map]
+        # Embed any nodes not yet in the cache, but only those that are compared below
+        compared = {active[k].id for ks in same_words for k in ks} if same_words is not None else None
+        missing = [n for n in active if n.id not in emb_map and (compared is None or n.id in compared)]
         if missing:
             provider = get_embedding_provider()
             if provider:
@@ -1289,19 +1363,27 @@ def dedup_knowledge_nodes(
     merges: list[tuple[str, str]] = []  # (duplicate_id, survivor_id)
     now = datetime.now(timezone.utc).isoformat()
 
-    # Pairwise comparison — O(n²) but n is small (tens to low hundreds)
-    for i in range(len(active)):
+    # What the merges leave in the decision log, written once they are in the file: a run that
+    # is stopped here has merged nothing, and its log must not say otherwise.
+    decisions: list[dict] = []
+
+    if same_words is not None:
+        later = _later_in_group(same_words)
+    else:
+        later = _later_alike(active, kw_sets, emb_map if cosine_fn else {}, threshold, embedding_threshold)
+    for i, js in later:
         if active[i].id in absorbed:
             continue
-        for j in range(i + 1, len(active)):
+        for j in js:
             if active[j].id in absorbed:
                 continue
 
             jac = _jaccard(kw_sets[active[i].id], kw_sets[active[j].id])
 
             cos = 0.0
-            if cosine_fn and active[i].id in emb_map and active[j].id in emb_map:
-                cos = cosine_fn(emb_map[active[i].id], emb_map[active[j].id])
+            emb_i, emb_j = emb_map.get(active[i].id), emb_map.get(active[j].id)
+            if cosine_fn and emb_i is not None and emb_j is not None and len(emb_i) == len(emb_j):
+                cos = cosine_fn(emb_i, emb_j)
 
             jac_triggered = jac >= threshold
             cos_triggered = cos >= embedding_threshold
@@ -1350,10 +1432,7 @@ def dedup_knowledge_nodes(
                 f"jac={jac:.2f}, cos={cos:.2f})"
             )
 
-            # Log decision
-            decision_path = _dedup_decisions_path(project_dir)
-            _log_dedup_decision(
-                decision_path,
+            decisions.append(dict(
                 action="dedup-merge",
                 candidate_content=duplicate.content,
                 candidate_category=duplicate.category,
@@ -1361,12 +1440,17 @@ def dedup_knowledge_nodes(
                 existing_content=survivor.content,
                 similarity_score=sim,
                 source=f"knowledge-dedup-{method}",
-            )
+            ))
 
             # If active[i] was the duplicate, stop comparing it
             # against remaining nodes (prevents triple-merge data loss)
             if active[i].id in absorbed:
                 break
+
+    if planned is not None:
+        by_id = {n.id: n for n in active}
+        planned.extend((by_id[dup], by_id[surv]) for dup, surv in merges)
+        return len(merges)
 
     # Batch-write all mutations in a single atomic rewrite.
     # The `active` list has correct in-memory state for all active nodes.
@@ -1395,6 +1479,9 @@ def dedup_knowledge_nodes(
             buf = io.BytesIO()
             _write_kept(buf, final, kept)
             _replace_store(held, kn_path, buf.getvalue(), set_aside)
+        decision_path = _dedup_decisions_path(project_dir)
+        for decision in decisions:
+            _log_dedup_decision(decision_path, **decision)
         # The rewrite above changed node statuses and the survivor's sources in
         # the jsonl only. Search and quick read the DB, so without this a
         # merged duplicate stays active there (and is served beside its

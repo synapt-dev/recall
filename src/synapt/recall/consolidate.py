@@ -22,6 +22,7 @@ import os
 import re
 import threading
 import time
+from array import array
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -59,7 +60,7 @@ from synapt.recall.knowledge import (
 )
 from synapt.recall.clustering import _jaccard
 from synapt.recall.scrub import scrub_text, strip_markdown_formatting
-from synapt.recall.core import project_data_dir, project_index_dir, working_folder
+from synapt.recall.core import atomic_json_write, project_data_dir, project_index_dir, working_folder
 from synapt.recall._llm_util import truncate_at_word as _tw
 
 logger = logging.getLogger("synapt.recall.consolidate")
@@ -1409,6 +1410,17 @@ def _restore_call(node: KnowledgeNode) -> str:
 # Cached embedding provider for inline dedup (loaded once per process).
 _inline_emb_provider = None
 _inline_emb_loaded = False
+# The vectors of the saved facts by their text, kept for one consolidate run: without them every
+# new fact embedded the whole store again, 25 seconds each at 8,000 facts.
+_inline_emb_seen: dict[str, array] = {}
+_inline_emb_seen_by = None  # the provider they came from
+
+
+def _forget_inline_vectors() -> None:
+    global _inline_emb_seen_by
+    _inline_emb_seen.clear()
+    _inline_emb_seen_by = None
+
 
 _INLINE_COSINE_THRESHOLD = 0.80
 
@@ -1581,7 +1593,7 @@ def _inline_embedding_dedup(
     threshold, else (None, 0.0).  Degrades gracefully if embeddings are
     unavailable.
     """
-    global _inline_emb_provider, _inline_emb_loaded
+    global _inline_emb_provider, _inline_emb_loaded, _inline_emb_seen_by
     if not _inline_emb_loaded:
         _inline_emb_loaded = True
         try:
@@ -1596,15 +1608,19 @@ def _inline_embedding_dedup(
     try:
         from synapt.recall.embeddings import cosine_similarity
 
-        # Batch embed: candidate + all existing
-        texts = [candidate_content] + [n.content for n in existing_nodes]
-        embeddings = _inline_emb_provider.embed(texts)
-        cand_emb = embeddings[0]
+        # Batch embed: candidate + each existing fact this run has not embedded yet
+        if _inline_emb_seen_by is not _inline_emb_provider:
+            _forget_inline_vectors()
+            _inline_emb_seen_by = _inline_emb_provider
+        seen = _inline_emb_seen
+        new = [t for t in dict.fromkeys(n.content for n in existing_nodes) if t not in seen]
+        cand_emb, *fresh = _inline_emb_provider.embed([candidate_content] + new)
+        seen.update((t, array("d", v)) for t, v in zip(new, fresh))
 
         best_match = None
         best_sim = 0.0
-        for i, node in enumerate(existing_nodes):
-            sim = cosine_similarity(cand_emb, embeddings[i + 1])
+        for node in existing_nodes:
+            sim = cosine_similarity(cand_emb, seen[node.content])
             if sim > best_sim:
                 best_sim = sim
                 best_match = node
@@ -1620,6 +1636,25 @@ def _inline_embedding_dedup(
 def _dedup_decisions_path(project_dir: Path | None = None) -> Path:
     """Return path to dedup_decisions.jsonl in the project's .synapt/recall/ dir."""
     return project_data_dir(project_dir) / "dedup_decisions.jsonl"
+
+
+def list_merges(project_dir: Path | None = None) -> tuple[Path, int]:
+    """Write the merges the next run would make to merge-list.json beside the facts, and make none of them.
+
+    One entry a merge: both facts, and the call that brings the hidden one back afterwards. Returns the
+    file and the number of merges in it.
+    """
+    threshold, embedding_threshold = _get_dedup_thresholds(None)
+    planned: list[tuple[KnowledgeNode, KnowledgeNode]] = []
+    count = dedup_knowledge_nodes(
+        threshold=threshold, project_dir=project_dir, embedding_threshold=embedding_threshold, planned=planned,
+    )
+    path = project_data_dir(project_dir) / "merge-list.json"
+    atomic_json_write([{
+        "hidden_id": dup.id, "hidden": dup.content, "kept_id": kept.id, "kept": kept.content,
+        "way_back": _restore_call(dup),
+    } for dup, kept in planned], path)
+    return path, count
 
 
 # ---------------------------------------------------------------------------
@@ -4772,6 +4807,7 @@ def consolidate(
             if clusters and kn_path.exists() and kn_path.stat().st_size > 0:
                 _sync_knowledge_to_db(project_dir, kn_path)
     finally:
+        _forget_inline_vectors()
         if db is not None:
             db.close()
 
