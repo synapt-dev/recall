@@ -4361,6 +4361,17 @@ def cmd_consolidate(args: argparse.Namespace) -> None:
             print(format_knowledge_for_display(other))
         return
 
+    if getattr(args, "list_merges", False):
+        from synapt.recall.consolidate import list_merges
+
+        path, count = list_merges(working_folder())
+        print(f"[consolidate] {count} saved fact(s) say the same words as another and would be merged. "
+              f"Nothing was changed. The list: {path}")
+        if count:
+            print("[consolidate] To make a merged fact active again: "
+                  "recall_save(node_id=<its id>, content=<the fact>, restore=true)")
+        return
+
     from synapt.recall.consolidate import (
         consolidate, _resolve_consolidation_model, failed_groups_detail, inference_refusal_detail,
         set_aside_detail,
@@ -7466,6 +7477,9 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
                                           f"(default: {MIN_NEW_ENTRIES})")
     consolidate_parser.add_argument("--show", action="store_true",
                                      help="Show existing knowledge nodes")
+    consolidate_parser.add_argument("--list-merges", action="store_true",
+                                     help="Write the list of saved facts that say the same words and would be "
+                                          "merged, and change nothing")
     consolidate_parser.add_argument("--adapter-path", default="",
                                      help="LoRA adapter path for knowledge extraction")
 
