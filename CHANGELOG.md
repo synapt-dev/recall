@@ -5,6 +5,23 @@ All notable changes to synapt are documented here.
 ## [Unreleased]
 
 ### Changed
+- **A concise search answers its first search after a rest much sooner.** Opening a store
+  read the text of every chunk at once, to see whether its vectors were still current, and a
+  concise search then loaded every chunk vector as well, though it searches only saved facts
+  and topic summaries. Both now wait for the first search that needs the chunk vectors: any
+  depth but concise, a search limited to the newest sessions, and the cross-session links.
+  The wait moves; it does not go away. The first plain search after a concise one now pays it.
+  A plain search on its own takes as long as before. A store whose text changed now
+  starts its rebuild at the first search that needs the chunk vectors, not when it opens, so
+  new or edited chunks are searched by meaning only after the first plain search has started
+  that rebuild. A store with no chunk vectors yet still starts its first build when it opens.
+  Saved facts with no vector (left by consolidation, an import, or a save while no model was
+  there) no longer wait for that rebuild: the first concise search fills them in beside its
+  answer, with the model it already holds, and the next concise search finds them by
+  meaning. A fill that fails is tried once more by a later concise search, and its last
+  warning says recall will not try again until the store is opened anew. A store that
+  already holds such facts is healed the same way. After a fill, the next concise search reads the facts' vectors again. When the check or a fill fails, the log
+  names the kind of error, or the column SQLite could not read, and never a stored turn's words.
 - **`synapt recall consolidate` gets to its end on a large store.** At 8,000 saved facts each new fact embedded all
   the old ones again, and the last step compared every pair one by one for over 20 minutes, so a run with a time
   limit was stopped before it saved its merges, while the decision log already named them. The old facts are now

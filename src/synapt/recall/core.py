@@ -1499,7 +1499,9 @@ def _session_activity_key(chunks: list) -> tuple[int, str]:
 # Knowledge-node embedding backfill
 # ---------------------------------------------------------------------------
 
-def backfill_knowledge_embeddings(db, provider, limit: int | None = None) -> int:
+def backfill_knowledge_embeddings(
+    db, provider, limit: int | None = None, batch: int = 64, on_error=None
+) -> int:
     """Fill in embeddings for knowledge nodes that are missing them.
 
     ONE implementation, two triggers, deliberately. The background
@@ -1509,12 +1511,15 @@ def backfill_knowledge_embeddings(db, provider, limit: int | None = None) -> int
     copy of the batching and width rules is how those two would drift apart.
 
     ``limit`` is pushed into SQL by the accessor rather than applied here, so a
-    long backlog is never fully materialised just to be sliced.
+    long backlog is never fully materialised just to be sliced. ``batch`` is how
+    many texts go to the provider at once.
 
     FAILURE IS SWALLOWED AND LOGGED, because both callers have already committed
     the work they were asked to do -- a node saved, a transcript indexed. A
     backfill that cannot run must not convert a successful write into a reported
-    failure, and must not roll anything back.
+    failure, and must not roll anything back. ``on_error``, when given, is called
+    with the exception after that line, so a caller can tell a failure from a
+    run that had nothing to fill.
 
     Returns the number of rows filled: 0 when there is nothing to do, no
     provider, or the provider failed.
@@ -1528,9 +1533,8 @@ def backfill_knowledge_embeddings(db, provider, limit: int | None = None) -> int
         texts = [content[:500] for _, content in missing]
         rowids = [rowid for rowid, _ in missing]
         all_embs: list[list[float]] = []
-        for i in range(0, len(texts), 64):
-            batch = texts[i:i + 64]
-            all_embs.extend(provider.embed(batch))
+        for i in range(0, len(texts), batch):
+            all_embs.extend(provider.embed(texts[i:i + batch]))
         emb_mapping = dict(zip(rowids, all_embs))
         if not emb_mapping:
             return 0
@@ -1538,7 +1542,9 @@ def backfill_knowledge_embeddings(db, provider, limit: int | None = None) -> int
         logger.info("Built embeddings for %d knowledge nodes", filled)
         return filled
     except Exception as e:
-        logger.warning("Knowledge embedding build failed: %s", e)
+        logger.warning("Knowledge embedding build failed: %s", error_kind_line(e, EMBED_BUILD_HINT))
+        if on_error is not None:
+            on_error(e)
         return 0
 
 
@@ -1564,6 +1570,15 @@ EMBED_BATCH = 64
 EMBED_SLICE = 4096
 # Guards an index's build note, which the build thread writes and a search takes.
 _BUILD_NOTE_LOCK = threading.Lock()
+# The fill of facts with no vector (see TranscriptIndex._start_knowledge_fill) saves after each slice of this
+# many, so a session that closes early keeps what it made, and sends this many texts to the provider at once: a
+# search that needs the provider meanwhile waits for one such batch at most.
+KNOWLEDGE_FILL_SLICE = 64
+KNOWLEDGE_FILL_BATCH = 16
+# A fill that fails is started once more for each opened index, then not again: a store that cannot be written or
+# a model that always fails would otherwise cost a whole run of the model and a warning at every search. The last
+# try's warning says so.
+KNOWLEDGE_FILL_TRIES = 2
 # The claim thread stops refreshing once no slice read or batch has finished for this many times the
 # stale limit, so a build that is hung for good (a provider call that never returns) goes stale and the
 # takeover path still works. A GUESS, like the stale limit itself.
@@ -1728,6 +1743,21 @@ class TranscriptIndex:
         self._kn_emb_matrix: "np.ndarray | None" = None
         self._kn_emb_rowids: list[int] = []
         self._embeddings_loaded: bool = False
+        # The generation the knowledge vectors were last read at, or None before the first read, and the
+        # _knowledge_generation they were read at.
+        self._knowledge_seen_generation: int | None = None
+        self._knowledge_seen_fill: int = 0
+        # One load at a time: a second search waits for the first instead of reading its half-done vectors.
+        self._embeddings_load_lock = threading.Lock()
+        # An opened store's text check (does the stored hash still match the chunks?) waits for the first
+        # search that needs the chunk vectors: its answer only decides whether a rebuild starts, and it
+        # reads the whole store, which a search over facts alone does not need.
+        self._embedding_check_pending: bool = False
+        # While that check waits, the first search over facts fills in the facts that have no vector, on a thread
+        # of its own (see _start_knowledge_fill). Once per index; a fill that failed lets the next one try once more.
+        self._knowledge_fill_started: bool = False
+        self._knowledge_fill_tries: int = 0
+        self._knowledge_fill_thread: threading.Thread | None = None
         self._cache_dir = cache_dir
         # Track embedding status for user-facing messages
         # disabled | active | unavailable | building | not built
@@ -1744,6 +1774,9 @@ class TranscriptIndex:
         # a search that loaded an older (or empty) matrix reloads on its next call.
         self._embeddings_generation: int = 0
         self._embeddings_seen_generation: int = 0
+        # Bumped, under the same lock, by a fill of facts alone: the next search reads the knowledge vectors again,
+        # never the chunk matrix for a few facts.
+        self._knowledge_generation: int = 0
         self._embeddings_requested: bool = bool(use_embeddings)
         self._embeddings_generation_lock = threading.Lock()
         # Another process is filling this store right now: its vectors cover only part of the chunks
@@ -1762,7 +1795,9 @@ class TranscriptIndex:
             try:
                 has_chunk_embeddings = self._db.has_embeddings() if self._db is not None else True
                 # Only build embeddings if storage is available.
-                if self._db is None or self._idx_to_rowid:
+                if self._db is not None and self._lazy_chunks and has_chunk_embeddings and self._idx_to_rowid:
+                    self._embedding_check_pending = True  # run by _ensure_embeddings_loaded
+                elif self._db is None or self._idx_to_rowid:
                     self._load_or_build_embeddings(cache_dir)
 
                 # If the index has no chunk embeddings yet, keep the fast
@@ -2075,6 +2110,74 @@ class TranscriptIndex:
         """
         backfill_knowledge_embeddings(db or self._db, provider or self._embed_provider)
 
+    def _start_knowledge_fill(self) -> None:
+        """Fill in the facts that have no vector, on a thread of its own, while the text check still waits.
+
+        The rebuild that check starts fills them in at its end, but the check now waits for the first search that
+        needs the chunk vectors, so until then a search over facts would find such a fact by its words only. This
+        runs the same backfill with the provider the search already holds (no second model, no second child), on
+        its own handle, and takes no claim on the chunk build: a plain search must still start its rebuild. It
+        never reads the chunks' text. The search does not wait for it; the next one reads what it filled.
+        """
+        if self._cache_dir is None:
+            return  # the background handle would be the index's own
+        with self._embeddings_generation_lock:
+            if (self._knowledge_fill_started or self._knowledge_fill_tries >= KNOWLEDGE_FILL_TRIES
+                    or not self._embedding_check_pending):
+                return
+            self._knowledge_fill_started = True
+            self._knowledge_fill_tries += 1
+        self._knowledge_fill_thread = threading.Thread(
+            target=self._fill_knowledge_embeddings,
+            args=(self._embed_provider,),
+            daemon=True,
+            name="synapt-knowledge-fill",
+        )
+        self._knowledge_fill_thread.start()
+
+    def _fill_knowledge_embeddings(self, provider) -> None:
+        """The body of the thread _start_knowledge_fill starts."""
+        db = None
+        failed = []
+        try:
+            db = self._open_background_db()
+            # Slice after slice, each saved, so a session that closes early keeps what it made and the next one goes
+            # on from there. The backfill swallows its own failure with one warning line and saves nothing of a
+            # slice it could not finish; a slice that saves nothing ends the loop.
+            while backfill_knowledge_embeddings(
+                    db, provider, limit=KNOWLEDGE_FILL_SLICE, batch=KNOWLEDGE_FILL_BATCH, on_error=failed.append):
+                # After each slice, not at the end: a search meanwhile finds what is made, and reads only the facts.
+                with self._embeddings_generation_lock:
+                    self._knowledge_generation += 1
+            if failed:
+                # The backfill's line serves the build too, so it cannot say what happens next; this one does.
+                self._knowledge_fill_failed("Knowledge embedding fill did not finish")
+            elif db.get_knowledge_rowids_without_embeddings(1):
+                # Left over only because their text changed while it embedded them: no failure, so no warning, and
+                # the next search over facts may embed the new text.
+                self._knowledge_fill_started = False
+        except Exception as e:
+            # Its kind, not its text, as the build's line: the text can hold a proxy address. The hint's full stop
+            # would come before the clause on what happens next.
+            self._knowledge_fill_failed(
+                "Knowledge embedding fill failed: %s", error_kind_line(e, EMBED_BUILD_HINT).rstrip("."))
+        finally:
+            if db is not None and db is not self._db:
+                with contextlib.suppress(Exception):
+                    db.close()
+
+    def _knowledge_fill_failed(self, message: str, *args) -> None:
+        """Log a failed fill's warning, and let a later search over facts start it again while it has tries left.
+
+        The last try's warning says no more comes, so a person reading the log knows why the facts stay found by
+        their words only, and that opening the store anew tries again.
+        """
+        if self._knowledge_fill_tries >= KNOWLEDGE_FILL_TRIES:
+            logger.warning(message + "; recall will not try again until the store is opened anew", *args)
+        else:
+            logger.warning(message + "; a later search over facts may try once more", *args)
+        self._knowledge_fill_started = False
+
     def _get_chunk(self, idx: int) -> TranscriptChunk:
         """Return a chunk, hydrating it from the DB on demand when needed."""
         chunk = self.chunks[idx]
@@ -2190,13 +2293,57 @@ class TranscriptIndex:
 
         Skips loading if embeddings were already injected (e.g. by tests).
         """
-        generation = self._embeddings_generation
-        if self._embeddings_loaded and self._embeddings_seen_generation == generation:
+        if self._embeddings_loaded and self._embeddings_seen_generation == self._embeddings_generation:
             return
-        # A second pass happens only because a build finished since the first load.
-        reloading = self._embeddings_loaded
-        self._embeddings_loaded = True
-        self._embeddings_seen_generation = generation
+        with self._embeddings_load_lock:
+            generation = self._embeddings_generation
+            if self._embeddings_loaded and self._embeddings_seen_generation == generation:
+                return  # another search loaded them while this one waited
+            if self._embedding_check_pending:
+                self._embedding_check_pending = False
+                try:
+                    self._load_or_build_embeddings_db()
+                except Exception as e:
+                    # The check only decides whether a rebuild starts; the vectors on disk still serve.
+                    logger.warning("Embedding check failed: %s", error_kind_line(e, EMBED_BUILD_HINT))
+            # A second pass happens only because a build finished since the first load.
+            reloading = self._embeddings_loaded
+            try:
+                self._load_embeddings(reloading, generation)
+            finally:
+                # Set last: a search that finds them set without the lock reads a finished load.
+                self._embeddings_seen_generation = generation
+                self._embeddings_loaded = True
+
+    def _ensure_knowledge_embeddings_loaded(self) -> None:
+        """Load the knowledge vectors alone, for a search over facts: no text check, no chunk vectors.
+
+        A load of the chunk vectors reads these too, so after one only a finished build, or a fill of facts (which
+        reads these alone again, never the chunk matrix), reads them again.
+        """
+        if self._knowledge_current():
+            return
+        with self._embeddings_load_lock:
+            if self._knowledge_current():
+                return
+            # Respect manually injected embeddings, as the full load does
+            if (self._all_embeddings and not self._embeddings_loaded) or self._db is None:
+                return
+            generation, fill = self._embeddings_generation, self._knowledge_generation  # read before the store
+            self._knowledge_embeddings = self._db.get_knowledge_embeddings()
+            self._knowledge_seen_generation, self._knowledge_seen_fill = generation, fill
+
+    def _knowledge_current(self) -> bool:
+        """The knowledge vectors held were read since the last build and the last fill of facts."""
+        generation = self._embeddings_generation
+        if self._knowledge_generation != self._knowledge_seen_fill:
+            return False
+        if self._embeddings_loaded and self._embeddings_seen_generation == generation:
+            return True  # the chunk load read them, or kept the ones a test put there
+        return self._knowledge_seen_generation == generation
+
+    def _load_embeddings(self, reloading: bool, generation: int) -> None:
+        """The body of _ensure_embeddings_loaded, run under its lock."""
         # Respect manually injected embeddings (used in integration tests)
         if self._all_embeddings and not reloading:
             return
@@ -2221,7 +2368,11 @@ class TranscriptIndex:
             self._all_embeddings = self._db.get_all_embeddings()
             self._emb_matrix = None
             self._emb_rowids = []
-        self._knowledge_embeddings = self._db.get_knowledge_embeddings()
+        fill = self._knowledge_generation  # read before the store
+        if self._knowledge_seen_generation != generation or self._knowledge_seen_fill != fill:
+            # (else a search over facts read them at these generations)
+            self._knowledge_embeddings = self._db.get_knowledge_embeddings()
+            self._knowledge_seen_generation, self._knowledge_seen_fill = generation, fill
 
     def _has_chunk_embeddings(self) -> bool:
         """Chunk embeddings are loaded: the numpy matrix with at least one row, or (no numpy, or injected by a
@@ -3020,8 +3171,9 @@ class TranscriptIndex:
             include_historical, now, knowledge_boost, max_knowledge,
             agent_id, detect_contradictions,
             # An answer cached while a build ran is keyword-only; once the build writes its vectors
-            # the same question must be computed again, so the generation is part of the key.
+            # the same question must be computed again, so the generation is part of the key. So is a fill of facts.
             self._embeddings_generation,
+            self._knowledge_generation,
         )
         cached = self._query_cache.get(cache_key)
         if cached is not None:
@@ -3279,6 +3431,8 @@ class TranscriptIndex:
 
         # Concise mode: search clusters directly, return only summaries
         if depth == "concise":
+            if self._embed_provider:  # a keyword-only search has nothing to fill the vectors with
+                self._start_knowledge_fill()  # after the facts were searched, so the search embeds its question first
             return self._concise_lookup(
                 query, max_chunks, max_tokens, knowledge_results,
                 include_archived,
@@ -4140,7 +4294,7 @@ class TranscriptIndex:
 
             # Hybrid: also search knowledge embeddings
             if self._embed_provider:  # a keyword-only search has nothing to compare the vectors with
-                self._ensure_embeddings_loaded()
+                self._ensure_knowledge_embeddings_loaded()
             emb_hits: list[tuple[int, float]] = []
             if self._embed_provider and self._knowledge_embeddings:
                 try:

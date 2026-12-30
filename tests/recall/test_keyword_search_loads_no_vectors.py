@@ -65,9 +65,12 @@ def _index(store, provider):
 @pytest.mark.parametrize("name", SEARCHES)
 def test_a_keyword_search_reads_no_vectors(store, name):
     index = _index(store, None)
-    with patch.object(index, "_ensure_embeddings_loaded", wraps=index._ensure_embeddings_loaded) as load:
+    with (
+        patch.object(index, "_ensure_embeddings_loaded", wraps=index._ensure_embeddings_loaded) as load,
+        patch.object(index, "_ensure_knowledge_embeddings_loaded", wraps=index._ensure_knowledge_embeddings_loaded) as kn,
+    ):
         assert SEARCHES[name](index), "the search must find the word, or the row proves nothing"
-    assert load.call_count == 0
+    assert load.call_count == 0 and kn.call_count == 0
     assert index._emb_matrix is None
 
 
@@ -75,7 +78,12 @@ def test_a_keyword_search_reads_no_vectors(store, name):
 def test_a_semantic_search_still_reads_them(store, name):
     index = _index(store, _Provider())
     assert SEARCHES[name](index)
-    assert index._emb_matrix is not None and len(index._emb_rowids) == 4
+    assert index._knowledge_seen_generation == 0
+    if name == "saved knowledge":
+        # A search over facts reads the knowledge vectors alone; the chunk vectors wait for a search that needs them.
+        assert index._emb_matrix is None and not index._embeddings_loaded
+    else:
+        assert index._emb_matrix is not None and len(index._emb_rowids) == 4
 
 
 def test_a_provider_that_arrives_later_is_used(store):
