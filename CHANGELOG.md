@@ -166,6 +166,15 @@ All notable changes to synapt are documented here.
   saying nothing; `stats` and `setup` name it too. Commands typed by hand still work.
 
 ### Fixed
+- **Recall's log and the lines its commands print no longer quote a damaged text from the store.** When a stored
+  text is not valid UTF-8, SQLite's error quotes it whole, and recall wrote that error to its log: a chat turn or a
+  saved fact, and a key or an address in it, could end up there. It took a damaged row to happen, for example when
+  search by meaning met one. The lines now name the kind of error, with SQLite's words up to the quoted text; an
+  error from another library is named by its kind alone. Where the log had a traceback it still says where it
+  happened. **Version 0.31.2 and some before it have the old lines.** Recall writes its log to standard error and
+  keeps no file of it, so an old one is where your client or your shell kept that output: look there for "with
+  text" after "Could not decode to UTF-8", and delete what should not stay. Still open: an error nobody caught,
+  which Python prints itself, and a few replies that carry an error's text.
 - **A build after a first search makes the vectors at once.** With search by meaning installed, `synapt recall
   search` on a new store starts the first vectors in the background and exits; the build after it waited five
   minutes for a process that was gone, printed "0 of 60 chunks" and ended without making any. A claim on the

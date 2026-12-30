@@ -76,6 +76,7 @@ from synapt._models._utils import (
     ShownValueError,
     error_kind_line,
     error_reason,
+    error_trace,
     kind_and_line,
     setting_number,
     sqlite_error_text,
@@ -910,8 +911,7 @@ def _budgeted_quick(fn):
             if failure is not None and caller_left:
                 # The caller already holds the PARTIAL label, so nobody else will ever see this error.
                 logging.getLogger("synapt.recall").warning(
-                    "recall_quick lookup took %.1f s (budget %g s) and then failed: %r", took, budget, failure,
-                    exc_info=failure,
+                    "recall_quick lookup took %.1f s (budget %g s) and then failed: %s", took, budget, error_trace(failure),
                 )
             elif took > budget:
                 logging.getLogger("synapt.recall").warning(
@@ -1130,7 +1130,7 @@ def _take_tail(index_dir: Path, token) -> None:  # noqa: ANN001
         except Exception as e:
             # The store could not be read just now, or a tail row went between two reads. The held
             # index no longer knows the rows our refresh wrote, so it is dropped and the call loads again.
-            logging.getLogger("synapt.recall").warning("Tail swap failed, loading again: %s", e)
+            logging.getLogger("synapt.recall").warning("Tail swap failed, loading again: %s", error_reason(e, ": "))
     if fresh is None:
         _invalidate_cache()
         return
@@ -5260,9 +5260,9 @@ def _save_knowledge(
                 except Exception as exc:  # noqa: BLE001 - see above
                     logging.getLogger("synapt.recall").warning(
                         "Knowledge node %s saved WITHOUT an embedding: the provider "
-                        "failed transiently (%s: %s). The node is saved and keyword "
+                        "failed transiently (%s). The node is saved and keyword "
                         "search finds it; vector search does not see it.",
-                        node.id, type(exc).__name__, exc,
+                        node.id, error_reason(exc, ": "),
                     )
                     embedding = None
 

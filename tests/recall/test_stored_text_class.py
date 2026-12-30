@@ -52,14 +52,13 @@ TOOLS_LAST = ("recall_import", "recall_setup", "recall_sync_memory", "recall_enr
               "recall_build", "recall_reload")
 
 # Pairs still open, by kind. Commands: the command line has no last handler yet, so a traceback prints the error;
-# setup, build, rebuild, export and rescrub print it from handlers of their own. Tools: handlers inside the tool.
+# the lines recall logs or prints itself name the error without the text. Tools: handlers inside the tool.
 OPEN = frozenset({
     *(("command " + c, "chunks.assistant_text") for c in ("setup", "build", "split", "search", "benchmark",
                                                           "rebuild", "maintain")),
     *(("command " + c, "chunks.session_id") for c in ("setup", "build", "split", "search", "benchmark", "stats",
                                                       "sessions", "resume", "rebuild", "rescrub")),
     ("tool recall_setup", "chunks.session_id"),
-    *(("command " + c, "knowledge.content") for c in ("setup", "build", "rebuild", "export", "rescrub")),
     ("tool recall_contradict", "knowledge.content"),
     *(("command " + c, "query_tail_cursors.transcript_path") for c in ("setup", "build", "rebuild", "rescrub")),
     ("tool recall_setup", "query_tail_cursors.transcript_path"),

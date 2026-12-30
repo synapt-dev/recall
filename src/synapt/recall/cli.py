@@ -65,7 +65,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from synapt._models._utils import error_reason
+from synapt._models._utils import error_kind_line, error_reason, error_trace, sqlite_error_text
 from synapt.recall._transcript_line import read_entry
 from synapt.recall.core import (
     atomic_json_write,
@@ -412,7 +412,8 @@ def _index_saved_facts(db, project_dir: Path | None) -> bool:
         carry_corrections(path, project_index_dir(project_dir))
         added, damaged = index_saved_facts(db, path)
     except Exception as exc:
-        print(f"  Saved facts: could not be compared with the index ({exc}). Run the build again.")
+        print(f"  Saved facts: could not be compared with the index ({error_kind_line(exc, 'unreadable')}). "
+              "Run the build again.")
         return False
     if added:
         print(f"  Saved facts: {added} brought into the index from knowledge.jsonl")
@@ -1780,7 +1781,7 @@ def _archive_and_build_locked(
         )
     except Exception as exc:
         compaction_indexed = False
-        logger.warning("Compaction summary indexing failed: %s", exc)
+        logger.warning("Compaction summary indexing failed: %s", error_reason(exc, ": "))
 
     # Store source file info in DB metadata
     #
@@ -1968,7 +1969,7 @@ def _archive_and_build_locked(
             save_timeline_clusters(db, timeline)
             print(f"  Timeline: {len(timeline)} arcs")
     except Exception as exc:
-        logger.warning("Phase 10 (tagging/timeline) failed: %s", exc, exc_info=True)
+        logger.warning("Phase 10 (tagging/timeline) failed: %s", error_trace(exc))
 
     # Process pending promotions (advance tiers based on access stats)
     try:
@@ -2408,7 +2409,7 @@ def _catch_up_id_index() -> None:
         if channel._db_path().exists():
             channel.id_refs_catch_up()
     except Exception as exc:
-        print(f"[build] id index catch-up failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"[build] id index catch-up failed: {type(exc).__name__}: {sqlite_error_text(exc)}", file=sys.stderr)
 
 
 def cmd_code(args: argparse.Namespace) -> None:
@@ -3667,7 +3668,7 @@ def _print_transcript_gap(args, project) -> None:
                              or os.environ.get("CLAUDE_CODE_SESSION_ID") or None),
         )
     except Exception as exc:  # noqa: BLE001 - reported, never swallowed
-        print(f"TRANSCRIPT GAP: not read ({type(exc).__name__}: {exc})")
+        print(f"TRANSCRIPT GAP: not read ({type(exc).__name__}: {sqlite_error_text(exc)})")
         return
     print()
     print(format_transcript_gap(gap))
@@ -3925,7 +3926,7 @@ def cmd_export(args: argparse.Namespace) -> None:
                                          ("--exclude-channels", args.exclude_channels)) if on]
         _refuse_store_elsewhere("Export", exc, words)
     except Exception as exc:
-        print(f"Export failed: {exc}", file=sys.stderr)
+        print(f"Export failed: {sqlite_error_text(exc)}", file=sys.stderr)
         sys.exit(1)
 
     # Name the resolved store (recall#963 reporting contract): a bare count is
@@ -3956,7 +3957,7 @@ def cmd_import(args: argparse.Namespace) -> None:
     except StoreElsewhere as exc:
         _refuse_store_elsewhere("Import", exc, ["import", args.archive] + ([f"--{mode}"] if mode else []))
     except Exception as exc:
-        print(f"Import failed: {exc}", file=sys.stderr)
+        print(f"Import failed: {sqlite_error_text(exc)}", file=sys.stderr)
         sys.exit(1)
 
     print(f"Imported recall archive from {Path(args.archive).expanduser().resolve()}")
@@ -6081,7 +6082,7 @@ def _precompact_hook(args: argparse.Namespace, payload: dict) -> None:
                 gate_fields["skipped"] = "no_transcripts"
             except Exception as exc:  # a store that refuses here is said, and the hook still ends well
                 run = None
-                print(f"[precompact] no run row written: {exc}", file=sys.stderr)
+                print(f"[precompact] no run row written: {sqlite_error_text(exc)}", file=sys.stderr)
 
         # Heartbeat to keep presence alive
         try:
@@ -6154,7 +6155,7 @@ def _precompact_journal_write(project: Path) -> None:
             print(f"  Journal: interim entry written for session {session_id[:8]}",
                   file=sys.stderr)
     except Exception as exc:
-        logger.warning("PreCompact journal write failed: %s", exc, exc_info=True)
+        logger.warning("PreCompact journal write failed: %s", error_trace(exc))
 
 
 def cmd_install_hook(args: argparse.Namespace) -> None:
@@ -6301,7 +6302,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
                 RecallDB(index_dir / "recall.db").close()
                 print(f"  Created an empty index at {index_dir}; it fills as you save facts and work.")
             except (OSError, sqlite3.Error) as e:
-                print(f"  Could not create an empty index at {index_dir} ({e}); "
+                print(f"  Could not create an empty index at {index_dir} ({sqlite_error_text(e)}); "
                       f"run 'synapt recall build' once there are transcripts.")
         if not args.no_embeddings and not _provider_at_work():
             print(f"  {WORDS_ONLY_SETUP_LINE}")
@@ -6500,7 +6501,7 @@ def _download_hf_transcripts(repo_id: str) -> Path | None:
     try:
         repo_files = api.list_repo_files(repo_id, repo_type="dataset", token=token)
     except Exception as e:
-        print(f"Error listing HF repo: {e}", file=sys.stderr)
+        print(f"Error listing HF repo: {sqlite_error_text(e)}", file=sys.stderr)
         return None
 
     jsonl_files = [f for f in repo_files if f.endswith(".jsonl") and "transcripts/" in f]
@@ -6521,7 +6522,7 @@ def _download_hf_transcripts(repo_id: str) -> Path | None:
                 token=token,
             )
         except Exception as e:
-            print(f"  Error: {e}")
+            print(f"  Error: {sqlite_error_text(e)}")
 
     return archive_dir
 

@@ -35,7 +35,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from synapt._models._utils import MODEL_FETCH_HINT, ShownValueError, error_kind_line, sqlite_error_text
+from synapt._models._utils import (
+    MODEL_FETCH_HINT, ShownValueError, error_kind_line, error_reason, sqlite_error_text,
+)
 from synapt.no_capture import NO_AUTO_CAPTURE, CaptureStop, _git_top_holding, _no_capture_in
 from synapt.no_capture import capture_stop as _capture_stop
 from synapt.recall._transcript_line import read_entry
@@ -1941,7 +1943,7 @@ class TranscriptIndex:
                     except Exception as e:  # a busy store: try again at the next interval
                         logger.debug("Claim refresh failed, will retry: %s", e)
             except Exception as e:
-                logger.warning("Claim keeper could not start: %s", e)
+                logger.warning("Claim keeper could not start: %s", error_reason(e, ": "))
             finally:
                 if beat_db is not None and beat_db is not self._db:
                     with contextlib.suppress(Exception):
@@ -2366,7 +2368,8 @@ class TranscriptIndex:
             self._emb_rowids = []
         except Exception as exc:
             # Any other failure still falls back, but says so: the dict costs about nine times the matrix's memory.
-            logger.warning("numpy embedding load failed (%r); loading embeddings as Python lists instead", exc)
+            logger.warning("numpy embedding load failed (%s); loading embeddings as Python lists instead",
+                           error_reason(exc, ": "))
             self._all_embeddings = self._db.get_all_embeddings()
             self._emb_matrix = None
             self._emb_rowids = []
@@ -2397,7 +2400,7 @@ class TranscriptIndex:
             from synapt.recall.reranker import rerank
             return rerank(query, candidates, self.chunks)
         except Exception as e:
-            logger.warning("Reranking failed, using original order: %s", e)
+            logger.warning("Reranking failed, using original order: %s", error_reason(e, ": "))
             return candidates
 
     # ------------------------------------------------------------------
@@ -2713,7 +2716,7 @@ class TranscriptIndex:
                 with open(cache_path, "w", encoding="utf-8") as f:
                     json.dump({"hash": content_hash, "embeddings": all_embs}, f)
         except Exception as e:
-            logger.warning("Embedding build failed: %s", e)
+            logger.warning("Embedding build failed: %s", error_reason(e, ": "))
             self._embeddings = None
 
     def _load_or_build_embeddings_db(self):
@@ -3593,7 +3596,7 @@ class TranscriptIndex:
                 )
                 candidates = merged
             except Exception as e:
-                logger.warning("Hybrid search failed, using BM25 only: %s", e)
+                logger.warning("Hybrid search failed, using BM25 only: %s", error_reason(e, ": "))
                 candidates.sort(key=lambda x: x[1], reverse=True)
         else:
             logger.debug("Semantic search unavailable — using keyword matching only")
@@ -3918,7 +3921,7 @@ class TranscriptIndex:
                 )
                 top = [(i, s) for i, s in merged[:max_chunks * 2] if s > 0]
             except Exception as e:
-                logger.warning("Hybrid search failed, using BM25 only: %s", e)
+                logger.warning("Hybrid search failed, using BM25 only: %s", error_reason(e, ": "))
                 ranked = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)
                 top = [(i, s) for i, s in ranked[:max_chunks * 2] if s > 0]
         else:
@@ -4091,7 +4094,7 @@ class TranscriptIndex:
                 )
                 hits = merged
             except Exception as e:
-                logger.warning("Progressive hybrid failed: %s", e)
+                logger.warning("Progressive hybrid failed: %s", error_reason(e, ": "))
                 hits.sort(key=lambda x: x[1], reverse=True)
         else:
             hits.sort(key=lambda x: x[1], reverse=True)
@@ -8077,7 +8080,7 @@ def build_index(
             parsed_files.append(filepath)
             print(f"  {filepath.name}: {len(chunks)} turns")
         except Exception as e:
-            print(f"  {filepath.name}: ERROR - {e}")
+            print(f"  {filepath.name}: ERROR - {sqlite_error_text(e)}")
             failed_files.append({"name": filepath.name, "dir": filepath.parent.name})
 
     if skipped:
@@ -8122,7 +8125,7 @@ def build_index(
                                                       max_line_bytes=line_ceiling)
                         all_chunks.extend(chunks)
                     except Exception as e:
-                        print(f"  {filepath.name}: ERROR - {e}")
+                        print(f"  {filepath.name}: ERROR - {sqlite_error_text(e)}")
                         failed_files.append({"name": filepath.name, "dir": filepath.parent.name})
                 print(f"[synapt] Re-parsed: {len(all_chunks)} chunks (sub-chunking disabled)")
 

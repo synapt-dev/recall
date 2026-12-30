@@ -22,6 +22,7 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+from synapt._models._utils import error_reason
 from synapt.recall.bm25 import _tokenize
 from synapt.recall.progress import ProgressLog
 
@@ -1375,7 +1376,7 @@ def generate_llm_summary(
             temperature=0.1,
         )
     except Exception as exc:
-        logger.warning("Inference failed for cluster summary: %s", exc)
+        logger.warning("Inference failed for cluster summary: %s", error_reason(exc, ": "))
         return None
 
     summary = response.strip()

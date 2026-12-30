@@ -35,7 +35,7 @@ import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
-from synapt._models._utils import ShownError, ShownRuntimeError
+from synapt._models._utils import ShownError, ShownRuntimeError, error_reason, error_trace
 
 logger = logging.getLogger(__name__)
 
@@ -253,7 +253,7 @@ def _sync_flat_layout_for_legacy_readers(index_dir: Path, gen_path: Path, only: 
         _remove_flat_layout(index_dir)
         logger.warning(
             "Failed to sync flat-layout shard mirror for legacy readers at %s; flat shards removed: %s",
-            index_dir, exc,
+            index_dir, error_reason(exc, ": "),
         )
 
 
@@ -461,9 +461,9 @@ def _rebuild_and_publish(index_dir: Path, chunks: list, max_retries: int, part: 
                     carried.update(vectors_by_chunk_id(old))
                 finally:
                     old.close()
-            except sqlite3.Error:
+            except sqlite3.Error as exc:
                 lost += 1
-                logger.warning("Could not read the vectors in %s; they will be rebuilt", old_path, exc_info=True)
+                logger.warning("Could not read the vectors in %s; they will be rebuilt: %s", old_path, error_trace(exc))
 
         sorted_chunks = sorted(chunks, key=lambda c: c.timestamp or "")
         shard_idx = 1
@@ -483,8 +483,8 @@ def _rebuild_and_publish(index_dir: Path, chunks: list, max_retries: int, part: 
             # file itself, so nothing is left to go stale.
             try:
                 shard_db._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except Exception:
-                logger.warning("wal_checkpoint failed for %s", shard_path, exc_info=True)
+            except Exception as exc:
+                logger.warning("wal_checkpoint failed for %s: %s", shard_path, error_trace(exc))
             shard_db.close()
             shard_idx += 1
 

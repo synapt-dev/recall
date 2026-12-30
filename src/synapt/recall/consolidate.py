@@ -71,7 +71,7 @@ def _env_flag(name: str) -> bool:
     return value not in {"", "0", "false", "no", "off"}
 
 from synapt._models.base import Message
-from synapt._models._utils import MODEL_BACKEND_HINT, error_kind_line
+from synapt._models._utils import MODEL_BACKEND_HINT, error_kind_line, error_reason
 from synapt.recall._mlx import (  # noqa: F401
     MLX_AVAILABLE as _MLX_AVAILABLE,
     INSTALL_MSG as _INSTALL_MSG,
@@ -3098,7 +3098,7 @@ def _run_extract_path(
                 _extract_cluster_units(cluster, cluster_id, infer)
             )
     except Exception as exc:
-        logger.warning("extract-path failed for cluster %s: %s", cluster_id, exc)
+        logger.warning("extract-path failed for cluster %s: %s", cluster_id, error_reason(exc, ": "))
         return None
     ok = [e for e in envelopes if e.status == "ok"]
     failed = [e for e in envelopes if e.status != "ok"]
@@ -3499,7 +3499,7 @@ def _decide_actions(
     try:
         response = infer(request)
     except Exception as exc:
-        logger.warning("action-decision inference failed for cluster %s: %s", cluster_id, exc)
+        logger.warning("action-decision inference failed for cluster %s: %s", cluster_id, error_reason(exc, ": "))
         response = None
 
     by_index = _parse_action_decision_response(response) if response else None
@@ -4883,7 +4883,7 @@ def extract_collections(
             max_tokens=MIN_RESPONSE_TOKENS,
         )
     except Exception as exc:
-        logger.warning("Collection extraction inference failed: %s", exc)
+        logger.warning("Collection extraction inference failed: %s", error_reason(exc, ": "))
         return 0
 
     parsed = _parse_llm_response(response)
@@ -4962,7 +4962,7 @@ def _get_failed_groups(project_dir: Path) -> list[list]:
         finally:
             db.close()
     except Exception as exc:
-        logger.warning("Could not read the groups kept for another try: %s", exc)
+        logger.warning("Could not read the groups kept for another try: %s", error_reason(exc, ": "))
         return []
 
 
@@ -5217,7 +5217,7 @@ def _save_failed_groups(project_dir: Path, groups: list[tuple[int, list[JournalE
         finally:
             db.close()
     except Exception as exc:
-        logger.warning("Could not save the groups kept for another try: %s", exc)
+        logger.warning("Could not save the groups kept for another try: %s", error_reason(exc, ": "))
 
 
 def _set_last_consolidation_ts(
@@ -5277,7 +5277,7 @@ def _sync_knowledge_to_db(project_dir: Path | None, kn_path: Path) -> None:
             db.save_knowledge_nodes([n.to_dict() for n in nodes])
             db.close()
     except Exception as exc:
-        logger.warning("Failed to sync knowledge to DB: %s", exc)
+        logger.warning("Failed to sync knowledge to DB: %s", error_reason(exc, ": "))
 
 
 def _open_chunk_store(index_dir: Path):  # noqa: ANN202
