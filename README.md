@@ -632,17 +632,23 @@ and copies of transcripts for good, so keep a copy first if you may want them ba
    find ~ -type d \( -name .synapt -o -name .synapse-recall \) -prune 2>/dev/null
    ```
 
-5. **Delete it.** In each project from that list, delete the folder, and the `.synapt/` line in `.gitignore`:
+5. **Delete it**, one project at a time, and leave `~/.synapt` for the end. Put a path from that list in place of
+   `/path/to/project/.synapt`, and take the `.synapt/` line out of the project's `.gitignore`:
 
    ```bash
-   rm -rf .synapt
+   rm -rf "/path/to/project/.synapt"
    ```
 
    `~/.synapt` holds your settings, team messages and the data of the framework integrations. Other synapt tools can
-   keep files there too, so look before you delete it:
+   keep files there too, so look first:
 
    ```bash
-   ls ~/.synapt
+   ls -A ~/.synapt
+   ```
+
+   Do you know everything in that list, and can all of it go? Then:
+
+   ```bash
    rm -rf ~/.synapt
    ```
 

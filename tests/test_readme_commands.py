@@ -159,6 +159,21 @@ def test_the_readme_step_takes_out_our_hooks_and_keeps_the_rest(tmp_path, monkey
     assert json.loads(path.read_text(encoding="utf-8")) == before
 
 
+def deletes_beside_another_command(text: str) -> list[str]:
+    """The shell fences that hold an rm -r and one more line: a copy button takes them all, so nobody looks first."""
+    fences = re.findall(r"^ *```(?:bash|sh|shell|console|zsh)\n(.*?)^ *```", text, re.S | re.M)
+    return [f for f in fences if re.search(r"\brm\s+-\w*r", f) and len(re.split(r"\n|;|&&|\|", f.strip())) > 1]
+
+
+def test_no_page_deletes_a_folder_in_the_same_box_as_another_command():
+    assert deletes_beside_another_command("```bash\nls ~/.x\nrm -rf ~/.x\n```\n")
+    assert deletes_beside_another_command("- a\n\n   ```bash\n   cd x && rm -rf .x\n   ```\n")
+    assert not deletes_beside_another_command("```bash\nls ~/.x\n```\nThen:\n```bash\nrm -rf ~/.x\n```\n")
+    readme = README.read_text(encoding="utf-8")
+    assert readme.count("   rm -rf ") == 2
+    assert deletes_beside_another_command(readme) == []
+
+
 def test_the_readme_and_the_docs_pages_give_the_paste_checks_lines_to_read():
     assert len(pasted_lines(README.read_text(encoding="utf-8"))) >= 20
     for name in ("guide.html", "reference.html"):
