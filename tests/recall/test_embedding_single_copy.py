@@ -5,6 +5,7 @@ that the dict is not built when the matrix loads, that semantic search still run
 its results match the dict path (no numpy), which stays for that case.
 """
 
+import sqlite3
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -184,7 +185,7 @@ def test_any_other_numpy_load_failure_falls_back_and_says_so(index_parts, caplog
 
     db, chunks = index_parts
     index = _index(db, chunks)
-    with patch.object(db, "get_all_embeddings_numpy", side_effect=RuntimeError("disk said no")):
+    with patch.object(db, "get_all_embeddings_numpy", side_effect=sqlite3.OperationalError("disk said no")):
         with caplog.at_level(logging.WARNING, logger="synapt.recall"):
             index._ensure_embeddings_loaded()
     assert index._emb_matrix is None and len(index._all_embeddings) == N

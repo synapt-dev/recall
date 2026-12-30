@@ -71,7 +71,7 @@ def _env_flag(name: str) -> bool:
     return value not in {"", "0", "false", "no", "off"}
 
 from synapt._models.base import Message
-from synapt._models._utils import MODEL_BACKEND_HINT, error_kind_line
+from synapt._models._utils import MODEL_BACKEND_HINT, error_kind_line, error_reason, error_trace
 from synapt.recall._mlx import (  # noqa: F401
     MLX_AVAILABLE as _MLX_AVAILABLE,
     INSTALL_MSG as _INSTALL_MSG,
@@ -1627,8 +1627,8 @@ def _inline_embedding_dedup(
 
         if best_sim >= threshold:
             return (best_match, best_sim)
-    except Exception:
-        logger.debug("Inline embedding dedup failed", exc_info=True)
+    except Exception as exc:
+        logger.debug("Inline embedding dedup failed: %s", error_trace(exc))
 
     return (None, 0.0)
 
@@ -2840,8 +2840,8 @@ def _emit_usage_safely(event) -> None:
     """
     try:
         emit_usage_event(event)
-    except Exception:  # pragma: no cover - defence in depth
-        logger.debug("usage tap failed to emit", exc_info=True)
+    except Exception as exc:  # pragma: no cover - defence in depth
+        logger.debug("usage tap failed to emit: %s", error_trace(exc))
 
 
 def _make_recall_infer(client, model: str):
@@ -3098,7 +3098,7 @@ def _run_extract_path(
                 _extract_cluster_units(cluster, cluster_id, infer)
             )
     except Exception as exc:
-        logger.warning("extract-path failed for cluster %s: %s", cluster_id, exc)
+        logger.warning("extract-path failed for cluster %s: %s", cluster_id, error_reason(exc, ": "))
         return None
     ok = [e for e in envelopes if e.status == "ok"]
     failed = [e for e in envelopes if e.status != "ok"]
@@ -3499,7 +3499,7 @@ def _decide_actions(
     try:
         response = infer(request)
     except Exception as exc:
-        logger.warning("action-decision inference failed for cluster %s: %s", cluster_id, exc)
+        logger.warning("action-decision inference failed for cluster %s: %s", cluster_id, error_reason(exc, ": "))
         response = None
 
     by_index = _parse_action_decision_response(response) if response else None
@@ -4462,8 +4462,8 @@ def consolidate(
                     )
                     logger.info("Auto-detected content profile: %s", content_profile.content_type)
                 _db.close()
-        except Exception:
-            logger.debug("Content profile auto-detection failed", exc_info=True)
+        except Exception as exc:
+            logger.debug("Content profile auto-detection failed: %s", error_trace(exc))
 
     # Read and dedup journal entries. The mark gets the time before the read: an entry written
     # while the models work is newer than it.
@@ -4883,7 +4883,7 @@ def extract_collections(
             max_tokens=MIN_RESPONSE_TOKENS,
         )
     except Exception as exc:
-        logger.warning("Collection extraction inference failed: %s", exc)
+        logger.warning("Collection extraction inference failed: %s", error_reason(exc, ": "))
         return 0
 
     parsed = _parse_llm_response(response)
@@ -4962,7 +4962,7 @@ def _get_failed_groups(project_dir: Path) -> list[list]:
         finally:
             db.close()
     except Exception as exc:
-        logger.warning("Could not read the groups kept for another try: %s", exc)
+        logger.warning("Could not read the groups kept for another try: %s", error_reason(exc, ": "))
         return []
 
 
@@ -5217,7 +5217,7 @@ def _save_failed_groups(project_dir: Path, groups: list[tuple[int, list[JournalE
         finally:
             db.close()
     except Exception as exc:
-        logger.warning("Could not save the groups kept for another try: %s", exc)
+        logger.warning("Could not save the groups kept for another try: %s", error_reason(exc, ": "))
 
 
 def _set_last_consolidation_ts(
@@ -5277,7 +5277,7 @@ def _sync_knowledge_to_db(project_dir: Path | None, kn_path: Path) -> None:
             db.save_knowledge_nodes([n.to_dict() for n in nodes])
             db.close()
     except Exception as exc:
-        logger.warning("Failed to sync knowledge to DB: %s", exc)
+        logger.warning("Failed to sync knowledge to DB: %s", error_reason(exc, ": "))
 
 
 def _open_chunk_store(index_dir: Path):  # noqa: ANN202

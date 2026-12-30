@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import traceback
 
 # What a person can do about a failed model call or store read, since the line names only the error's kind. Our own
 # words: no address, no host, nothing taken from the error.
@@ -105,6 +106,16 @@ def error_reason(exc: BaseException, sep: str = ":") -> str:
     if isinstance(exc, ShownError) or str(exc) in REFRESH_STOP_WORDS:
         return f"{kind}{sep}{exc}"
     return kind
+
+
+def error_trace(exc: BaseException) -> str:
+    """error_reason, then where it happened: the calls and their source lines, for a log line that had a traceback.
+
+    A traceback ends in the error's own text, and in that of every error it was raised from or during, so only the
+    frames of ``exc`` itself are given.
+    """
+    frames = "".join(traceback.format_tb(exc.__traceback__)).rstrip()
+    return error_reason(exc, ": ") + (f"\nTraceback (most recent call last):\n{frames}" if frames else "")
 
 
 def read_adapter_config(model: str) -> dict | None:

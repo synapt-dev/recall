@@ -35,7 +35,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from synapt._models._utils import MODEL_FETCH_HINT, ShownValueError, error_kind_line, sqlite_error_text
+from synapt._models._utils import (
+    MODEL_FETCH_HINT, ShownValueError, error_kind_line, error_reason, error_trace, sqlite_error_text,
+)
 from synapt.no_capture import NO_AUTO_CAPTURE, CaptureStop, _git_top_holding, _no_capture_in
 from synapt.no_capture import capture_stop as _capture_stop
 from synapt.recall._transcript_line import read_entry
@@ -200,8 +202,8 @@ def closest_save_neighbor_note(db, node, embedding) -> str:
             f"recall_contradict(action='flag', old_node_id='{best['id']}', claim='<what conflicts>'). "
             f"It says: {_quoted_line(best.get('content', ''))}"
         )
-    except Exception:  # noqa: BLE001 - best-effort: the save has already committed
-        logging.getLogger("synapt.recall").debug("closest-node check failed", exc_info=True)
+    except Exception as exc:  # noqa: BLE001 - best-effort: the save has already committed
+        logging.getLogger("synapt.recall").debug("closest-node check failed: %s", error_trace(exc))
         return ""
 
 # Category-intent alignment map: which knowledge node categories are most
@@ -1219,8 +1221,8 @@ def parse_transcript(
                 if tc:
                     try:
                         tc = scrub_text(tc)
-                    except Exception:
-                        logger.debug("scrub_text failed on tool content, using raw", exc_info=True)
+                    except Exception as exc:
+                        logger.debug("scrub_text failed on tool content, using raw: %s", error_trace(exc))
                 if len(tc) > 3000:
                     tc = tc[:3000] + "..."
 
@@ -1271,8 +1273,8 @@ def parse_transcript(
             if tool_content:
                 try:
                     tool_content = scrub_text(tool_content)
-                except Exception:
-                    logger.debug("scrub_text failed on tool content, using raw", exc_info=True)
+                except Exception as exc:
+                    logger.debug("scrub_text failed on tool content, using raw: %s", error_trace(exc))
             if len(tool_content) > 3000:
                 tool_content = tool_content[:3000] + "..."
             chunk = TranscriptChunk(
@@ -1356,8 +1358,8 @@ def parse_transcript(
                 raw_user = _extract_user_text(entry)
                 try:
                     current_user_text = scrub_text(raw_user)
-                except Exception:
-                    logger.debug("scrub_text failed on user text, using raw", exc_info=True)
+                except Exception as exc:
+                    logger.debug("scrub_text failed on user text, using raw: %s", error_trace(exc))
                     current_user_text = raw_user
                 current_assistant_texts = []
                 current_tools = []
@@ -1415,8 +1417,8 @@ def parse_transcript(
                 if text:
                     try:
                         text = scrub_text(text)
-                    except Exception:
-                        logger.debug("scrub_text failed on assistant text, using raw", exc_info=True)
+                    except Exception as exc:
+                        logger.debug("scrub_text failed on assistant text, using raw: %s", error_trace(exc))
                     # Start a new segment when assistant text follows a tool
                     # result — the assistant has processed output and is likely
                     # shifting to a new action or topic.
@@ -1939,9 +1941,9 @@ class TranscriptIndex:
                             lost.set()
                             return
                     except Exception as e:  # a busy store: try again at the next interval
-                        logger.debug("Claim refresh failed, will retry: %s", e)
+                        logger.debug("Claim refresh failed, will retry: %s", error_reason(e, ": "))
             except Exception as e:
-                logger.warning("Claim keeper could not start: %s", e)
+                logger.warning("Claim keeper could not start: %s", error_reason(e, ": "))
             finally:
                 if beat_db is not None and beat_db is not self._db:
                     with contextlib.suppress(Exception):
@@ -2366,7 +2368,8 @@ class TranscriptIndex:
             self._emb_rowids = []
         except Exception as exc:
             # Any other failure still falls back, but says so: the dict costs about nine times the matrix's memory.
-            logger.warning("numpy embedding load failed (%r); loading embeddings as Python lists instead", exc)
+            logger.warning("numpy embedding load failed (%s); loading embeddings as Python lists instead",
+                           error_reason(exc, ": "))
             self._all_embeddings = self._db.get_all_embeddings()
             self._emb_matrix = None
             self._emb_rowids = []
@@ -2397,7 +2400,7 @@ class TranscriptIndex:
             from synapt.recall.reranker import rerank
             return rerank(query, candidates, self.chunks)
         except Exception as e:
-            logger.warning("Reranking failed, using original order: %s", e)
+            logger.warning("Reranking failed, using original order: %s", error_reason(e, ": "))
             return candidates
 
     # ------------------------------------------------------------------
@@ -2713,7 +2716,7 @@ class TranscriptIndex:
                 with open(cache_path, "w", encoding="utf-8") as f:
                     json.dump({"hash": content_hash, "embeddings": all_embs}, f)
         except Exception as e:
-            logger.warning("Embedding build failed: %s", e)
+            logger.warning("Embedding build failed: %s", error_reason(e, ": "))
             self._embeddings = None
 
     def _load_or_build_embeddings_db(self):
@@ -3237,8 +3240,8 @@ class TranscriptIndex:
                         "Auto-extracted date range: after=%s, before=%s",
                         after, before,
                     )
-        except Exception:
-            logger.debug("Intent classification failed, using defaults", exc_info=True)
+        except Exception as exc:
+            logger.debug("Intent classification failed, using defaults: %s", error_trace(exc))
 
         # Apply content-profile adjustments (after intent, before caller overrides)
         if hasattr(self, "_adaptive"):
@@ -3488,10 +3491,10 @@ class TranscriptIndex:
                             if rowid not in seen_rowids:
                                 fts_results.append((rowid, score * t2_discount))
                                 seen_rowids.add(rowid)
-                    except Exception:
+                    except Exception as exc:
                         logger.debug(
-                            "Entity-anchored FTS query failed: %s",
-                            anchored_q, exc_info=True,
+                            "Entity-anchored FTS query failed: %s: %s",
+                            anchored_q, error_trace(exc),
                         )
 
             # Tier 2.5: Per-entity search for multi-entity queries.
@@ -3513,10 +3516,10 @@ class TranscriptIndex:
                                 if rowid not in seen_rowids:
                                     fts_results.append((rowid, score * t25_discount))
                                     seen_rowids.add(rowid)
-                        except Exception:
+                        except Exception as exc:
                             logger.debug(
-                                "Per-entity FTS query failed: %s",
-                                per_ent_q, exc_info=True,
+                                "Per-entity FTS query failed: %s: %s",
+                                per_ent_q, error_trace(exc),
                             )
 
             # Tier 3: Entity-only search (broadest)
@@ -3593,7 +3596,7 @@ class TranscriptIndex:
                 )
                 candidates = merged
             except Exception as e:
-                logger.warning("Hybrid search failed, using BM25 only: %s", e)
+                logger.warning("Hybrid search failed, using BM25 only: %s", error_reason(e, ": "))
                 candidates.sort(key=lambda x: x[1], reverse=True)
         else:
             logger.debug("Semantic search unavailable — using keyword matching only")
@@ -3918,7 +3921,7 @@ class TranscriptIndex:
                 )
                 top = [(i, s) for i, s in merged[:max_chunks * 2] if s > 0]
             except Exception as e:
-                logger.warning("Hybrid search failed, using BM25 only: %s", e)
+                logger.warning("Hybrid search failed, using BM25 only: %s", error_reason(e, ": "))
                 ranked = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)
                 top = [(i, s) for i, s in ranked[:max_chunks * 2] if s > 0]
         else:
@@ -4091,7 +4094,7 @@ class TranscriptIndex:
                 )
                 hits = merged
             except Exception as e:
-                logger.warning("Progressive hybrid failed: %s", e)
+                logger.warning("Progressive hybrid failed: %s", error_reason(e, ": "))
                 hits.sort(key=lambda x: x[1], reverse=True)
         else:
             hits.sort(key=lambda x: x[1], reverse=True)
@@ -8077,7 +8080,7 @@ def build_index(
             parsed_files.append(filepath)
             print(f"  {filepath.name}: {len(chunks)} turns")
         except Exception as e:
-            print(f"  {filepath.name}: ERROR - {e}")
+            print(f"  {filepath.name}: ERROR - {sqlite_error_text(e)}")
             failed_files.append({"name": filepath.name, "dir": filepath.parent.name})
 
     if skipped:
@@ -8122,7 +8125,7 @@ def build_index(
                                                       max_line_bytes=line_ceiling)
                         all_chunks.extend(chunks)
                     except Exception as e:
-                        print(f"  {filepath.name}: ERROR - {e}")
+                        print(f"  {filepath.name}: ERROR - {sqlite_error_text(e)}")
                         failed_files.append({"name": filepath.name, "dir": filepath.parent.name})
                 print(f"[synapt] Re-parsed: {len(all_chunks)} chunks (sub-chunking disabled)")
 

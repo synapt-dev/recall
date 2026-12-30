@@ -33,6 +33,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
+from synapt._models._utils import error_reason
 from synapt.recall.core import (
     project_data_dir,
     _worktree_name,
@@ -2498,7 +2499,7 @@ def channel_join(
     except Exception as exc:
         import logging
         logging.getLogger("synapt.recall.channel").debug(
-            "Failed to check recent mentions on join: %s", exc,
+            "Failed to check recent mentions on join: %s", error_reason(exc, ": "),
         )
 
     return result

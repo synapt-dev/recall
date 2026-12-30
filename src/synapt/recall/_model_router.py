@@ -20,6 +20,8 @@ import logging
 from enum import Enum
 from typing import Callable
 
+from synapt._models._utils import error_trace
+
 logger = logging.getLogger(__name__)
 
 # --- Backend registry ---
@@ -61,9 +63,9 @@ def _load_extra_backends() -> None:
             module = ep.load()
             module.register(register_backend)
             logger.debug("Loaded backend entry point: %s", ep.name)
-        except Exception:
+        except Exception as exc:
             logger.debug(
-                "Backend entry point %r failed to load", ep.name, exc_info=True
+                "Backend entry point %r failed to load: %s", ep.name, error_trace(exc)
             )
 
 # Default models per architecture

@@ -21,6 +21,8 @@ import logging
 import os
 from typing import TYPE_CHECKING
 
+from synapt._models._utils import error_reason
+
 if TYPE_CHECKING:
     from synapt.recall.core import TranscriptChunk
 
@@ -103,7 +105,7 @@ def rerank(
     try:
         scores = model.predict(pairs)
     except Exception as e:
-        logger.warning("Cross-encoder reranking failed: %s", e)
+        logger.warning("Cross-encoder reranking failed: %s", error_reason(e, ": "))
         return candidates
 
     # Build reranked list sorted by cross-encoder score

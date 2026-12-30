@@ -614,8 +614,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(stop.line(), file=sys.stderr)
                 return 0
         write_checkpoint(payload)
-    except Exception as exc:
+    except (OSError, ValueError) as exc:  # a path and the system's reason, or a limit this module names itself
         print(f"synapt recall checkpoint: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"synapt recall checkpoint: {type(exc).__name__}", file=sys.stderr)
         return 1
     return 0
 

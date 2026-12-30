@@ -48,6 +48,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
+from synapt._models._utils import error_reason, error_trace
+
 logger = logging.getLogger(__name__)
 
 UsageSink = Callable[["UsageEvent"], None]
@@ -167,12 +169,12 @@ def emit_usage_event(event: UsageEvent) -> None:
     for sink in sinks:
         try:
             sink(event)
-        except Exception:
-            logger.debug("usage sink raised; event dropped for it", exc_info=True)
+        except Exception as exc:
+            logger.debug("usage sink raised; event dropped for it: %s", error_trace(exc))
 
     if debug_path is not None:
         try:
             with open(debug_path, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(asdict(event)) + "\n")
         except Exception as exc:
-            logger.debug("usage debug sink write failed: %s", exc)
+            logger.debug("usage debug sink write failed: %s", error_reason(exc, ": "))
