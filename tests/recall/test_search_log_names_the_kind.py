@@ -189,12 +189,17 @@ def _quotes(source: str) -> list[int]:
     return sorted(found)
 
 
-def test_no_line_of_recall_logs_or_prints_the_text_of_any_error():
-    package = Path(core.__file__).parent
+# A plugin that does not load says why, with its traceback: its author needs the words, and loading one reads no store.
+SAYS_THE_TEXT = {"plugins.py": 3}
+
+
+def test_no_line_of_the_package_logs_or_prints_the_text_of_any_error():
+    package = Path(core.__file__).parent.parent
     files = sorted(package.rglob("*.py"))
-    assert len(files) > 50  # control: the package was found
-    said = {str(f.relative_to(package)): lines for f in files if (lines := _quotes(f.read_text(encoding="utf-8")))}
-    assert said == {}, "log or print it through error_reason, error_trace or sqlite_error_text"
+    names = {f.relative_to(package).as_posix() for f in files}
+    assert {"recall/core.py", "integrations/anthropic.py", "plugins.py"} <= names  # control: the whole package was found
+    said = {f.relative_to(package).as_posix(): lines for f in files if (lines := _quotes(f.read_text(encoding="utf-8")))}
+    assert {name: len(lines) for name, lines in said.items()} == SAYS_THE_TEXT, f"{said}: log or print it through error_reason, error_trace or sqlite_error_text"
 
 
 @pytest.mark.parametrize("line, seen", [

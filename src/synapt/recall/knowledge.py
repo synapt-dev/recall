@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from synapt._models._utils import error_reason, error_trace
+from synapt._models._utils import ShownValueError, error_reason, error_trace
 from synapt.recall.core import project_data_dir
 from synapt.recall._llm_util import truncate_at_word as _tw
 
@@ -63,7 +63,7 @@ KNOWLEDGE_CONTENT_MAX_CHARS = 4000
 def check_content_length(content: str) -> None:
     """Raise ValueError when content is over the stored-node limit."""
     if len(content) > KNOWLEDGE_CONTENT_MAX_CHARS:
-        raise ValueError(
+        raise ShownValueError(
             f"knowledge content is {len(content)} chars; the limit is "
             f"{KNOWLEDGE_CONTENT_MAX_CHARS}. Nothing was saved. Split the fact "
             "into smaller nodes."
