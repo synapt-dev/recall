@@ -31,6 +31,7 @@ import re
 from pathlib import Path
 from typing import Callable
 
+from synapt._models._utils import error_trace
 from synapt.recall.code_index import find_symbols
 from synapt.recall import server as recall_server
 
@@ -119,9 +120,9 @@ def _load_annotator() -> Callable[[str, str, int, int], list[dict]] | None:
             _annotator = ep.load()
             logger.debug("Loaded annotator entry point: %s", ep.name)
             break
-        except Exception:
+        except Exception as exc:
             logger.debug(
-                "Annotator entry point %r failed to load", ep.name, exc_info=True
+                "Annotator entry point %r failed to load: %s", ep.name, error_trace(exc)
             )
     return _annotator
 

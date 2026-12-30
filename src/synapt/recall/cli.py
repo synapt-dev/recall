@@ -1640,7 +1640,7 @@ def _archive_and_build_locked(
                 all_chunks.extend(channel_chunks)
                 print(f"  Channels: {len(channel_chunks)} chunks from {len(list(ch_dir.glob('*.jsonl')))} channel(s)")
     except Exception as exc:
-        logger.debug("Channel indexing failed: %s", exc)
+        logger.debug("Channel indexing failed: %s", error_reason(exc, ": "))
 
     # Tier 1: Synthesize auto-journal stubs for sessions without entries
     from synapt.recall.journal import _journal_path, synthesize_journal_stubs
@@ -2033,7 +2033,7 @@ def _archive_and_build_locked(
         if parts:
             print(f"  Memory maintenance: {', '.join(parts)}")
     except Exception as exc:
-        logger.debug("Memory maintenance failed: %s", exc)
+        logger.debug("Memory maintenance failed: %s", error_reason(exc, ": "))
 
     # Compact + dedup knowledge nodes
     try:
@@ -2081,7 +2081,7 @@ def _archive_and_build_locked(
             print(f"  Knowledge: {len(hidden)} fact(s) hidden by an older merge although "
                   f"the words differ; see 'synapt recall hidden'")
     except Exception as exc:
-        logger.debug("Knowledge dedup failed: %s", exc)
+        logger.debug("Knowledge dedup failed: %s", error_reason(exc, ": "))
     _index_saved_facts(db, project_dir)
 
     # Build cross-session links (pre-computed nearest neighbors across sessions)
@@ -2091,7 +2091,7 @@ def _archive_and_build_locked(
             if n_links:
                 print(f"  Cross-session links: {n_links} links across {len(set(c.session_id for c in deduped))} sessions")
         except Exception as exc:
-            logger.debug("Cross-session linking failed: %s", exc)
+            logger.debug("Cross-session linking failed: %s", error_reason(exc, ": "))
 
     # Persist the signature so the NEXT run can tell "nothing changed" from "no
     # idea". Written last and alone: the file list was saved right after the
@@ -3382,7 +3382,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
         cfg = _load_config_safe()
         print_model_status(resolve_model_states(), backend=cfg.backend)
     except Exception as e:
-        logger.debug("Failed to resolve model status: %s", e)
+        logger.debug("Failed to resolve model status: %s", error_reason(e, ": "))
 
 
 def cmd_sessions(args: argparse.Namespace) -> None:

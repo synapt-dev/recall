@@ -756,8 +756,8 @@ def _record_slow_lookup(took: float, budget: float, outcome: str, key: object) -
         logs.mkdir(parents=True, exist_ok=True)
         with open(logs / SLOW_LOOKUP_LOG, "a", encoding="utf-8") as handle:
             handle.write(f"{stamp} took={took:.1f}s budget={budget:g}s outcome={outcome} q={qhash}\n")
-    except Exception:  # pragma: no cover - the record never disturbs a lookup
-        logging.getLogger("synapt.recall").debug("slow-lookup record failed", exc_info=True)
+    except Exception as exc:  # pragma: no cover - the record never disturbs a lookup
+        logging.getLogger("synapt.recall").debug("slow-lookup record failed: %s", error_trace(exc))
 
 
 def _quick_late_keep_seconds() -> float:
@@ -1281,8 +1281,8 @@ def _memory_op_tap(op: str):
                             duration_ms=int((time.monotonic() - started) * 1000),
                         )
                     )
-                except Exception:  # pragma: no cover - defence in depth
-                    _usage_logger.debug("usage tap failed to emit", exc_info=True)
+                except Exception as exc:  # pragma: no cover - defence in depth
+                    _usage_logger.debug("usage tap failed to emit: %s", error_trace(exc))
 
         return wrapper
 

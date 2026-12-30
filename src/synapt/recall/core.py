@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Optional
 
 from synapt._models._utils import (
-    MODEL_FETCH_HINT, ShownValueError, error_kind_line, error_reason, sqlite_error_text,
+    MODEL_FETCH_HINT, ShownValueError, error_kind_line, error_reason, error_trace, sqlite_error_text,
 )
 from synapt.no_capture import NO_AUTO_CAPTURE, CaptureStop, _git_top_holding, _no_capture_in
 from synapt.no_capture import capture_stop as _capture_stop
@@ -202,8 +202,8 @@ def closest_save_neighbor_note(db, node, embedding) -> str:
             f"recall_contradict(action='flag', old_node_id='{best['id']}', claim='<what conflicts>'). "
             f"It says: {_quoted_line(best.get('content', ''))}"
         )
-    except Exception:  # noqa: BLE001 - best-effort: the save has already committed
-        logging.getLogger("synapt.recall").debug("closest-node check failed", exc_info=True)
+    except Exception as exc:  # noqa: BLE001 - best-effort: the save has already committed
+        logging.getLogger("synapt.recall").debug("closest-node check failed: %s", error_trace(exc))
         return ""
 
 # Category-intent alignment map: which knowledge node categories are most
@@ -1221,8 +1221,8 @@ def parse_transcript(
                 if tc:
                     try:
                         tc = scrub_text(tc)
-                    except Exception:
-                        logger.debug("scrub_text failed on tool content, using raw", exc_info=True)
+                    except Exception as exc:
+                        logger.debug("scrub_text failed on tool content, using raw: %s", error_trace(exc))
                 if len(tc) > 3000:
                     tc = tc[:3000] + "..."
 
@@ -1273,8 +1273,8 @@ def parse_transcript(
             if tool_content:
                 try:
                     tool_content = scrub_text(tool_content)
-                except Exception:
-                    logger.debug("scrub_text failed on tool content, using raw", exc_info=True)
+                except Exception as exc:
+                    logger.debug("scrub_text failed on tool content, using raw: %s", error_trace(exc))
             if len(tool_content) > 3000:
                 tool_content = tool_content[:3000] + "..."
             chunk = TranscriptChunk(
@@ -1358,8 +1358,8 @@ def parse_transcript(
                 raw_user = _extract_user_text(entry)
                 try:
                     current_user_text = scrub_text(raw_user)
-                except Exception:
-                    logger.debug("scrub_text failed on user text, using raw", exc_info=True)
+                except Exception as exc:
+                    logger.debug("scrub_text failed on user text, using raw: %s", error_trace(exc))
                     current_user_text = raw_user
                 current_assistant_texts = []
                 current_tools = []
@@ -1417,8 +1417,8 @@ def parse_transcript(
                 if text:
                     try:
                         text = scrub_text(text)
-                    except Exception:
-                        logger.debug("scrub_text failed on assistant text, using raw", exc_info=True)
+                    except Exception as exc:
+                        logger.debug("scrub_text failed on assistant text, using raw: %s", error_trace(exc))
                     # Start a new segment when assistant text follows a tool
                     # result — the assistant has processed output and is likely
                     # shifting to a new action or topic.
@@ -1941,7 +1941,7 @@ class TranscriptIndex:
                             lost.set()
                             return
                     except Exception as e:  # a busy store: try again at the next interval
-                        logger.debug("Claim refresh failed, will retry: %s", e)
+                        logger.debug("Claim refresh failed, will retry: %s", error_reason(e, ": "))
             except Exception as e:
                 logger.warning("Claim keeper could not start: %s", error_reason(e, ": "))
             finally:
@@ -3240,8 +3240,8 @@ class TranscriptIndex:
                         "Auto-extracted date range: after=%s, before=%s",
                         after, before,
                     )
-        except Exception:
-            logger.debug("Intent classification failed, using defaults", exc_info=True)
+        except Exception as exc:
+            logger.debug("Intent classification failed, using defaults: %s", error_trace(exc))
 
         # Apply content-profile adjustments (after intent, before caller overrides)
         if hasattr(self, "_adaptive"):
@@ -3491,10 +3491,10 @@ class TranscriptIndex:
                             if rowid not in seen_rowids:
                                 fts_results.append((rowid, score * t2_discount))
                                 seen_rowids.add(rowid)
-                    except Exception:
+                    except Exception as exc:
                         logger.debug(
-                            "Entity-anchored FTS query failed: %s",
-                            anchored_q, exc_info=True,
+                            "Entity-anchored FTS query failed: %s: %s",
+                            anchored_q, error_trace(exc),
                         )
 
             # Tier 2.5: Per-entity search for multi-entity queries.
@@ -3516,10 +3516,10 @@ class TranscriptIndex:
                                 if rowid not in seen_rowids:
                                     fts_results.append((rowid, score * t25_discount))
                                     seen_rowids.add(rowid)
-                        except Exception:
+                        except Exception as exc:
                             logger.debug(
-                                "Per-entity FTS query failed: %s",
-                                per_ent_q, exc_info=True,
+                                "Per-entity FTS query failed: %s: %s",
+                                per_ent_q, error_trace(exc),
                             )
 
             # Tier 3: Entity-only search (broadest)

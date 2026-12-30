@@ -171,7 +171,7 @@ All notable changes to synapt are documented here.
   saved fact, and a key or an address in it, could end up there. It took a damaged row to happen, for example when
   search by meaning met one. The lines now name the kind of error, with SQLite's words up to the quoted text; an
   error from another library is named by its kind alone. Where the log had a traceback it still says where it
-  happened. **Version 0.31.2 and some before it have the old lines.** Recall writes its log to standard error and
+  happened. **Every release up to 0.31.2 has such lines.** Recall writes its log to standard error and
   keeps no file of it, so an old one is where your client or your shell kept that output: look there for "with
   text" after "Could not decode to UTF-8", and delete what should not stay. Still open: an error nobody caught,
   which Python prints itself, and a few replies that carry an error's text.

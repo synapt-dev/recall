@@ -71,7 +71,7 @@ def _env_flag(name: str) -> bool:
     return value not in {"", "0", "false", "no", "off"}
 
 from synapt._models.base import Message
-from synapt._models._utils import MODEL_BACKEND_HINT, error_kind_line, error_reason
+from synapt._models._utils import MODEL_BACKEND_HINT, error_kind_line, error_reason, error_trace
 from synapt.recall._mlx import (  # noqa: F401
     MLX_AVAILABLE as _MLX_AVAILABLE,
     INSTALL_MSG as _INSTALL_MSG,
@@ -1627,8 +1627,8 @@ def _inline_embedding_dedup(
 
         if best_sim >= threshold:
             return (best_match, best_sim)
-    except Exception:
-        logger.debug("Inline embedding dedup failed", exc_info=True)
+    except Exception as exc:
+        logger.debug("Inline embedding dedup failed: %s", error_trace(exc))
 
     return (None, 0.0)
 
@@ -2840,8 +2840,8 @@ def _emit_usage_safely(event) -> None:
     """
     try:
         emit_usage_event(event)
-    except Exception:  # pragma: no cover - defence in depth
-        logger.debug("usage tap failed to emit", exc_info=True)
+    except Exception as exc:  # pragma: no cover - defence in depth
+        logger.debug("usage tap failed to emit: %s", error_trace(exc))
 
 
 def _make_recall_infer(client, model: str):
@@ -4462,8 +4462,8 @@ def consolidate(
                     )
                     logger.info("Auto-detected content profile: %s", content_profile.content_type)
                 _db.close()
-        except Exception:
-            logger.debug("Content profile auto-detection failed", exc_info=True)
+        except Exception as exc:
+            logger.debug("Content profile auto-detection failed: %s", error_trace(exc))
 
     # Read and dedup journal entries. The mark gets the time before the read: an entry written
     # while the models work is newer than it.

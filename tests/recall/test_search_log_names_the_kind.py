@@ -4,14 +4,16 @@ SQLite's error on a stored text that is not UTF-8 quotes that text whole, a key 
 library's error can hold anything it was given.
 """
 
+import ast
 import contextlib
 import logging
 import sqlite3
+from pathlib import Path
 
 import pytest
 
 from synapt._models._utils import error_trace
-from synapt.recall import embeddings
+from synapt.recall import core, embeddings
 from synapt.recall.core import TranscriptChunk, TranscriptIndex
 from synapt.recall.storage import EMBEDDING_DIM, RecallDB
 
@@ -145,3 +147,63 @@ def test_the_place_is_kept_and_no_error_of_the_chain_is_quoted(raise_it, kind):
 
 def test_an_error_that_was_never_raised_has_no_place():
     assert error_trace(sqlite3.OperationalError("disk full")) == "OperationalError: disk full"
+
+
+SAYS_NO_TEXT = {"error_reason", "error_kind_line", "kind_and_line", "sqlite_error_text", "said_for_failure", "error_trace"}
+
+
+def _quotes(source: str) -> list[int]:
+    """The lines that log or print the text of an error caught as any error, or as one of SQLite's.
+
+    A handler for one named class of recall's own, or for OSError (a path and a reason), reads no row's text.
+    """
+    found = set()
+
+    def names_error(node, name) -> bool:
+        if isinstance(node, ast.Call) and ast.unparse(node.func) in SAYS_NO_TEXT | {"type"}:
+            return False
+        if ast.unparse(node) == f"{name}.__class__.__name__":
+            return False
+        return (isinstance(node, ast.Name) and node.id == name) or any(
+            names_error(child, name) for child in ast.iter_child_nodes(node))
+
+    def is_log(call) -> bool:
+        return isinstance(call.func, ast.Attribute) and "log" in ast.unparse(call.func.value).lower() and call.func.attr in (
+            "debug", "info", "warning", "error", "critical", "exception", "log")
+
+    tree = ast.parse(source)
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    for call in calls:  # both print the error with its text, whatever was caught
+        if is_log(call) and (call.func.attr == "exception" or any(k.arg == "exc_info" for k in call.keywords)):
+            found.add(call.lineno)
+    for handler in ast.walk(tree):
+        if not isinstance(handler, ast.ExceptHandler) or not handler.name:
+            continue
+        kinds = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+        if not any(ast.unparse(k) in ("Exception", "BaseException") or "sqlite3." in ast.unparse(k) for k in kinds):
+            continue
+        for call in ast.walk(handler):
+            if isinstance(call, ast.Call) and (is_log(call) or ast.unparse(call.func) == "print"):
+                if any(names_error(a, handler.name) for a in [*call.args, *(k.value for k in call.keywords)]):
+                    found.add(call.lineno)
+    return sorted(found)
+
+
+def test_no_line_of_recall_logs_or_prints_the_text_of_any_error():
+    package = Path(core.__file__).parent
+    files = sorted(package.rglob("*.py"))
+    assert len(files) > 50  # control: the package was found
+    said = {str(f.relative_to(package)): lines for f in files if (lines := _quotes(f.read_text(encoding="utf-8")))}
+    assert said == {}, "log or print it through error_reason, error_trace or sqlite_error_text"
+
+
+@pytest.mark.parametrize("line, seen", [
+    ("logger.debug('x: %s', exc)", True), ("logger.warning('x: %r', exc)", True), ("log.info(f'x {exc}')", True),
+    ("print(f'x: {exc}', file=sys.stderr)", True), ("print(str(exc))", True), ("logger.debug('x', exc_info=True)", True),
+    ("logger.exception('x')", True), ("print(type(exc).__name__, exc)", True),
+    ("logger.debug('x: %s', error_reason(exc, ': '))", False), ("print(type(exc).__name__)", False),
+    ("print(exc.__class__.__name__)", False), ("logger.debug('x')", False),
+])
+def test_the_reader_of_the_source_sees_each_way_to_say_it(line, seen):
+    source = f"try:\n    pass\nexcept Exception as exc:\n    {line}\n"
+    assert _quotes(source) == ([4] if seen else [])

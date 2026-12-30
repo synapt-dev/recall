@@ -981,4 +981,4 @@ def _set_last_enrichment_ts(project_dir: Path) -> None:
         db.set_metadata("last_enrichment_ts", datetime.now(timezone.utc).isoformat())
         db.close()
     except Exception as exc:
-        logger.debug("Failed to save enrichment timestamp: %s", exc)
+        logger.debug("Failed to save enrichment timestamp: %s", error_reason(exc, ": "))

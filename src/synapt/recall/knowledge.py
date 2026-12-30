@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from synapt._models._utils import error_reason, error_trace
 from synapt.recall.core import project_data_dir
 from synapt.recall._llm_util import truncate_at_word as _tw
 
@@ -482,7 +483,7 @@ def _only_in_index(path: Path, nodes: list[KnowledgeNode], index_dir: Path) -> l
             words.pop(gone, None)
         return _corrections(facts, words)
     except (sqlite3.Error, OSError, ValueError) as exc:
-        logger.debug("The index could not be asked for corrections: %s", exc)
+        logger.debug("The index could not be asked for corrections: %s", error_reason(exc, ": "))
         return []
 
 
@@ -1351,11 +1352,11 @@ def dedup_knowledge_nodes(
 
         if emb_map:
             cosine_fn = cosine_similarity
-    except Exception:
+    except Exception as exc:
         import logging as _log
         _log.getLogger(__name__).debug(
-            "Embedding pre-compute failed, falling back to Jaccard-only",
-            exc_info=True,
+            "Embedding pre-compute failed, falling back to Jaccard-only: %s",
+            error_trace(exc),
         )
 
     # Track which node IDs have been absorbed (duplicate → survivor)
