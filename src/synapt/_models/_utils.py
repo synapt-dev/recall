@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import traceback
 
 # What a person can do about a failed model call or store read, since the line names only the error's kind. Our own
 # words: no address, no host, nothing taken from the error.
@@ -12,6 +13,8 @@ MODEL_FETCH_HINT = ("The model is fetched once from the Hugging Face hub and the
                     "network, the proxy setting and the cache folder.")
 MODEL_BACKEND_HINT = ("The model backend did not answer: check that it is installed or running, the network and the "
                       "proxy setting.")
+MODEL_IN_FOLDER_HINT = ("Something with the model's name is in the folder recall works in, so recall did not load it. If it "
+                        "is your model, name it by its full path; if not, move it away.")
 STORE_HINT = "check that the folder and its files can be read."
 
 
@@ -107,8 +110,45 @@ def error_reason(exc: BaseException, sep: str = ":") -> str:
     return kind
 
 
+def error_trace(exc: BaseException) -> str:
+    """error_reason, then where it happened: the calls and their source lines, for a log line that had a traceback.
+
+    A traceback ends in the error's own text, and in that of every error it was raised from or during, so only the
+    frames of ``exc`` itself are given.
+    """
+    frames = "".join(traceback.format_tb(exc.__traceback__)).rstrip()
+    return error_reason(exc, ": ") + (f"\nTraceback (most recent call last):\n{frames}" if frames else "")
+
+
+class ModelNameInFolder(KindOnlyError):
+    """A model was asked for by name, and the folder recall works in holds something of that name."""
+
+
+def _in_folder_line(name: str) -> str:
+    """The name, quoted so that it stays on one line (an adapter's settings can hold any text), and the hint."""
+    return f"{name[:200]!r}: {MODEL_IN_FOLDER_HINT}"
+
+
+def model_to_load(name: str, *also: str) -> str:
+    """What to hand a library for the model ``name``. Every loader asks this first, for each name it hands on.
+
+    The libraries take a name for a path when something of that name is in the current folder, before they look on
+    the hub or in the cache. That folder is a project, and a project can be a stranger's: its folder would be loaded
+    as the model, and some libraries run code a model brings. So only a full path, or one that begins with ``~``, is
+    a person's own folder. Any other name is refused while something of that name is there; ``also`` holds names the
+    library makes out of ``name``. The process is not moved to another folder: relative paths elsewhere would change.
+    """
+    path = os.path.expanduser(name)
+    if os.path.isabs(path):
+        return path
+    for asked in (name, *also):
+        if os.path.lexists(asked):
+            raise ModelNameInFolder(_in_folder_line(asked))
+    return name
+
+
 def read_adapter_config(model: str) -> dict | None:
-    """Read adapter_config.json from a local path or HuggingFace repo.
+    """Read adapter_config.json from a local path or HuggingFace repo. ``model`` comes from ``model_to_load``.
 
     Returns the parsed config dict, or None if not a PEFT adapter.
     """

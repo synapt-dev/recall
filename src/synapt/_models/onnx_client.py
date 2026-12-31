@@ -17,7 +17,7 @@ import logging
 import os
 
 from .base import Message, ModelClient
-from ._utils import fix_bare_json, get_onnx_cache_dir
+from ._utils import ModelNameInFolder, fix_bare_json, get_onnx_cache_dir, model_to_load
 
 logger = logging.getLogger(__name__)
 
@@ -36,13 +36,16 @@ def _find_onnx_model(model_name: str) -> str | None:
     1. Local directory if model_name is a path with ONNX files
     2. Standard cache location ~/.synapt/models/onnx/<model>/
     """
+    onnx_name = get_onnx_cache_dir(model_name)
+    model_name = model_to_load(model_name)
+
     # Direct local path
     if os.path.isdir(model_name):
         if any(f.endswith(".onnx") for f in os.listdir(model_name)):
             return model_name
 
     # Check synapt cache
-    cached = get_onnx_cache_dir(model_name)
+    cached = onnx_name
     if os.path.isdir(cached) and any(f.endswith(".onnx") for f in os.listdir(cached)):
         return cached
 
@@ -71,7 +74,11 @@ class OnnxClient(ModelClient):
     @staticmethod
     def is_available(model_name: str) -> bool:
         """Check if a converted ONNX model exists for the given name."""
-        return _find_onnx_model(model_name) is not None
+        try:
+            return _find_onnx_model(model_name) is not None
+        except ModelNameInFolder as exc:
+            logger.warning("%s", exc)
+            return False
 
     def _load(self, model: str) -> tuple[object, object]:
         """Load or retrieve cached ONNX model and tokenizer."""

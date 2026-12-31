@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from synapt._models._utils import error_trace
 from synapt.recall._transcript_line import read_entry
 from synapt.recall.core import (
     SKIP_TYPES,
@@ -115,8 +116,8 @@ def tail_turns(
     def _scrubbed(text: str) -> str:
         try:
             return scrub_text(text)
-        except Exception:
-            logger.debug("scrub_text failed on tail text, using raw", exc_info=True)
+        except Exception as exc:
+            logger.debug("scrub_text failed on tail text, using raw: %s", error_trace(exc))
             return text
 
     def _append(speaker: str, text: str, when: str) -> None:

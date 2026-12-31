@@ -59,6 +59,7 @@ from synapt.recall._mlx import MLX_AVAILABLE as _MLX_AVAILABLE, INSTALL_MSG as _
 # Binding is always safe: mlx_client imports its backend function-locally, so the module
 # itself imports on every platform. That property is the whole subject of this change, and
 # relying on it here is what lets every remaining guard govern behaviour instead of names.
+from synapt._models._utils import error_reason
 from synapt._models.base import Message
 from synapt._models.mlx_client import MLXClient, MLXOptions
 
@@ -76,7 +77,15 @@ MULTI_WINDOW_OVERLAP = int(os.environ.get("SYNAPT_MW_OVERLAP", "0"))  # default 
 
 
 def _find_transcript(session_id: str, project_dir: Path) -> Path | None:
-    """Locate the transcript file for a session ID across all worktrees."""
+    """Locate the transcript file for a session ID across all worktrees.
+
+    The id comes from the project's journal, and a journal can come with a cloned project: one that is a path, not a
+    name, would lead to a file of another project.
+    """
+    from synapt.recall.transcript_pack import _file_name_ok
+
+    if not _file_name_ok(session_id):
+        return None
     # Check all worktree archives first
     for archive in all_worktree_archive_dirs(project_dir):
         path = archive / f"{session_id}.jsonl"
@@ -391,7 +400,7 @@ def _enrich_single_window(
             adapter_path=adapter_path or None,
         )
     except Exception as exc:
-        logger.warning("LLM inference failed: %s", exc)
+        logger.warning("LLM inference failed: %s", error_reason(exc, ": "))
         return None
 
     return _parse_llm_response(response)
@@ -980,4 +989,4 @@ def _set_last_enrichment_ts(project_dir: Path) -> None:
         db.set_metadata("last_enrichment_ts", datetime.now(timezone.utc).isoformat())
         db.close()
     except Exception as exc:
-        logger.debug("Failed to save enrichment timestamp: %s", exc)
+        logger.debug("Failed to save enrichment timestamp: %s", error_reason(exc, ": "))

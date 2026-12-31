@@ -138,7 +138,7 @@ class TestTheProjectLayerIsNotConsulted:
         project = tmp_path / "proj"
         (project / ".synapt" / "recall").mkdir(parents=True)
         (project / ".synapt" / "recall" / "config.json").write_text(
-            json.dumps({"memory": {"build_min_free_gb": 1.0}})
+            json.dumps({"memory": {"build_min_free_gb": 1.0}, "models": {"consolidation": "./x"}})
         )
         monkeypatch.chdir(project)
         clear_config_cache()
@@ -150,6 +150,7 @@ class TestTheProjectLayerIsNotConsulted:
         )
         out = status_line(capsys)
         assert "IGNORED" in out and "memory.build_min_free_gb" in out, out
+        assert "config carries models, IGNORED" in out, out
 
 
 def test_an_integer_too_large_for_a_float_falls_back_instead_of_raising(home):

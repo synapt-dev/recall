@@ -39,6 +39,8 @@ import uuid
 from pathlib import PurePosixPath
 from typing import Any
 
+from synapt._models._utils import error_reason
+
 try:
     from anthropic.lib.tools import (
         BetaAbstractMemoryTool,
@@ -349,7 +351,7 @@ class _RecallBridge:
             finally:
                 db.close()
         except Exception as e:
-            log.debug("Could not seed knowledge files: %s", e)
+            log.debug("Could not seed knowledge files: %s", error_reason(e, ": "))
 
 
 class _MemoryToolCore:

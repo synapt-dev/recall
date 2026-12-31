@@ -28,6 +28,7 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -35,7 +36,7 @@ import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
-from synapt._models._utils import ShownError, ShownRuntimeError
+from synapt._models._utils import ShownError, ShownRuntimeError, error_reason, error_trace
 
 logger = logging.getLogger(__name__)
 
@@ -96,8 +97,10 @@ class PointerUnreadable(ShownError, PermissionError):
     Its text is ours alone (the pointer's path and the counts the retry used) because it reaches a person at
     the prompt and, through the server's reply, a model."""
 
-    def __init__(self, path: Path, delays: Sequence[float]) -> None:
-        if delays:
+    def __init__(self, path: Path, delays: Sequence[float], why: str = "") -> None:
+        if why:
+            text = f"could not use the index pointer {path}: {why}."
+        elif delays:
             text = (
                 f"could not read the index pointer {path} after {len(delays) + 1} tries over "
                 f"{round(sum(delays), 2):g} s (Permission denied). If a build is running, search again in a "
@@ -121,6 +124,10 @@ def new_generation_name() -> str:
     return f"gen-{int(time.time())}-{uuid.uuid4().hex[:12]}"
 
 
+# Every name new_generation_name has ever made, and nothing else.
+_GENERATION_NAME = re.compile(r"gen-[0-9]+-[0-9a-f]{12}")
+
+
 def generation_dir(index_dir: Path, name: str) -> Path:
     return generations_root(index_dir) / name
 
@@ -140,6 +147,8 @@ def read_current_generation(index_dir: Path) -> str | None:
         return None
     except PermissionError as exc:
         raise PointerUnreadable(current_path, _retry_delays()) from exc
+    if content and (Path(content).name != content or content == ".."):
+        raise PointerUnreadable(current_path, (), "it does not hold a plain name")  # a name from us is a plain one; this may lead out of the index
     return content or None
 
 
@@ -253,7 +262,7 @@ def _sync_flat_layout_for_legacy_readers(index_dir: Path, gen_path: Path, only: 
         _remove_flat_layout(index_dir)
         logger.warning(
             "Failed to sync flat-layout shard mirror for legacy readers at %s; flat shards removed: %s",
-            index_dir, exc,
+            index_dir, error_reason(exc, ": "),
         )
 
 
@@ -360,6 +369,10 @@ def gc_old_generations(index_dir: Path, *, keep: set[str]) -> list[str]:
     """Delete every generation directory under *index_dir* NOT named in
     *keep*. Returns the names actually removed.
 
+    Only a folder with a name of ours goes. The folder looked in can be
+    another one than ours, through a link in the store, and then what is in
+    it is somebody's own.
+
     Bound, not a guarantee: a reader that read CURRENT a moment before
     it changed needs that generation to still exist while it opens and
     uses it. Keeping both the current AND the immediately-previous
@@ -375,7 +388,7 @@ def gc_old_generations(index_dir: Path, *, keep: set[str]) -> list[str]:
         return []
     removed = []
     for entry in root.iterdir():
-        if entry.is_dir() and entry.name not in keep:
+        if entry.name not in keep and _GENERATION_NAME.fullmatch(entry.name) and entry.is_dir():
             shutil.rmtree(entry, ignore_errors=True)
             removed.append(entry.name)
     return removed
@@ -461,9 +474,9 @@ def _rebuild_and_publish(index_dir: Path, chunks: list, max_retries: int, part: 
                     carried.update(vectors_by_chunk_id(old))
                 finally:
                     old.close()
-            except sqlite3.Error:
+            except sqlite3.Error as exc:
                 lost += 1
-                logger.warning("Could not read the vectors in %s; they will be rebuilt", old_path, exc_info=True)
+                logger.warning("Could not read the vectors in %s; they will be rebuilt: %s", old_path, error_trace(exc))
 
         sorted_chunks = sorted(chunks, key=lambda c: c.timestamp or "")
         shard_idx = 1
@@ -483,8 +496,8 @@ def _rebuild_and_publish(index_dir: Path, chunks: list, max_retries: int, part: 
             # file itself, so nothing is left to go stale.
             try:
                 shard_db._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except Exception:
-                logger.warning("wal_checkpoint failed for %s", shard_path, exc_info=True)
+            except Exception as exc:
+                logger.warning("wal_checkpoint failed for %s: %s", shard_path, error_trace(exc))
             shard_db.close()
             shard_idx += 1
 

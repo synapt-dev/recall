@@ -90,6 +90,11 @@ def store(tmp_path, project, monkeypatch):
     return root
 
 
+def _is_git(started) -> bool:
+    """On Windows recall starts git by its full path, ending in git.exe."""
+    return Path(started).stem.lower() == "git"
+
+
 class Programs:
     """Every program started through subprocess.run or subprocess.Popen, by its argument list.
 
@@ -103,7 +108,7 @@ class Programs:
 
     def run(self, args, *a, **k):
         self.started.append([str(x) for x in args])
-        if self.fail is not None and str(args[0]) == "git":
+        if self.fail is not None and _is_git(args[0]):
             raise self.fail
         self._in_run = True
         try:
@@ -117,7 +122,7 @@ class Programs:
         return _REAL_POPEN(args, *a, **k)
 
     def git(self, word: str) -> int:
-        return sum(1 for argv in self.started if argv[0] == "git" and word in argv)
+        return sum(1 for argv in self.started if _is_git(argv[0]) and word in argv)
 
 
 @pytest.fixture
@@ -198,6 +203,7 @@ def test_catchup_real_defaults_starts_no_git_for_sessions_without_edits(tmp_path
 
     The journal walks the transcript folder itself as well as the archive, so a copy budget that runs
     out on a slow machine leaves files uncopied but still read: all 3,000 are read either way."""
+    _checkout(project)  # outside a checkout recall asks git nothing, whatever the sessions hold
     assert project_data_dir(Path.cwd()).is_relative_to(tmp_path)
     folder = _folder(project, home)
     names = [_session(folder, f"s{i:04d}", f"sid-{i:04d}").name for i in range(3000)]
@@ -353,6 +359,7 @@ def test_a_griptree_found_before_the_agent_id_fails_is_kept(project, home, store
 @pytest.mark.parametrize("fault", [FileNotFoundError("git"), subprocess.TimeoutExpired(["git"], 5)],
                          ids=["missing", "hangs"])
 def test_a_failing_git_still_writes_entries_and_is_asked_once(project, home, store, programs, fault):
+    _checkout(project)
     folder = _folder(project, home)
     for i in range(5):
         _session(folder, f"s{i}", f"sid-{i}", (str(project / f"f{i}.py"),))
@@ -367,9 +374,11 @@ def test_a_failing_git_still_writes_entries_and_is_asked_once(project, home, sto
 
 @pytest.mark.parametrize("sep", ["/", "\\"], ids=["slash", "backslash"])
 def test_a_nested_folder_in_a_changed_path(project, home, store, programs, sep):
+    _checkout(project)
     folder = _folder(project, home)
     _session(folder, "deep", "sid-deep", (str(project) + sep + sep.join(["pkg", "sub", "x.py"]),))
     _session(folder, "quiet", "sid-quiet")
+    programs.started.clear()
 
     _session_start(project)
 
@@ -378,6 +387,7 @@ def test_a_nested_folder_in_a_changed_path(project, home, store, programs, sep):
 
 
 def test_codex_transcripts_with_and_without_edits(tmp_path, project, home, store, programs):
+    _checkout(project)
     codex = tmp_path / "codex"
     codex.mkdir()
     paths = [_codex(codex, "quiet", "codex-quiet", project, None),

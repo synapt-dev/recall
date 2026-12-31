@@ -21,6 +21,8 @@ import logging
 import os
 from typing import TYPE_CHECKING
 
+from synapt._models._utils import error_reason
+
 if TYPE_CHECKING:
     from synapt.recall.core import TranscriptChunk
 
@@ -103,7 +105,7 @@ def rerank(
     try:
         scores = model.predict(pairs)
     except Exception as e:
-        logger.warning("Cross-encoder reranking failed: %s", e)
+        logger.warning("Cross-encoder reranking failed: %s", error_reason(e, ": "))
         return candidates
 
     # Build reranked list sorted by cross-encoder score
@@ -139,10 +141,10 @@ def _load_model(model_name: str) -> object | None:
     except Exception as e:
         # Transient failure (network, disk) — don't cache, allow retry. Its kind, never its text: the text can hold a
         # proxy address, password and all (see _load_failed_line in embeddings.py).
-        from synapt.recall.embeddings import _LOAD_HINT
+        from synapt.recall.embeddings import _load_hint
 
         logger.warning("Failed to load cross-encoder %s (%s); the results keep their order. %s",
-                       model_name, type(e).__name__, _LOAD_HINT)
+                       model_name, type(e).__name__, _load_hint(e))
         return None
 
 

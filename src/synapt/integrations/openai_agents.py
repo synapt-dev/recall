@@ -29,6 +29,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from synapt._models._utils import error_reason
+
 try:
     from agents.memory.session import SessionABC
     from agents.memory.session_settings import SessionSettings, resolve_session_limit
@@ -254,7 +256,7 @@ class SynaptSession(SessionABC):  # type: ignore[misc]
                 return ""
             return result
         except Exception as e:
-            log.debug("Memory context retrieval failed: %s", e)
+            log.debug("Memory context retrieval failed: %s", error_reason(e, ": "))
             return ""
 
     @property

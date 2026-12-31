@@ -9,7 +9,7 @@ Falls back gracefully: ONNX → transformers → MLX → Ollama → None.
 ONNX Runtime is 5-7x faster than PyTorch CPU via graph optimization.
 Run 'synapt-convert' to create ONNX models.
 
-Configure models via ~/.synapt/config.json or .synapt/recall/config.json.
+Configure models via ~/.synapt/config.json. A project's own config cannot choose them.
 Override with SYNAPT_SUMMARY_BACKEND=onnx|mlx|transformers|ollama env var.
 """
 
@@ -19,6 +19,8 @@ import importlib.metadata
 import logging
 from enum import Enum
 from typing import Callable
+
+from synapt._models._utils import error_trace
 
 logger = logging.getLogger(__name__)
 
@@ -61,9 +63,9 @@ def _load_extra_backends() -> None:
             module = ep.load()
             module.register(register_backend)
             logger.debug("Loaded backend entry point: %s", ep.name)
-        except Exception:
+        except Exception as exc:
             logger.debug(
-                "Backend entry point %r failed to load", ep.name, exc_info=True
+                "Backend entry point %r failed to load: %s", ep.name, error_trace(exc)
             )
 
 # Default models per architecture

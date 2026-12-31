@@ -179,6 +179,7 @@ def test_a_refused_sync_still_writes_the_journal(precompact_env, monkeypatch, ca
     monkeypatch.setenv("SYNAPT_RECALL_MEM_FAKE", "100:7168:20.0:9")
     monkeypatch.setattr(cli, "_sync_after_rebuild", _REAL_SYNC)
     archive.save_sync_config(Path.cwd(), {"sync": {"provider": "hf", "auto_sync": True, "repo_id": "user/repo"}})
+    archive.agree_to_upload(Path.cwd(), "user/repo")
 
     def refuse(*a, **k):
         raise archive.SyncRefused("nothing was uploaded: x")

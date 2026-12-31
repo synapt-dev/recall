@@ -33,6 +33,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
+from synapt._models._utils import error_reason
 from synapt.recall.core import (
     project_data_dir,
     _worktree_name,
@@ -206,6 +207,12 @@ def _read_manifest_url(project_dir: Path | None = None) -> str | None:
     return None
 
 
+def _plain_name(name: str | None) -> str | None:
+    """*name* if it can be one folder's name, else None. It comes from a project's own file, and two dots would
+    leave the chat folder it is joined to."""
+    return name if re.fullmatch(r"(?!\.+$)[A-Za-z0-9._-]+", name or "") else None
+
+
 def _extract_org_from_url(url: str) -> str | None:
     """Extract the GitHub org from a git URL.
 
@@ -248,7 +255,7 @@ def _resolve_org_id(project_dir: Path | None = None) -> str | None:
     """Derive org_id from the gripspace manifest URL's GitHub org."""
     url = _read_manifest_url(project_dir)
     if url:
-        return _extract_org_from_url(url)
+        return _plain_name(_extract_org_from_url(url))
     return None
 
 
@@ -256,7 +263,7 @@ def _resolve_project_id(project_dir: Path | None = None) -> str | None:
     """Derive project_id from the gripspace manifest URL's repo name."""
     url = _read_manifest_url(project_dir)
     if url:
-        return _extract_repo_from_url(url)
+        return _plain_name(_extract_repo_from_url(url))
     return None
 
 
@@ -2498,7 +2505,7 @@ def channel_join(
     except Exception as exc:
         import logging
         logging.getLogger("synapt.recall.channel").debug(
-            "Failed to check recent mentions on join: %s", exc,
+            "Failed to check recent mentions on join: %s", error_reason(exc, ": "),
         )
 
     return result

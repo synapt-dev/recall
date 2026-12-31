@@ -16,6 +16,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 
 def _make_message(
     timestamp: str,
@@ -373,6 +375,19 @@ class TestChannelMigration(unittest.TestCase):
         bodies = [m["body"] for m in result]
         self.assertIn("already migrated", bodies)
         self.assertIn("new message", bodies)
+
+
+@pytest.mark.parametrize("org, repo", [("..", ".."), (".", "x"), ("acme", ".."), ("acme", "...git"), ("", "x"), ("a\\b", "x"), ("a b", "x"), ("a\n", "x")])
+def test_an_address_with_no_plain_name_picks_no_folder_under_home(tmp_path, monkeypatch, org, repo):
+    """A cloned project brings its own gripspace.yml; "../.." there made recall write into the home folder."""
+    from synapt.recall import channel
+
+    monkeypatch.setattr(channel.Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    for url in (f"x@y:{org}/{repo}", f"https://github.com/{org}/{repo}"):
+        monkeypatch.setattr(channel, "_read_manifest_url", lambda _dir=None: url)
+        assert channel._global_channels_dir(tmp_path) is None
+    monkeypatch.setattr(channel, "_read_manifest_url", lambda _dir=None: "git@github.com:acme-1/my_proj.x.git")  # control
+    assert channel._global_channels_dir(tmp_path) == tmp_path / "home/.synapt/channels/acme-1/my_proj.x"
 
 
 if __name__ == "__main__":

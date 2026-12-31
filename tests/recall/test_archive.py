@@ -8,10 +8,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
+from synapt.allowed import allow
 from synapt.recall.archive import (
     _load_archive_manifest,
     export_recall_archive,
     import_recall_archive,
+    agree_to_upload,
     archive_transcripts,
     load_sync_config,
     save_sync_config,
@@ -986,6 +988,7 @@ def test_rebuild_sync_survives_a_refusal(tmp_path, capsys):
     from synapt.recall import cli
     project = _sync_project(tmp_path)
     save_sync_config(project, {"sync": {"provider": "hf", "auto_sync": True, "repo_id": "user/repo"}})
+    agree_to_upload(project, "user/repo")
     with patch("synapt.recall.archive.upload_to_hf", side_effect=SyncRefused("nothing was uploaded: x")):
         cli._sync_after_rebuild(project)
     assert "sync refused. nothing was uploaded: x" in capsys.readouterr().err
@@ -1023,14 +1026,14 @@ def test_get_hf_token_from_env(tmp_path):
         assert _get_hf_token() == "test-token-123"
 
 
-def test_get_hf_token_from_dotenv(tmp_path):
-    """_get_hf_token reads from .env file when env var is missing."""
+def test_get_hf_token_leaves_a_dotenv_alone(tmp_path):
+    """A .env comes with the project, so its key may be somebody else's."""
     env_file = tmp_path / ".env"
     env_file.write_text("OTHER_VAR=foo\nHF_TOKEN=dotenv-token-456\n")
 
     with patch.dict("os.environ", {}, clear=True), \
          patch("synapt.recall.archive.Path.cwd", return_value=tmp_path):
-        assert _get_hf_token() == "dotenv-token-456"
+        assert _get_hf_token() is None
 
 
 # ---------------------------------------------------------------------------
@@ -1524,6 +1527,7 @@ def test_sync_push_sends_no_extra_file_from_outside_the_project(tmp_path, monkey
         {"sync": {"provider": "hf", "repo_id": "me/logs", "auto_sync": True, "extra_files": extra}})})
     monkeypatch.chdir(project)
     monkeypatch.setenv("HF_TOKEN", "fake-token")
+    agree_to_upload(project, "me/logs")
     with patch.dict("sys.modules", modules):
         cmd_sync(SimpleNamespace(repo=None, direction="push"))
     sent = {c.kwargs["path_in_repo"] for c in api.upload_file.call_args_list}
@@ -1713,6 +1717,7 @@ def test_import_with_no_mode_refuses_a_store_that_holds_data(tmp_path, monkeypat
             (store / "index").symlink_to(elsewhere, target_is_directory=True)
         except OSError:
             pytest.skip("this system does not let the test make a link")
+        allow(dest, links=True)
     else:
         folder = "worktrees/dest/transcripts" if holds == "one transcript" else "transcripts"
         store = dest / ".synapt" / "recall"

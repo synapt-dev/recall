@@ -27,6 +27,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
+from synapt._models._utils import error_reason
 from synapt.recall.core import project_data_dir, project_index_dir
 from synapt.recall.sharding import live_store_path
 from synapt.recall.storage import RecallDB
@@ -200,7 +201,7 @@ if BaseMemoryService is not None:
                     query=query,
                 )
             except Exception as e:
-                log.warning("Recall search failed: %s", e)
+                log.warning("Recall search failed: %s", error_reason(e, ": "))
                 return SearchMemoryResponse()
 
             if not entries:
@@ -256,7 +257,7 @@ if BaseMemoryService is not None:
                     project_index_dir(self._project_root),
                 )
             except Exception as e:
-                log.warning("Recall save failed: %s", e)
+                log.warning("Recall save failed: %s", error_reason(e, ": "))
 
         def _search_scoped_recall(
             self,

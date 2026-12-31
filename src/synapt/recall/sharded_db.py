@@ -25,6 +25,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+from synapt._models._utils import error_trace
 from synapt.recall.sharding import is_sharded, list_shards, shard_name_for_index
 from synapt.recall.storage import (
     RecallDB, _ReadByQuery, _chunk_content_digest, _any_word_tokens, _chunks_newest_first, _schema_reads_alone,
@@ -295,8 +296,8 @@ class ShardedRecallDB:
         for db in dbs:
             try:
                 db.close()
-            except Exception:
-                logger.debug("close after a failed open: %s", db.path, exc_info=True)
+            except Exception as exc:
+                logger.debug("close after a failed open: %s: %s", db.path, error_trace(exc))
 
     @staticmethod
     def _stranded_base(index_dir: Path, immutable: bool = False) -> list[RecallDB]:
@@ -316,8 +317,8 @@ class ShardedRecallDB:
             db = RecallDB.open_readonly(path, immutable=immutable)
             if db.chunk_count() > 0:
                 return [db]
-        except Exception:
-            logger.debug("stranded recall.db unreadable: %s", path, exc_info=True)
+        except Exception as exc:
+            logger.debug("stranded recall.db unreadable: %s: %s", path, error_trace(exc))
         if db is not None:
             try:
                 db.close()
@@ -1426,8 +1427,8 @@ def open_for_stats(index_dir: Path) -> tuple[ShardedRecallDB | None, dict]:
             db.close()
             return None, {}
         return db, db.summary()
-    except sqlite3.Error:
-        logger.debug("no read-only summary for %s", index_dir, exc_info=True)
+    except sqlite3.Error as exc:
+        logger.debug("no read-only summary for %s: %s", index_dir, error_trace(exc))
         if db is not None:
             db.close()
         return None, {}

@@ -76,6 +76,7 @@ from synapt._models._utils import (
     ShownValueError,
     error_kind_line,
     error_reason,
+    error_trace,
     kind_and_line,
     setting_number,
     sqlite_error_text,
@@ -755,8 +756,8 @@ def _record_slow_lookup(took: float, budget: float, outcome: str, key: object) -
         logs.mkdir(parents=True, exist_ok=True)
         with open(logs / SLOW_LOOKUP_LOG, "a", encoding="utf-8") as handle:
             handle.write(f"{stamp} took={took:.1f}s budget={budget:g}s outcome={outcome} q={qhash}\n")
-    except Exception:  # pragma: no cover - the record never disturbs a lookup
-        logging.getLogger("synapt.recall").debug("slow-lookup record failed", exc_info=True)
+    except Exception as exc:  # pragma: no cover - the record never disturbs a lookup
+        logging.getLogger("synapt.recall").debug("slow-lookup record failed: %s", error_trace(exc))
 
 
 def _quick_late_keep_seconds() -> float:
@@ -910,8 +911,7 @@ def _budgeted_quick(fn):
             if failure is not None and caller_left:
                 # The caller already holds the PARTIAL label, so nobody else will ever see this error.
                 logging.getLogger("synapt.recall").warning(
-                    "recall_quick lookup took %.1f s (budget %g s) and then failed: %r", took, budget, failure,
-                    exc_info=failure,
+                    "recall_quick lookup took %.1f s (budget %g s) and then failed: %s", took, budget, error_trace(failure),
                 )
             elif took > budget:
                 logging.getLogger("synapt.recall").warning(
@@ -1130,7 +1130,7 @@ def _take_tail(index_dir: Path, token) -> None:  # noqa: ANN001
         except Exception as e:
             # The store could not be read just now, or a tail row went between two reads. The held
             # index no longer knows the rows our refresh wrote, so it is dropped and the call loads again.
-            logging.getLogger("synapt.recall").warning("Tail swap failed, loading again: %s", e)
+            logging.getLogger("synapt.recall").warning("Tail swap failed, loading again: %s", error_reason(e, ": "))
     if fresh is None:
         _invalidate_cache()
         return
@@ -1281,8 +1281,8 @@ def _memory_op_tap(op: str):
                             duration_ms=int((time.monotonic() - started) * 1000),
                         )
                     )
-                except Exception:  # pragma: no cover - defence in depth
-                    _usage_logger.debug("usage tap failed to emit", exc_info=True)
+                except Exception as exc:  # pragma: no cover - defence in depth
+                    _usage_logger.debug("usage tap failed to emit: %s", error_trace(exc))
 
         return wrapper
 
@@ -5381,9 +5381,9 @@ def _save_knowledge(
                 except Exception as exc:  # noqa: BLE001 - see above
                     logging.getLogger("synapt.recall").warning(
                         "Knowledge node %s saved WITHOUT an embedding: the provider "
-                        "failed transiently (%s: %s). The node is saved and keyword "
+                        "failed transiently (%s). The node is saved and keyword "
                         "search finds it; vector search does not see it.",
-                        node.id, type(exc).__name__, exc,
+                        node.id, error_reason(exc, ": "),
                     )
                     embedding = None
 

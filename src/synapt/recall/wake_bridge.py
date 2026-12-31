@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from synapt._models._utils import error_trace
 from synapt.recall.wake import WakeConsumer
 
 logger = logging.getLogger("synapt.recall.wake_bridge")
@@ -208,8 +209,8 @@ class WakeBridge:
         while True:
             try:
                 self.tick()
-            except Exception:
-                logger.exception("Wake bridge tick failed")
+            except Exception as exc:
+                logger.error("Wake bridge tick failed: %s", error_trace(exc))
             time.sleep(self._poll_interval)
 
     @staticmethod
