@@ -106,7 +106,8 @@ def test_the_folder_of_a_project_that_only_shares_the_name_is_left_out(home, tmp
     assert core.project_transcript_dirs(project) == [] and core.project_transcript_dir(project) is None
     assert core.project_transcript_dirs(other) == [folder]
     session(home, folder.name, project, "two")
-    assert core.project_transcript_dirs(project) == [folder], "it holds sessions of both"
+    for either in (project, other):
+        assert core.project_transcript_dirs(either) == [], "it holds sessions of both, so neither may take it"
 
 
 def test_a_file_that_names_no_directory_does_not_bring_another_projects_sessions_in(home, tmp_path):

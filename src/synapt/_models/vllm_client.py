@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from typing import List, Optional
 
+from ._utils import model_to_load
 from .base import Message, ModelClient
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,7 @@ class VLLMClient(ModelClient):
 
         from vllm import LLM
 
-        engine = LLM(model=model, max_model_len=4096, trust_remote_code=True)
+        engine = LLM(model=model_to_load(model), max_model_len=4096, trust_remote_code=False)
         _ENGINE_CACHE[model] = engine
         return engine
 

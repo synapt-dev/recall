@@ -229,6 +229,7 @@ def test_linked_worktree_path_uses_git_pointer_without_running_git(tmp_path, mon
     gitdir.mkdir(parents=True)
     linked.mkdir()
     (linked / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    (gitdir / "gitdir").write_text(f"{linked / '.git'}\n")
 
     assert checkpoint_path(linked) == (
         main / ".synapt" / "recall" / "worktrees" / "feature" / "checkpoint.json"
@@ -321,6 +322,7 @@ def test_linked_griptree_resolves_parent_gripspace_store(tmp_path, monkeypatch):
     (linked_space / ".gitgrip" / "griptree.json").write_text("{}\n", encoding="utf-8")
     linked_repo.mkdir()
     (linked_repo / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    (gitdir / "gitdir").write_text(f"{linked_repo / '.git'}\n")
     nested.mkdir()
 
     assert checkpoint_path(nested) == (
@@ -339,6 +341,7 @@ def test_linked_griptree_resolves_parent_gripspace_store(tmp_path, monkeypatch):
     (other_linked / ".git").write_text(
         f"gitdir: {other_main}\n", encoding="utf-8",
     )
+    (other_main / "gitdir").write_text(f"{other_linked / '.git'}\n")
     assert checkpoint_path(other_linked) == (
         main_space
         / ".synapt"

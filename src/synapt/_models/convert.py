@@ -19,7 +19,7 @@ import os
 import shutil
 import tempfile
 
-from ._utils import get_onnx_cache_dir, read_adapter_config
+from ._utils import get_onnx_cache_dir, model_to_load, read_adapter_config
 
 logger = logging.getLogger(__name__)
 
@@ -87,14 +87,15 @@ def _load_and_merge(
     """Load model, detecting and merging PEFT adapters if present."""
     from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
+    model_name = model_to_load(model_name)
     adapter_cfg = read_adapter_config(model_name)
 
     if adapter_cfg is not None:
         from peft import PeftModel
 
-        base_name = base_model or adapter_cfg.get(
+        base_name = model_to_load(base_model or adapter_cfg.get(
             "base_model_name_or_path", "google/flan-t5-base"
-        )
+        ))
         logger.info("Merging adapter %s into %s", model_name, base_name)
 
         base_obj = AutoModelForSeq2SeqLM.from_pretrained(base_name)

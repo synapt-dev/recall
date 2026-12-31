@@ -206,6 +206,12 @@ def _read_manifest_url(project_dir: Path | None = None) -> str | None:
     return None
 
 
+def _plain_name(name: str | None) -> str | None:
+    """*name* if it can be one folder's name, else None. It comes from a project's own file, and two dots would
+    leave the chat folder it is joined to."""
+    return name if re.fullmatch(r"(?!\.+$)[A-Za-z0-9._-]+", name or "") else None
+
+
 def _extract_org_from_url(url: str) -> str | None:
     """Extract the GitHub org from a git URL.
 
@@ -248,7 +254,7 @@ def _resolve_org_id(project_dir: Path | None = None) -> str | None:
     """Derive org_id from the gripspace manifest URL's GitHub org."""
     url = _read_manifest_url(project_dir)
     if url:
-        return _extract_org_from_url(url)
+        return _plain_name(_extract_org_from_url(url))
     return None
 
 
@@ -256,7 +262,7 @@ def _resolve_project_id(project_dir: Path | None = None) -> str | None:
     """Derive project_id from the gripspace manifest URL's repo name."""
     url = _read_manifest_url(project_dir)
     if url:
-        return _extract_repo_from_url(url)
+        return _plain_name(_extract_repo_from_url(url))
     return None
 
 

@@ -16,7 +16,7 @@ import logging
 from pathlib import Path
 from typing import List
 
-from ._utils import MODEL_FETCH_HINT, KindOnlyError, error_kind_line
+from ._utils import MODEL_FETCH_HINT, KindOnlyError, error_kind_line, model_to_load
 from .base import Message, ModelClient
 
 logger = logging.getLogger(__name__)
@@ -38,6 +38,8 @@ def _resolve_model_path(model: str) -> str:
       (downloads the default quant file)
     - HuggingFace repo + file: "bartowski/Ministral-3B-Instruct-2412-GGUF:Q4_K_M"
     """
+    model = model_to_load(model)
+
     # Local path
     if Path(model).suffix == ".gguf" and Path(model).exists():
         return str(model)

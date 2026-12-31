@@ -4,6 +4,57 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+## [0.31.3] - 2026-12-31
+
+### Security
+- **Recall asks git only about the checkout a folder is in.** Git is now started in the top folder of
+  that checkout, with the settings of that checkout and your own, and the shell's `GIT_DIR` and the
+  like no longer turn a question to another repository. In a bare repository, one without a `.git`,
+  a journal entry no longer names the branch and the last commits.
+- **Recall's own helpers come from the installed package only**, whatever is in the folder it works in.
+  On Windows, `git`, `gh` and `claude` are taken from `PATH` only.
+- **Recall no longer gives a model leave to run code of its own.** mlx-lm can still run a file a model
+  brings, so name only models you trust. The models recall uses by default bring no code.
+- **A folder of the project with a model's name is not loaded as that model.** The model libraries look for
+  such a folder first. Recall now refuses the name while something of that name is in the folder it works in,
+  and says so in one line. To use a model or an adapter from a folder of yours, give its full path, or one
+  that begins with `~`; `./my-model` is no longer taken.
+- **A project's config no longer chooses the models or the backend.** Of `.synapt/recall/config.json` in a
+  project, recall now reads `max_tokens`, `query_freshness` and `session_start`, and `sync`; it
+  says in one line when it ignores a key. If you chose a model per project, move `models` and `backend` to
+  `~/.synapt/config.json`, or set the environment variable of that model.
+- **A store with a link that leads out of it is left alone until you say yes.** Recall reads and writes
+  nothing there, and says so at session start and in every command. If you made the link yourself, for
+  example to keep the index on another disk, run `synapt recall allow --links` in that project once. The yes
+  is for the links that are there, each to the place it leads to; for a link that is new or changed recall asks again.
+- **After a build, recall deletes only its own old copies of the index.** It used to delete every folder it
+  found beside them. Where a link in the store led to a folder of yours, that was your folders.
+- **Transcripts are uploaded only where you chose it on this computer.** A project's settings alone no
+  longer start an upload. If you use `setup --sync` today, run it once more, or run
+  `synapt recall allow --upload hf:NAME/SET`. The token comes from `HF_TOKEN` in your environment; one in
+  a project's `.env` is no longer used.
+- **Which store a workspace shares is kept in your home folder.** Recall no longer follows the file
+  `.synapt/gripspace-root` in a workspace. Where `GRIPSPACE_ROOT` is set it keeps the line again by
+  itself; elsewhere run `synapt recall allow --root FOLDER`. Session start says when there is such a file.
+- **A project gets only its own conversations.** A list of folders, a link or a `.git` file that comes with a
+  project no longer makes recall take the sessions or the store of another project of yours; the other side
+  has to name this one too. A row in a project's index no longer opens a session of another project, and
+  `synapt recall enrich` no longer opens a file by a session id that is a path.
+- **A folder that says it belongs to a workspace has to be known there.** A linked griptree uses the memory of
+  its workspace only through a checkout that lies in it and that its repository names. A link to a checkout
+  elsewhere no longer counts. A griptree whose worktrees were all pruned has its own memory. One with relative
+  paths now shares its workspace's memory, and what it had of its own is still found.
+- **A folder of sessions that two projects share is read for neither.** Claude Code gives `work/dev` and
+  `work-dev` one folder. `synapt recall build` names such a folder and the other project. This also happens
+  after you rename a project so that its folder keeps its name, for example `my_app` to `my-app`.
+- **A linked worktree you moved by hand has its own memory until you run `git worktree repair`.** A repository
+  made with `--separate-git-dir` no longer uses a store that lies beside its git folder.
+- **A shared channel room needs a plain name.** An organization or repository in a workspace's address
+  that is not one plain name makes no room, and the chat stays in the project.
+
+What you said yes to is in `~/.synapt/allowed.json`. `synapt recall allow` shows the lines for a project.
+For a project with many sessions, recall keeps in `~/.synapt/chat-folders` which folder each one was started in.
+
 ## [0.31.2] - 2026-12-27
 
 ### Security
