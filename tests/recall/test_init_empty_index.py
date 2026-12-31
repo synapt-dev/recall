@@ -113,7 +113,7 @@ def test_init_where_the_database_cannot_be_opened_still_finishes(tmp_path):
     project, env = _fresh(tmp_path), _env(tmp_path)
     index = _index(project)
     index.mkdir(parents=True)
-    (index / "recall.db").symlink_to(tmp_path / "missing" / "recall.db")
+    (index / "recall.db").symlink_to(Path("missing") / "recall.db")
     ran = _synapt(project, env, "init")
     assert ran.returncode == 0, ran.stdout + ran.stderr
     assert "Traceback" not in ran.stderr, ran.stderr

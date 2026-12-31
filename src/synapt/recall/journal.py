@@ -10,11 +10,11 @@ import json
 import logging
 import os
 import re
-import subprocess
 from dataclasses import dataclass, field, asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from synapt.ask_git import ask_git
 from synapt.out_of_git import keep_out_of_git
 from synapt.recall._transcript_line import read_entry, whole_signs
 from synapt.recall.core import (
@@ -1464,11 +1464,8 @@ def latest_transcript_path(project: Path | None = None) -> str | None:
 def _get_branch(cwd: str) -> str:
     """Get current git branch name."""
     try:
-        result = subprocess.run(
-            ["git", "-C", cwd, "branch", "--show-current"],
-            capture_output=True, text=True, timeout=5,
-        )
-        return result.stdout.strip()
+        result = ask_git(cwd, "branch", "--show-current", text=True, timeout=5)
+        return result.stdout.strip() if result else ""
     except Exception:
         return ""
 
@@ -1476,11 +1473,8 @@ def _get_branch(cwd: str) -> str:
 def _get_recent_commits(cwd: str, n: int = 5) -> list[str]:
     """Get last N git commits as one-liners."""
     try:
-        result = subprocess.run(
-            ["git", "-C", cwd, "log", "--oneline", f"-{n}"],
-            capture_output=True, text=True, timeout=5,
-        )
-        return result.stdout.strip().split("\n") if result.stdout.strip() else []
+        result = ask_git(cwd, "log", "--oneline", f"-{n}", text=True, timeout=5)
+        return result.stdout.strip().split("\n") if result and result.stdout.strip() else []
     except Exception:
         return []
 

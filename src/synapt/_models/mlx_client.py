@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+from ._utils import model_to_load
 from .base import Message, ModelClient
 
 
@@ -47,7 +48,7 @@ class MLXClient(ModelClient):
         # 1. Load or retrieve cached base model
         if model not in self._BASE_CACHE:
             model_obj, tokenizer = mlx_load(
-                model, tokenizer_config={"trust_remote_code": True}
+                model_to_load(model), tokenizer_config={"trust_remote_code": False}
             )
             self._BASE_CACHE[model] = (model_obj, tokenizer)
             self._CURRENT_ADAPTER[model] = ""
@@ -60,7 +61,7 @@ class MLXClient(ModelClient):
             if current:
                 remove_lora_layers(model_obj)
             if adapter_path:
-                load_adapters(model_obj, adapter_path)
+                load_adapters(model_obj, model_to_load(adapter_path))
                 model_obj.eval()
             self._CURRENT_ADAPTER[model] = adapter_path or ""
 
@@ -86,10 +87,10 @@ class MLXClient(ModelClient):
         from mlx.utils import tree_unflatten
 
         model_obj, tokenizer = mlx_load(
-            model, tokenizer_config={"trust_remote_code": True}
+            model_to_load(model), tokenizer_config={"trust_remote_code": False}
         )
         for adapter_path in fuse_adapters:
-            load_adapters(model_obj, adapter_path)
+            load_adapters(model_obj, model_to_load(adapter_path))
             mx.eval(model_obj.parameters())
             fused_layers = [
                 (name, module.fuse())

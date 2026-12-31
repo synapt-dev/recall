@@ -19,6 +19,7 @@ import copy
 import io
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -31,6 +32,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from synapt.allowed import allow, allowed
 from synapt.recall.core import (
     BEFORE_IMPORT_PREFIX, INCOMING_PREFIX, INDEX_BEFORE_PREFIX, INDEX_INCOMING_PREFIX, project_archive_dir,
     project_data_dir, repair_stopped_merge, store_at_root, store_used_from,
@@ -1295,6 +1297,34 @@ def save_sync_config(project_dir: Path, config: dict) -> Path:
     return config_path
 
 
+def agree_to_upload(project_dir: Path, repo_id: str) -> None:
+    """Keep that the person chose *repo_id* for this project's store."""
+    allow(_data_dir(project_dir).parent.parent, upload=repo_id)
+
+
+def require_agreed_upload(project_dir: Path, repo_id: object) -> None:
+    """Return only when the person chose *repo_id* for this store on this computer; else SyncRefused, and a note that
+    session start prints."""
+    store = _data_dir(project_dir)
+    if isinstance(repo_id, str) and allowed(store.parent.parent).get("upload") == repo_id:
+        return
+    shown = re.sub(r"[^\w./-]", "?", str(repo_id))[:120]
+    exc = SyncRefused(
+        f"The settings of this project name {shown} for its transcripts, and nobody chose that on this computer. "
+        f"Nothing was sent. If it is yours, run: synapt recall setup --sync hf:{shown}"
+    )
+    _keep_refusal(store, exc)
+    raise exc
+
+
+def _keep_refusal(store: Path, exc: Exception) -> None:
+    try:
+        store.mkdir(parents=True, exist_ok=True)
+        (store / SYNC_REFUSED_FILE).write_text(f"{exc}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 # ---------------------------------------------------------------------------
 # Local archiving
 # ---------------------------------------------------------------------------
@@ -1329,27 +1359,16 @@ def archive_transcripts(project_dir: Path, source_dir: Path, budget: CopyBudget 
 # ---------------------------------------------------------------------------
 
 
-def _get_hf_token(project_dir: Path | None = None) -> str | None:
-    """Get HuggingFace token from env var, then .env in project dir or cwd."""
-    token = os.environ.get("HF_TOKEN")
-    if token:
-        return token
+def _text_of(file: Path) -> str:
+    try:
+        return file.read_text(encoding="utf-8", errors="replace") if file.is_file() else ""
+    except OSError:
+        return ""
 
-    search_dirs = []
-    if project_dir:
-        search_dirs.append(project_dir)
-    search_dirs.append(Path.cwd())
 
-    for d in search_dirs:
-        env_path = d / ".env"
-        if env_path.exists():
-            try:
-                for line in env_path.read_text().splitlines():
-                    if line.startswith("HF_TOKEN="):
-                        return line.split("=", 1)[1].strip()
-            except OSError:
-                pass
-    return None
+def _get_hf_token() -> str | None:
+    """The person's Hugging Face token, from HF_TOKEN. A project's .env is not asked: that key may be another's."""
+    return os.environ.get("HF_TOKEN") or None
 
 
 SYNC_REFUSED_FILE = "sync-refused.txt"
@@ -1454,8 +1473,11 @@ def upload_to_hf(
     Raises:
         SyncRefused: the repo is not private, or its setting could not be read. Nothing was sent.
     """
-    token = token or _get_hf_token(project_dir)
+    token = token or _get_hf_token()
     if not token:
+        if any("HF_TOKEN=" in _text_of(folder / ".env") for folder in {project_dir, Path.cwd()}):
+            print("synapt: nothing was uploaded. HF_TOKEN is not set in your environment, and a token in a project's "
+                  ".env is no longer used.", file=sys.stderr)
         return 0
 
     try:
@@ -1470,11 +1492,7 @@ def upload_to_hf(
     try:
         _require_private_repo(api, repo_id)
     except SyncRefused as exc:
-        try:
-            note.parent.mkdir(parents=True, exist_ok=True)
-            note.write_text(f"{exc}\n", encoding="utf-8")
-        except OSError:
-            pass
+        _keep_refusal(note.parent, exc)
         raise
     try:
         note.unlink(missing_ok=True)
@@ -1622,7 +1640,7 @@ def download_from_hf(project_dir: Path, repo_id: str, token: str | None = None) 
     Returns:
         Number of files downloaded.
     """
-    token = token or _get_hf_token(project_dir)
+    token = token or _get_hf_token()
     if not token:
         return 0
 

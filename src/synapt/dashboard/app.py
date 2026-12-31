@@ -45,6 +45,7 @@ from synapt.recall.channel import (
 )
 from synapt.recall.registry import list_agents as _registry_list_agents
 from synapt.recall.session_start import _pid_alive
+from synapt.starting import own_python
 
 _MD = _md.Markdown(extensions=["fenced_code", "tables", "nl2br"])
 
@@ -591,9 +592,7 @@ def _background_command(
     allow_hosts: tuple[str, ...] = (),
 ) -> list[str]:
     """Build the detached child command for the dashboard server."""
-    command = [
-        sys.executable,
-        "-m",
+    command = own_python(
         "synapt.cli",
         "dashboard",
         "--foreground",
@@ -602,7 +601,7 @@ def _background_command(
         "--port",
         str(port),
         "--no-open",
-    ]
+    )
     for name in allow_hosts:
         command.extend(("--allow-host", name))
     if tmux_session is not None:

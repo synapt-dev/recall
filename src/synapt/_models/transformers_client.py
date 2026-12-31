@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 
 from .base import Message, ModelClient
-from ._utils import fix_bare_json, read_adapter_config
+from ._utils import fix_bare_json, model_to_load, read_adapter_config
 
 logger = logging.getLogger(__name__)
 
@@ -73,10 +73,12 @@ class TransformersClient(ModelClient):
 
         device = _resolve_device(self._device)
 
+        name, model = model, model_to_load(model)
+
         # Detect PEFT adapter: local directory or HuggingFace repo
         adapter_cfg = read_adapter_config(model)
         if adapter_cfg is not None:
-            base_model_name = adapter_cfg.get("base_model_name_or_path", "google/flan-t5-base")
+            base_model_name = model_to_load(adapter_cfg.get("base_model_name_or_path", "google/flan-t5-base"))
             logger.info("Loading %s + LoRA adapter %s on %s", base_model_name, model, device)
 
             from peft import PeftModel
@@ -91,7 +93,7 @@ class TransformersClient(ModelClient):
         model_obj = model_obj.to(device)
         model_obj.eval()
 
-        _MODEL_CACHE[model] = (model_obj, tokenizer, device)
+        _MODEL_CACHE[name] = (model_obj, tokenizer, device)
         return model_obj, tokenizer, device
 
     def chat(

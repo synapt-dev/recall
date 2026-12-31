@@ -671,10 +671,9 @@ def dev_store_in_git(left: Path, name: str) -> Path:
 
 
 @pytest.mark.parametrize("start", ["top", "inside"])
-@pytest.mark.parametrize("kind", ["submodule", "separate"])
-def test_a_store_made_before_beside_the_git_folder_is_still_used_and_not_named(base, home, monkeypatch, capsys, kind,
-                                                                                start):
-    top, _, left = own_git_folder(base, kind)
+def test_a_store_made_before_beside_a_submodules_git_folder_is_still_used_and_not_named(base, home, monkeypatch, capsys,
+                                                                                         start):
+    top, _, left = own_git_folder(base, "submodule")
     old = dev_store_in_git(left, top.name)
     before = files_of(old)
     assert resolved(top if start == "top" else top / "pkg", monkeypatch) == old
@@ -683,16 +682,27 @@ def test_a_store_made_before_beside_the_git_folder_is_still_used_and_not_named(b
     assert stores_under(base) == [left.relative_to(base).as_posix()]
 
 
+@pytest.mark.parametrize("start", ["top", "inside"])
+def test_a_store_beside_a_separate_git_folder_that_names_no_checkout_is_left_alone(base, home, monkeypatch, start):
+    """--separate-git-dir leaves no word in the git folder of the checkout it is for, so any .git file could name it."""
+    top, _, left = own_git_folder(base, "separate")
+    old = dev_store_in_git(left, top.name)
+    before = files_of(old)
+    assert resolved(top if start == "top" else top / "pkg", monkeypatch) == top / ".synapt" / "recall"
+    assert files_of(old) == before
+
+
 @pytest.mark.parametrize("kind", ["submodule", "separate"])
-def test_a_store_above_wins_over_the_one_beside_the_git_folder_and_one_line_names_it(base, home, monkeypatch, capsys,
-                                                                                      kind):
+def test_a_store_above_wins_over_the_one_beside_the_git_folder_and_one_line_names_a_submodules(base, home, monkeypatch,
+                                                                                                capsys, kind):
     top, around, left = own_git_folder(base, kind)
     old = dev_store_in_git(left, top.name)
     used = seed_store(around)
     assert resolved(top / "pkg", monkeypatch) == used
     project_data_dir()
     lines = [x for x in capsys.readouterr().err.splitlines() if x.startswith("recall:")]
-    assert lines == [f"recall: using the store at {used}, the nearest on the way up; another store is at {old}."]
+    named = [f"recall: using the store at {used}, the nearest on the way up; another store is at {old}."]
+    assert lines == (named if kind == "submodule" else [])
 
 
 def test_a_journal_write_in_a_submodule_goes_on_into_the_store_made_before(base):

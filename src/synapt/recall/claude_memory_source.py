@@ -73,9 +73,9 @@ def _claude_memory_dir(gripspace_root: Path) -> Path:
         if candidate.is_dir():
             return candidate
     if not candidates:
-        # The one folder of a long path belongs to another project. Its memory
-        # is not ours, so the answer is a path that no project has.
-        cut = project_slug(gripspace_root)[:_CLAUDE_NAME_LIMIT]
+        # The folder belongs to another project too. Its memory is not ours,
+        # so the answer is a path that no project has: no name holds a space.
+        cut = project_slug(gripspace_root)[:_CLAUDE_NAME_LIMIT] + " shared"
         return claude_projects_roots(relative_to=gripspace_root)[0] / cut / "memory"
     return candidates[0]
 

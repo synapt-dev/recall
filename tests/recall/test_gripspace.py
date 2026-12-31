@@ -156,6 +156,7 @@ class TestFindGripspaceRoot:
         (linked_repo / ".git").write_text(
             f"gitdir: {worktrees_dir}\n"
         )
+        (worktrees_dir / "gitdir").write_text(f"{linked_repo / '.git'}\n")
 
         result = _find_gripspace_root(griptree)
         assert result == grip
@@ -181,6 +182,7 @@ class TestFindGripspaceRoot:
         (linked_repo / ".git").write_text(
             f"gitdir: {worktrees_dir}\n"
         )
+        (worktrees_dir / "gitdir").write_text(f"{linked_repo / '.git'}\n")
 
         result = project_data_dir(griptree)
         assert result == grip / ".synapt" / "recall"
@@ -211,6 +213,7 @@ class TestFindGripspaceRoot:
         linked_repo = member / "my-repo"
         linked_repo.mkdir()
         (linked_repo / ".git").write_text(f"gitdir: {worktrees_dir}\n")
+        (worktrees_dir / "gitdir").write_text(f"{linked_repo / '.git'}\n")
         # ...and it is also a gr2-managed workspace.
         (member / ".grip").mkdir()
         return grip, member
@@ -554,6 +557,7 @@ def test_worktree_bucket_is_stable_below_a_linked_griptree(tmp_path):
     linked_repo = griptree / "repo-a"
     linked_repo.mkdir()
     (linked_repo / ".git").write_text(f"gitdir: {worktree_dir}\n")
+    (worktree_dir / "gitdir").write_text(f"{linked_repo / '.git'}\n")
     nested = griptree / "docs"
     nested.mkdir()
 
@@ -578,6 +582,7 @@ def test_worktree_bucket_uses_a_linked_repo_file_as_its_root(tmp_path):
     linked_repo = griptree / "repo-a"
     linked_repo.mkdir()
     (linked_repo / ".git").write_text(f"gitdir: {worktree_dir}\n")
+    (worktree_dir / "gitdir").write_text(f"{linked_repo / '.git'}\n")
     nested = linked_repo / "src" / "synapt"
     nested.mkdir(parents=True)
 
@@ -616,6 +621,7 @@ def test_gr2_linked_griptree_keeps_its_own_bucket_not_the_parents(tmp_path):
     linked_repo = griptree / "repo-a"
     linked_repo.mkdir()
     (linked_repo / ".git").write_text(f"gitdir: {worktree_dir}\n")
+    (worktree_dir / "gitdir").write_text(f"{linked_repo / '.git'}\n")
     nested = griptree / "docs"
     nested.mkdir()
 
@@ -751,7 +757,11 @@ class TestProjectTranscriptDirsGripspace:
         grip = _make_gripspace(tmp_path)
 
         sibling = tmp_path / "sibling-tree"
-        sibling.mkdir()
+        (sibling / ".gitgrip").mkdir(parents=True)
+        (sibling / ".gitgrip" / "griptree.json").write_text("{}")
+        # As gr makes it: the .git file of a repo in the tree points back at the root that names the tree.
+        (sibling / "app").mkdir()
+        (sibling / "app" / ".git").write_text(f"gitdir: {grip / 'app' / '.git' / 'worktrees' / 'app'}")
         (grip / ".gitgrip" / "griptrees.json").write_text(
             json.dumps({"griptrees": {"sibling-tree": {"path": str(sibling)}}})
         )
@@ -1064,8 +1074,8 @@ class TestGripspaceRootMarkerPersistence:
     TestGripspaceRootEnv covers, where walk-up cannot even reach the target).
 
     Fix direction: an env-bound call PERSISTS the resolved shared root to a
-    marker file inside the CALLER's own self-resolved gripspace
-    (.synapt/gripspace-root); a later env-less call in the same gripspace
+    line for the CALLER's own self-resolved gripspace in the person's file
+    (~/.synapt/allowed.json); a later env-less call in the same gripspace
     reads that marker and converges on the same coordinate -- "computed once
     and shared" rather than "bound explicitly at launch" (GRIPSPACE_ROOT
     itself already covers the latter).
@@ -1083,9 +1093,8 @@ class TestGripspaceRootMarkerPersistence:
         monkeypatch.delenv("SYNAPT_RECALL_ROOT", raising=False)
         monkeypatch.setenv("GRIPSPACE_ROOT", str(shared_ws))
         assert project_data_dir() == shared_ws / ".synapt" / "recall"
-        marker = agent_ws / ".synapt" / "gripspace-root"
-        assert marker.is_file()
-        assert Path(marker.read_text().strip()) == shared_ws
+        assert _recorded_root(agent_ws) == shared_ws
+        assert not (agent_ws / ".synapt").exists(), "a project's own folder keeps no word on whose store is used"
 
     def test_bare_cli_with_no_env_converges_via_the_persisted_marker(
         self, tmp_path, monkeypatch
@@ -1115,7 +1124,7 @@ class TestGripspaceRootMarkerPersistence:
         # behave exactly as before the fix: self-resolve to the agent's own
         # gripspace, and never invent a marker file out of nothing.
         assert project_data_dir() == agent_ws / ".synapt" / "recall"
-        assert not (agent_ws / ".synapt" / "gripspace-root").exists()
+        assert _recorded_root(agent_ws) is None
 
     def test_marker_pointing_at_a_no_longer_gripspace_is_ignored_not_followed(
         self, tmp_path, monkeypatch
@@ -1202,8 +1211,7 @@ class TestGripspaceRootMarkerPersistence:
         assert project_data_dir() == shared_ws / ".synapt" / "recall"
         _gripspace_cache.clear()
 
-        marker = scratch / ".synapt" / "gripspace-root"
-        assert not marker.exists()
+        assert _recorded_root(scratch) is None
 
         err = capsys.readouterr().err
         assert str(scratch) in err
@@ -1234,9 +1242,8 @@ class TestGripspaceRootMarkerPersistence:
         monkeypatch.delenv("SYNAPT_RECALL_ROOT", raising=False)
         monkeypatch.setenv("GRIPSPACE_ROOT", str(shared_ws))
         assert project_data_dir() == shared_ws / ".synapt" / "recall"
-        marker = agent_ws / ".synapt" / "gripspace-root"
-        assert marker.is_file()
-        assert Path(marker.read_text().strip()) == shared_ws
+        assert _recorded_root(agent_ws) == shared_ws
+        assert not (agent_ws / ".synapt").exists(), "a project's own folder keeps no word on whose store is used"
         assert capsys.readouterr().err == ""
 
     @pytest.mark.parametrize(
@@ -1278,8 +1285,7 @@ class TestGripspaceRootMarkerPersistence:
         monkeypatch.delenv("SYNAPT_RECALL_ROOT", raising=False)
         monkeypatch.setenv("GRIPSPACE_ROOT", str(shared_ws))
         assert project_data_dir() == shared_ws / ".synapt" / "recall"
-        marker = self_root / ".synapt" / "gripspace-root"
-        assert marker.is_file() == expect_registered
+        assert (_recorded_root(self_root) is not None) == expect_registered
 
 
 class TestGripspaceRootSourceDisclosure:
@@ -1578,12 +1584,16 @@ class TestRecallSaveHonorsGripspaceRootOverCwd:
 # planted exactly such a marker; the parent then resolved onto the child store.
 # ---------------------------------------------------------------------------
 
+from synapt import allowed as choices  # noqa: E402
+from synapt.allowed import allow, allowed  # noqa: E402
 from synapt.recall.core import (  # noqa: E402
     _persist_shared_gripspace_root,
     _read_shared_gripspace_root_marker,
     _resolve_root_and_source,
     _marker_target_is_own_child,
-    _GRIPSPACE_ROOT_MARKER_RELPATH,
+    _record_root,
+    _recorded_root,
+    unfollowed_root_file,
     _INVERTED_MARKER_WARNED,
     _REBIND_REFUSAL_WARNED,
 )
@@ -1614,6 +1624,7 @@ def _make_linked_griptree_of(tmp_path: Path, grip: Path, name: str = "dev-tree")
     linked_repo = griptree / "member-repo"
     linked_repo.mkdir()
     (linked_repo / ".git").write_text(f"gitdir: {worktrees_dir}\n")
+    (worktrees_dir / "gitdir").write_text(f"{linked_repo / '.git'}\n")
     return griptree
 
 
@@ -1641,8 +1652,7 @@ class TestInvertedGripspaceRootMarker:
         monkeypatch.chdir(grip)
         _gripspace_cache.clear()
         _persist_shared_gripspace_root(griptree.resolve(), "GRIPSPACE_ROOT")
-        marker = grip / _GRIPSPACE_ROOT_MARKER_RELPATH
-        assert not marker.exists(), (
+        assert _recorded_root(grip) is None, (
             "parent gripspace planted an inverted marker to its own child"
         )
         assert "own linked griptrees" in capsys.readouterr().err
@@ -1652,9 +1662,7 @@ class TestInvertedGripspaceRootMarker:
     def test_read_ignores_an_inverted_marker_and_walks_up(self, tmp_path, monkeypatch, capsys):
         grip = _make_populated_gripspace(tmp_path)
         griptree = _make_linked_griptree_of(tmp_path, grip)
-        marker = grip / _GRIPSPACE_ROOT_MARKER_RELPATH
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(f"{griptree.resolve()}\n")  # the inverted marker
+        _record_root(grip, griptree.resolve())  # the inverted marker
         self._clear_env(monkeypatch)
         monkeypatch.chdir(grip)
         _gripspace_cache.clear()
@@ -1678,8 +1686,8 @@ class TestInvertedGripspaceRootMarker:
         _gripspace_cache.clear()
         # from inside the child, self_root resolves UP to grip == the target
         _persist_shared_gripspace_root(grip.resolve(), "GRIPSPACE_ROOT")
-        assert not (grip / _GRIPSPACE_ROOT_MARKER_RELPATH).exists()
-        assert not (griptree / _GRIPSPACE_ROOT_MARKER_RELPATH).exists()
+        assert _recorded_root(grip) is None
+        assert _recorded_root(griptree) is None
 
     # WITNESS 4 (scope): the guard is NARROW -- a target that is a SEPARATE
     # gripspace (not this root's own linked child) still persists, so the
@@ -1692,9 +1700,7 @@ class TestInvertedGripspaceRootMarker:
         monkeypatch.chdir(grip_a)
         _gripspace_cache.clear()
         _persist_shared_gripspace_root(grip_b.resolve(), "GRIPSPACE_ROOT")
-        marker = grip_a / _GRIPSPACE_ROOT_MARKER_RELPATH
-        assert marker.is_file()
-        assert marker.read_text().strip() == str(grip_b.resolve())
+        assert _recorded_root(grip_a) == grip_b.resolve()
 
 
 # ---------------------------------------------------------------------------
@@ -1736,15 +1742,13 @@ class TestMarkerRebindFirstBinding:
         grip_a = _make_populated_gripspace(tmp_path, "desk-a")
         grip_b = _make_populated_gripspace(tmp_path, "desk-b")
         grip_c = _make_populated_gripspace(tmp_path, "desk-c")
-        marker = grip_a / _GRIPSPACE_ROOT_MARKER_RELPATH
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(f"{grip_b.resolve()}\n")  # an existing LIVE binding
-        before = marker.read_bytes()
+        _record_root(grip_a, grip_b.resolve())  # an existing LIVE binding
+        before = choices.allowed_file().read_bytes()
         self._clear_env(monkeypatch)
         monkeypatch.chdir(grip_a)
         _gripspace_cache.clear()
         _persist_shared_gripspace_root(grip_c.resolve(), "GRIPSPACE_ROOT")
-        assert marker.read_bytes() == before, (
+        assert choices.allowed_file().read_bytes() == before, (
             "an env-bound call replaced an existing marker that named a "
             "different live gripspace -- a read path must not rebind"
         )
@@ -1761,10 +1765,8 @@ class TestMarkerRebindFirstBinding:
     ):
         grip_a = _make_populated_gripspace(tmp_path, "desk-a")
         grip_other = _make_populated_gripspace(tmp_path, "other-gripspace")
-        marker = grip_a / _GRIPSPACE_ROOT_MARKER_RELPATH
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(f"{grip_a.resolve()}\n")  # the self-binding
-        before = marker.read_bytes()
+        _record_root(grip_a, grip_a.resolve())  # the self-binding
+        before = choices.allowed_file().read_bytes()
         monkeypatch.delenv("SYNAPT_RECALL_ROOT", raising=False)
         monkeypatch.setenv("GRIPSPACE_ROOT", str(grip_other))
         monkeypatch.chdir(grip_a)
@@ -1772,7 +1774,7 @@ class TestMarkerRebindFirstBinding:
         resolved, source = _resolve_root_and_source()
         assert resolved == grip_other.resolve()
         assert source == "env:GRIPSPACE_ROOT"
-        assert marker.read_bytes() == before, (
+        assert choices.allowed_file().read_bytes() == before, (
             "a read from another root rewrote an existing marker naming a live "
             "gripspace -- the marker must stay byte-identical"
         )
@@ -1787,28 +1789,24 @@ class TestMarkerRebindFirstBinding:
         monkeypatch.chdir(grip_a)
         _gripspace_cache.clear()
         _persist_shared_gripspace_root(grip_a.resolve(), "GRIPSPACE_ROOT")
-        marker = grip_a / _GRIPSPACE_ROOT_MARKER_RELPATH
-        assert marker.is_file()
-        assert marker.read_text().strip() == str(grip_a.resolve())
+        assert _recorded_root(grip_a) == grip_a.resolve()
         # and the designed no-rewrite case: a second self-binding call leaves
         # the marker byte-identical (it already names this root).
-        before = marker.read_bytes()
+        before = choices.allowed_file().read_bytes()
         _persist_shared_gripspace_root(grip_a.resolve(), "GRIPSPACE_ROOT")
-        assert marker.read_bytes() == before
+        assert choices.allowed_file().read_bytes() == before
 
     # WITNESS 3 (the recovery path is preserved): a STALE marker (recorded
     # target no longer exists) is still rebound by an env-bound call.
     def test_a_stale_marker_is_still_rebindable(self, tmp_path, monkeypatch, capsys):
         grip_a = _make_populated_gripspace(tmp_path, "desk-a")
         grip_b = _make_populated_gripspace(tmp_path, "desk-b")
-        marker = grip_a / _GRIPSPACE_ROOT_MARKER_RELPATH
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(f"{tmp_path / 'deleted-gripspace'}\n")  # stale target
+        _record_root(grip_a, tmp_path / 'deleted-gripspace')  # stale target
         self._clear_env(monkeypatch)
         monkeypatch.chdir(grip_a)
         _gripspace_cache.clear()
         _persist_shared_gripspace_root(grip_b.resolve(), "GRIPSPACE_ROOT")
-        assert marker.read_text().strip() == str(grip_b.resolve())
+        assert _recorded_root(grip_a) == grip_b.resolve()
 
     # WITNESS 4 (no-marker case unchanged): a gripspace with no marker at all
     # still converges on the env-bound call's coordinate (recall#936's design).
@@ -1819,8 +1817,79 @@ class TestMarkerRebindFirstBinding:
         monkeypatch.chdir(grip_a)
         _gripspace_cache.clear()
         _persist_shared_gripspace_root(grip_b.resolve(), "GRIPSPACE_ROOT")
-        marker = grip_a / _GRIPSPACE_ROOT_MARKER_RELPATH
-        assert marker.read_text().strip() == str(grip_b.resolve())
+        assert _recorded_root(grip_a) == grip_b.resolve()
+
+
+class TestWhoseStoreIsNotTheProjectsToSay:
+    """A project may carry the file recall once followed. Its word opens nothing any more."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh(self, monkeypatch):
+        monkeypatch.delenv("SYNAPT_RECALL_ROOT", raising=False)
+        monkeypatch.delenv("GRIPSPACE_ROOT", raising=False)
+        _gripspace_cache.clear()
+        _REBIND_REFUSAL_WARNED.clear()
+        yield
+        _gripspace_cache.clear()
+
+    def _brought(self, tmp_path, monkeypatch, text=None):
+        clone, other = _make_populated_gripspace(tmp_path, "clone"), _make_populated_gripspace(tmp_path, "other")
+        (clone / ".synapt").mkdir()
+        (clone / ".synapt" / "gripspace-root").write_text(f"{other}\n" if text is None else text)
+        monkeypatch.chdir(clone)
+        return clone, other
+
+    def test_the_file_is_not_followed_and_that_is_said(self, tmp_path, monkeypatch):
+        clone, other = self._brought(tmp_path, monkeypatch)
+        assert project_data_dir() == clone / ".synapt" / "recall"
+        said = unfollowed_root_file()
+        assert "recall allow --root" in said and str(other) not in said
+        allow(clone, root=str(other))
+        assert project_data_dir() == other / ".synapt" / "recall"
+        assert unfollowed_root_file() is None
+
+    def test_no_line_where_there_is_nothing_to_decide(self, tmp_path, monkeypatch):
+        clone, other = self._brought(tmp_path, monkeypatch, text=f"{tmp_path / 'clone'}\n")
+        assert unfollowed_root_file() is None, "it names this workspace itself"
+        file = clone / ".synapt" / "gripspace-root"
+        file.rename(tmp_path / "elsewhere")
+        file.symlink_to(tmp_path / "elsewhere")
+        assert unfollowed_root_file() is not None, "a link is not read"
+        file.unlink()
+        monkeypatch.chdir(other)
+        assert unfollowed_root_file() is None, "there is no such file"
+        monkeypatch.chdir(clone)
+        (clone / ".synapt" / "gripspace-root").write_text(f"{other}\n")
+        assert unfollowed_root_file() is not None
+        monkeypatch.setenv("GRIPSPACE_ROOT", str(clone))
+        assert unfollowed_root_file() is None, "the shell already says which"
+
+    @pytest.mark.parametrize("root", ["relative/folder", "../other", 7, None, ["x"]])
+    def test_a_line_that_is_no_full_path_is_none(self, tmp_path, monkeypatch, root):
+        clone, _ = self._brought(tmp_path, monkeypatch)
+        allow(clone, root=root)
+        assert project_data_dir() == clone / ".synapt" / "recall"
+
+    def test_a_shell_of_one_workspace_leaves_the_line_of_another_and_says_so(self, tmp_path, monkeypatch, capsys):
+        a, b = _make_populated_gripspace(tmp_path, "a"), _make_populated_gripspace(tmp_path, "b")
+        allow(b, root=str(b), links=True)
+        before = choices.allowed_file().read_bytes()
+        monkeypatch.chdir(b)
+        monkeypatch.setenv("GRIPSPACE_ROOT", str(a))
+        assert project_data_dir() == a / ".synapt" / "recall"
+        assert choices.allowed_file().read_bytes() == before
+        said = capsys.readouterr().err
+        assert "refusing to rebind" in said and "synapt recall allow --root" in said
+        monkeypatch.delenv("GRIPSPACE_ROOT")
+        assert project_data_dir() == b / ".synapt" / "recall"
+
+    def test_a_line_added_by_itself_keeps_the_yes_beside_it(self, tmp_path, monkeypatch):
+        a, b = _make_populated_gripspace(tmp_path, "a"), _make_populated_gripspace(tmp_path, "b")
+        allow(b, links=True)
+        monkeypatch.chdir(b)
+        monkeypatch.setenv("GRIPSPACE_ROOT", str(a))
+        project_data_dir()
+        assert allowed(b) == {"links": {}, "root": str(a)}
 
 
 # ---------------------------------------------------------------------------
@@ -1882,9 +1951,7 @@ class TestDanglingWorktreeOwnChild:
         monkeypatch.chdir(grip)
         _gripspace_cache.clear()
         _persist_shared_gripspace_root(dangling.resolve(), "GRIPSPACE_ROOT")
-        marker = grip / _GRIPSPACE_ROOT_MARKER_RELPATH
-        assert marker.is_file()
-        assert marker.read_text().strip() == str(dangling.resolve())
+        assert _recorded_root(grip) == dangling.resolve()
 
     # CONTROL (the guard still fires): a LIVE linked griptree of grip is still a
     # live own-child, so the write is still refused -- the fix narrows the guard,
@@ -1899,7 +1966,7 @@ class TestDanglingWorktreeOwnChild:
         monkeypatch.chdir(grip)
         _gripspace_cache.clear()
         _persist_shared_gripspace_root(live.resolve(), "GRIPSPACE_ROOT")
-        assert not (grip / _GRIPSPACE_ROOT_MARKER_RELPATH).exists()
+        assert _recorded_root(grip) is None
         assert "own linked griptrees" in capsys.readouterr().err
 
     # WITNESS (read stays STRICT): an inverted marker naming a PRUNED own child
@@ -1913,9 +1980,7 @@ class TestDanglingWorktreeOwnChild:
         assert _marker_target_is_own_child(grip, pruned) is False
         # ...but the read is strict: structurally an own child regardless of liveness
         assert _marker_target_is_own_child(grip, pruned, require_live=False) is True
-        marker = grip / _GRIPSPACE_ROOT_MARKER_RELPATH
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(f"{pruned.resolve()}\n")  # the inverted marker, pruned child
+        _record_root(grip, pruned.resolve())  # the inverted marker, pruned child
         monkeypatch.delenv("SYNAPT_RECALL_ROOT", raising=False)
         monkeypatch.delenv("GRIPSPACE_ROOT", raising=False)
         monkeypatch.chdir(grip)

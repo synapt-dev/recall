@@ -172,8 +172,10 @@ def _dev_serve():
     def start_child():
         nonlocal child
         child_stop.clear()
+        from synapt.starting import own_python
+
         # Spawn ourselves without --dev to run the actual server
-        cmd = [sys.executable, "-m", "synapt.server"]
+        cmd = own_python("synapt.server")
         child = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,

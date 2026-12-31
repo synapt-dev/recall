@@ -66,7 +66,10 @@ from datetime import datetime
 from pathlib import Path
 
 from synapt._models._utils import error_kind_line, error_reason, error_trace, sqlite_error_text
+from synapt.allowed import NotAllowed, allow, allowed, allowed_file, has_store
+from synapt.ask_git import ask_git, checkout_holding
 from synapt.recall._transcript_line import read_entry
+from synapt.starting import WITHOUT_THE_FOLDER, own_python, program
 from synapt.recall.core import (
     atomic_json_write,
     format_size,
@@ -82,6 +85,7 @@ from synapt.recall.core import (
     project_transcript_dir,
     project_transcript_dirs,
     all_worktree_archive_dirs,
+    chat_folders_left_out,
     _gripspace_has_registered_repo,
     _is_real_user_message,
     _extract_user_text,
@@ -257,8 +261,8 @@ def _ensure_gitignore(project_dir: Path, store: Path) -> str:
     problems = [_ignore_from_inside(store.parent), _add_to_gitignore(project_dir)]
     here = next(folder for folder in (store, *store.parents) if folder.is_dir())
     try:
-        asked = subprocess.run(["git", "-C", str(here), "check-ignore", "-q", str(store / "x")], capture_output=True, timeout=10)
-        ignored = asked.returncode in (0, 128)  # 128: not in a repository
+        asked = ask_git(here, "check-ignore", "-q", os.path.join(os.path.realpath(store), "x"), timeout=10)
+        ignored = asked is None or asked.returncode in (0, 128)  # 128: git takes it for no repository
     except (OSError, subprocess.SubprocessError):
         ignored = not all(problems)
     if ignored:
@@ -603,7 +607,7 @@ def _newest_source_file(project_dir: Path) -> Path | None:
 # quietly -- the caller who wins does the work, exactly like the old inline
 # non-blocking acquire behaved.
 _BACKGROUND_COLD_REFRESH_SCRIPT = (
-    "import sys\n"
+    WITHOUT_THE_FOLDER + "\n"
     "from pathlib import Path\n"
     "from synapt.recall.cli import (\n"
     "    _acquire_build_lock, _release_build_lock, _archive_and_build_locked, project_data_dir,\n"
@@ -2322,6 +2326,8 @@ def cmd_build(args: argparse.Namespace) -> None:
 
     if not source_dirs and not args.chatgpt_archive:
         auto_dirs = project_transcript_dirs()
+        for line in chat_folders_left_out():
+            print(f"[build] {line}", file=sys.stderr)
         if auto_dirs:
             source_dirs = auto_dirs
             for td in auto_dirs:
@@ -2433,7 +2439,7 @@ def cmd_why(args: argparse.Namespace) -> None:
     from synapt.recall.why import why
 
     try:
-        root = args.repo_root or code_git._run_git(".", ["rev-parse", "--show-toplevel"]).strip()
+        root = args.repo_root or code_git.top_of(".")
         index_dir = _resolve_index_dir(args)
         has_index = (
             (index_dir / "recall.db").exists()
@@ -3855,15 +3861,16 @@ def cmd_rescrub(args: argparse.Namespace) -> None:
 
 def _sync_after_rebuild(project: Path) -> None:
     """Push new transcripts to HF if sync is configured and debounce allows."""
-    from synapt.recall.archive import SyncRefused, load_sync_config, upload_to_hf, should_sync
+    from synapt.recall.archive import SyncRefused, load_sync_config, require_agreed_upload, should_sync, upload_to_hf
 
     config = load_sync_config(project)
     sync = config.get("sync", {})
     if sync.get("provider") == "hf" and sync.get("auto_sync") and sync.get("repo_id"):
-        if not should_sync(project):
-            return
         extra = sync.get("extra_files", [])
         try:
+            require_agreed_upload(project, sync["repo_id"])
+            if not should_sync(project):
+                return
             uploaded = upload_to_hf(project, sync["repo_id"], extra_files=extra)
         except SyncRefused as exc:
             print(f"synapt: sync refused. {exc}", file=sys.stderr)
@@ -5139,9 +5146,10 @@ def generate_startup_context(
             gh_env = dict(os.environ)
             gh_env.setdefault("GH_TELEMETRY", "false")
             pr_result = _sp.run(
-                ["gh", "pr", "list", "--head", branch, "--state", "open",
+                [program("gh"), "pr", "list", "--head", branch, "--state", "open",
                  "--json", "number,title,reviews,url", "--limit", "1"],
                 capture_output=True, text=True, timeout=10, env=gh_env,
+                cwd=checkout_holding(project),  # gh asks git, in the folder gh is started in
             )
             if pr_result.returncode == 0 and pr_result.stdout.strip() not in ("", "[]"):
                 import json as _json
@@ -5698,7 +5706,7 @@ def _spawn_session_start_catchup(project: Path) -> bool:
     if not project_transcript_dirs(project):
         return False
     subprocess.Popen(
-        [sys.executable, "-m", "synapt.recall.cli", "catchup", "--no-build"],
+        own_python("synapt.recall.cli", "catchup", "--no-build"),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
@@ -5738,10 +5746,16 @@ def cmd_hook(args: argparse.Namespace) -> None:
 
     # Opt-out check: a no-auto-capture from the working folder up to the checkout's top, or in the store in use.
     # Said, not silent: session start prints one line and nothing else, and writes nothing.
-    stop = capture_stop()
-    if stop is None and event == "precompact":
-        # It keeps the chats of the project the session started in, so a no there holds wherever the session stands now.
-        stop = capture_stop(_precompact_project(payload))
+    # It is also the first word about the store: a refused one is said where the session sees it.
+    try:
+        stop = capture_stop()
+        if stop is None and event == "precompact":
+            # It keeps the chats of the project the session started in, so a no there holds wherever the session
+            # stands now.
+            stop = capture_stop(_precompact_project(payload))
+    except NotAllowed as exc:
+        print(f"WARNING: {exc}", file=sys.stdout if event == "session-start" else sys.stderr)
+        return
     if stop is not None:
         if stop.unreadable:
             print(stop.line(), file=sys.stderr)
@@ -5818,13 +5832,23 @@ def cmd_hook(args: argparse.Namespace) -> None:
             except Exception:
                 pass
 
+        with run.phase("root_file_notice"):
+            try:
+                from synapt.recall.core import unfollowed_root_file
+                line = unfollowed_root_file()
+                if line:
+                    banners.append(f"WARNING: {line}")
+            except Exception:
+                pass
+
         with run.phase("sync_refused_notice"):
             try:
                 from synapt.recall.archive import SYNC_REFUSED_FILE, load_sync_config
                 note = project_data_dir(project) / SYNC_REFUSED_FILE
                 if note.exists() and load_sync_config(project).get("sync", {}).get("auto_sync"):
-                    banners.append(f"WARNING: sync refused. {note.read_text(encoding='utf-8').strip()} "
-                                   "(this line goes away after a sync that passes: synapt recall sync push)")
+                    # Not its text: the file stands in the project, so its words may be somebody else's.
+                    banners.append("WARNING: the last sync of this project was refused and nothing was sent. For the "
+                                   "reason, and to make this line go away, run: synapt recall sync push")
             except Exception:
                 pass
 
@@ -6191,6 +6215,7 @@ def _setup_not_done_lines(mcp_done: bool, hooks_done: bool) -> list[str]:
 def cmd_setup(args: argparse.Namespace) -> None:
     """Build the project index and gitignore .synapt/. --register-mcp and --install-hooks add the two edits outside it."""
     from synapt.recall.archive import (
+        agree_to_upload,
         load_sync_config,
         save_sync_config,
         download_from_hf,
@@ -6247,6 +6272,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
             "extra_files": existing_sync.get("extra_files", []),
         }
         saved_at = save_sync_config(project, config)
+        agree_to_upload(project, sync_repo)
         print(f"[setup] Sync configured: HuggingFace -> {sync_repo}")
         print("  From now on a rebuild uploads new transcripts there by itself. To stop that, set "
               f'"auto_sync" to false in {saved_at}.')
@@ -6290,6 +6316,8 @@ def cmd_setup(args: argparse.Namespace) -> None:
     stats = None
 
     if not has_transcripts:
+        for line in chat_folders_left_out(project):
+            print(f"  {line}")
         print(f"  No transcripts found yet. Skipping index build.")
         print(f"  Start a Claude Code or Codex session, then run 'synapt init' again to index.")
         # An empty index, so a first search answers "No results found." instead of "no index found".
@@ -6355,7 +6383,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         else:
             try:
                 result = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=15,
+                    [program(cmd[0]), *cmd[1:]], capture_output=True, text=True, timeout=15,
                 )
                 if result.returncode == 0:
                     mcp_done = True
@@ -6439,11 +6467,40 @@ def cmd_setup(args: argparse.Namespace) -> None:
     print("=" * 50)
 
 
+def cmd_allow(args: argparse.Namespace) -> None:
+    """Keep the person's yes for one project in ~/.synapt/allowed.json, or show what is kept. Opens no store."""
+    from synapt.recall.core import _find_gripspace_root, store_used_from
+
+    here = Path(args.path or Path.cwd()).expanduser().resolve()
+    if not here.is_dir():
+        sys.exit(f"Error: no such folder: {here}")
+    # Links and uploads belong to the folder that holds the store; the root is a line of the workspace itself.
+    project = here if has_store(here) else store_used_from(here).parent.parent
+    if args.root:
+        root = Path(args.root).expanduser().resolve()
+        if not root.is_dir():
+            sys.exit(f"Error: no such folder: {root}")
+        allow(_find_gripspace_root(here) or here, root=str(root))
+    if args.links:
+        allow(project, links=True)
+    if args.upload:
+        allow(project, upload=args.upload.removeprefix("hf:"))
+    for folder in dict.fromkeys((_find_gripspace_root(here) or here, project)):
+        lines = allowed(folder)
+        links = lines.pop("links", None)
+        said = [f"{name} {json.dumps(value)}" for name, value in lines.items()]
+        if isinstance(links, dict):
+            said += [f"link {json.dumps(link)} to {json.dumps(to)}" for link, to in links.items()]
+        print(f"{folder}: " + ("".join(f"\n  {line}" for line in said) or "nothing"))
+    print(f"Kept in {allowed_file()}. To take a yes back, remove its line there.")
+
+
 def cmd_sync(args: argparse.Namespace) -> None:
     """Sync transcripts to/from HuggingFace."""
     from synapt.recall.archive import (
         SyncRefused,
         load_sync_config,
+        require_agreed_upload,
         upload_to_hf,
         download_from_hf,
     )
@@ -6458,6 +6515,12 @@ def cmd_sync(args: argparse.Namespace) -> None:
         print("Run 'synapt recall setup --sync hf:user/repo' first,", file=sys.stderr)
         print("or specify --repo user/repo.", file=sys.stderr)
         sys.exit(1)
+    if not args.repo:
+        try:
+            require_agreed_upload(project, repo_id)
+        except SyncRefused as exc:
+            print(f"Error: sync refused. {exc}", file=sys.stderr)
+            sys.exit(1)
 
     direction = args.direction or "both"
 
@@ -7047,15 +7110,19 @@ def cmd_maintenance(args: argparse.Namespace) -> None:
     try:
         from synapt.recall.config import load_config
 
-        ignored = load_config().memory_ignored_project_keys
+        config = load_config()
+        ignored, others = config.memory_ignored_project_keys, config.project_keys_ignored
     except Exception:  # noqa: BLE001 -- a config read must not break the report
-        ignored = []
+        ignored, others = [], ""
     if ignored:
         names = ", ".join(f"memory.{name}" for name in ignored)
         print(
             f"note: this project's config carries {names}; memory.* guards are host "
             "properties read from the global config only, so it is IGNORED here"
         )
+    if others:
+        print(f"note: this project's config carries {others}, IGNORED here; models and backend are read from "
+              "~/.synapt/config.json")
 
 
 def cmd_catchup(args: argparse.Namespace) -> None:
@@ -7137,7 +7204,7 @@ def cmd_catchup(args: argparse.Namespace) -> None:
             return
         try:
             subprocess.run(
-                [sys.executable, "-m", "synapt.recall.cli", "build", "--incremental"],
+                own_python("synapt.recall.cli", "build", "--incremental"),
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             try:
@@ -7153,7 +7220,7 @@ def cmd_catchup(args: argparse.Namespace) -> None:
                 print(f"[catchup] oversize catchup step failed: {error_reason(exc, ': ')}",
                       file=sys.stderr)
             subprocess.run(
-                [sys.executable, "-m", "synapt.recall.cli", "enrich", "--max-entries", "1"],
+                own_python("synapt.recall.cli", "enrich", "--max-entries", "1"),
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
         finally:
@@ -7559,6 +7626,14 @@ def make_parser(prog: str = "synapt recall") -> argparse.ArgumentParser:
     # Install hook (legacy — kept for backward compat)
     subparsers.add_parser("install-hook", help="Install global hooks (SessionStart, SessionEnd, PreCompact)")
 
+    allow_parser = subparsers.add_parser(
+        "allow", help="Say yes, for one project on this computer, to what a project cannot decide itself")
+    allow_parser.add_argument("--links", action="store_true",
+                              help="The links now in the project's store may lead out of it. Only for links you made yourself")
+    allow_parser.add_argument("--root", metavar="FOLDER", help="Use the store of that workspace from this one")
+    allow_parser.add_argument("--upload", metavar="hf:NAME/SET", help="Its transcripts may go to that dataset")
+    allow_parser.add_argument("--path", metavar="FOLDER", help="The project (default: the current folder)")
+
     rescrub_parser = subparsers.add_parser("rescrub", help="Re-scrub archived transcripts with latest secret patterns")
     rescrub_parser.add_argument("--no-rebuild", action="store_true", help="Scrub transcripts but skip index rebuild")
     rescrub_parser.add_argument("--no-embeddings", action="store_true", help="Skip embeddings during rebuild")
@@ -7732,6 +7807,13 @@ def main():
             for handler in logging.getLogger().handlers:
                 handler.addFilter(_hide_no_provider_notes)
 
+    try:
+        _run_command(args)
+    except NotAllowed as exc:
+        sys.exit(f"Error: {exc}")
+
+
+def _run_command(args: argparse.Namespace) -> None:
     if args.command == "maintain":
         cmd_maintain(args)
     elif args.command == "catchup":
@@ -7800,6 +7882,8 @@ def main():
         cmd_install_hook(args)
     elif args.command == "channel":
         cmd_channel(args)
+    elif args.command == "allow":
+        cmd_allow(args)
     elif args.command == "rescrub":
         cmd_rescrub(args)
     elif args.command == "migrate":

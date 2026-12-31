@@ -30,6 +30,8 @@ from pathlib import Path
 import os
 import subprocess
 
+from synapt.ask_git import ask_git, checkout_holding
+
 __all__ = ["BlameSpan", "FileCommit", "blame_range", "file_history"]
 
 #: ASCII unit separator — a byte that cannot collide with subject/author text.
@@ -68,19 +70,26 @@ class BlameSpan:
 _GIT_TIMEOUT_SECONDS = 30.0
 
 
+def top_of(repo: str | Path) -> str:
+    """The top of the checkout *repo* is in; ValueError outside one."""
+    top = checkout_holding(repo)
+    if top is None:
+        raise ValueError("not a git repository")
+    return str(top)
+
+
+def _from_the_top(repo: str | Path, path: str) -> str:
+    """*path*, which counts from *repo*, as it counts from the top of the checkout."""
+    return os.path.relpath(os.path.join(os.path.realpath(repo), path), top_of(repo))
+
+
 def _run_git(repo: str | Path, args: list[str]) -> str:
     # LC_ALL=C pins git's message text: the parsers and error assertions match
     # English strings, and an unpinned locale is green on this machine and red
     # on a non-English one.
-    env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+    top = top_of(repo)
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo), *args],
-            capture_output=True,
-            text=True,
-            timeout=_GIT_TIMEOUT_SECONDS,
-            env=env,
-        )
+        proc = ask_git(top, *args, text=True, timeout=_GIT_TIMEOUT_SECONDS, env={"LC_ALL": "C", "LANG": "C"})
     except subprocess.TimeoutExpired:
         raise ValueError(
             f"git {args[0]} timed out after {_GIT_TIMEOUT_SECONDS:g}s"
@@ -108,7 +117,7 @@ def file_history(repo: str | Path, path: str, limit: int = 20) -> list[FileCommi
             "-n",
             str(limit),
             "--",
-            str(path),
+            _from_the_top(repo, str(path)),
         ],
     )
     commits: list[FileCommit] = []
@@ -156,7 +165,7 @@ def blame_range(
             "-L",
             f"{line_start},{line_end}",
             "--",
-            str(path),
+            _from_the_top(repo, str(path)),
         ],
     )
 
