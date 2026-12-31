@@ -1,6 +1,6 @@
 """synapt.recall — persistent conversational memory for Claude Code and ChatGPT sessions."""
 
-__version__ = "0.31.2"
+__version__ = "0.31.3"
 
 from synapt.recall.core import (
     TranscriptChunk,

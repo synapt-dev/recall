@@ -24,7 +24,7 @@ def test_background_command_uses_foreground_child_mode():
     from synapt.dashboard.app import _background_command
 
     cmd = _background_command("127.0.0.1", 9000)
-    assert cmd[1:4] == ["-m", "synapt.cli", "dashboard"]
+    assert cmd[3:5] == ["synapt.cli", "dashboard"]
     assert "--foreground" in cmd
     assert "--no-open" in cmd
     assert "9000" in cmd

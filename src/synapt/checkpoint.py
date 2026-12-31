@@ -16,6 +16,8 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from synapt.allowed import require_store_stays_inside
+from synapt.ask_git import main_checkout
 from synapt.out_of_git import keep_out_of_git
 from synapt.scrub import scrub_text, strip_system_artifacts
 
@@ -296,26 +298,6 @@ def _namespace(value: str, label: str) -> str:
     return value
 
 
-def _linked_main_root(cwd: Path) -> Path | None:
-    """Resolve an exact cwd's .git pointer without discovery or Git."""
-    git_file = cwd / ".git"
-    if not git_file.is_file():
-        return None
-    try:
-        content = git_file.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-    if not content.startswith("gitdir:"):
-        return None
-    gitdir = Path(content.split(":", 1)[1].strip())
-    if not gitdir.is_absolute():
-        gitdir = (cwd / gitdir).resolve()
-    for parent in (gitdir, *gitdir.parents):
-        if parent.name == ".git":
-            return parent.parent
-    return None
-
-
 def _nearest_ancestor_with(cwd: Path, marker: str) -> Path | None:
     """Find one parent marker without directory enumeration or child work."""
     for candidate in (cwd, *cwd.parents):
@@ -355,7 +337,7 @@ def _linked_gripspace_root(
             return None
 
     for candidate in candidates:
-        main_repository = _linked_main_root(candidate)
+        main_repository = main_checkout(candidate)
         if main_repository:
             owner = _nearest_ancestor_with(
                 main_repository, ".gitgrip/griptrees.json",
@@ -395,7 +377,7 @@ def checkpoint_path(cwd: Path) -> Path:
     elif gripspace:
         root = gripspace
     elif repository:
-        root = _linked_main_root(repository) or repository
+        root = main_checkout(repository) or repository
     else:
         root = exact_cwd
 
@@ -446,6 +428,7 @@ def _keep_new_store_out_of_git(store: Path) -> None:
 def write_checkpoint(payload: dict) -> tuple[Path, dict]:
     checkpoint = capture_checkpoint(payload)
     destination = checkpoint_path(Path(checkpoint["cwd"]))
+    require_store_stays_inside(destination.parents[4])
     _keep_new_store_out_of_git(destination.parents[2])
     destination.parent.mkdir(parents=True, exist_ok=True)
     encoded = _encoded(checkpoint)
@@ -477,6 +460,7 @@ def write_periodic_checkpoint(payload: dict) -> tuple[Path, dict]:
     checkpoint = capture_checkpoint(payload)
     session_id = _periodic_session_id(checkpoint.get("session_id"))
     destination = periodic_checkpoint_path(Path(checkpoint["cwd"]), session_id)
+    require_store_stays_inside(destination.parents[5])
     checkpoint["source"] = "periodic"
     checkpoint["session_id"] = session_id
     _keep_new_store_out_of_git(destination.parents[3])
@@ -507,10 +491,11 @@ def write_periodic_checkpoint(payload: dict) -> tuple[Path, dict]:
 def read_checkpoint(project: Path) -> dict | None:
     path = checkpoint_path(project)
     try:
+        require_store_stays_inside(path.parents[4])
         if path.stat().st_size > CHECKPOINT_BYTES:
             return None
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     return (
         value
@@ -528,6 +513,7 @@ def read_periodic_checkpoint(project: Path, session_id: str) -> dict | None:
     try:
         safe_session_id = _periodic_session_id(session_id)
         path = periodic_checkpoint_path(project, safe_session_id)
+        require_store_stays_inside(path.parents[5])
         if path.stat().st_size > CHECKPOINT_BYTES:
             return None
         value = json.loads(path.read_text(encoding="utf-8"))

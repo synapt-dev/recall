@@ -9,7 +9,7 @@ Falls back gracefully: ONNX → transformers → MLX → Ollama → None.
 ONNX Runtime is 5-7x faster than PyTorch CPU via graph optimization.
 Run 'synapt-convert' to create ONNX models.
 
-Configure models via ~/.synapt/config.json or .synapt/recall/config.json.
+Configure models via ~/.synapt/config.json. A project's own config cannot choose them.
 Override with SYNAPT_SUMMARY_BACKEND=onnx|mlx|transformers|ollama env var.
 """
 

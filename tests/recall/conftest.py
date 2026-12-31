@@ -255,3 +255,14 @@ def pytest_configure(config):
         "resolution and sets its OWN roots; opts out of the startup-context "
         "hermetic-store binding.",
     )
+
+
+@pytest.fixture(autouse=True)
+def _choices_of_a_test_stay_in_the_test(tmp_path_factory, monkeypatch):
+    """What a person allows is kept under the home; no test writes to the real one."""
+    from synapt import allowed
+    from synapt.recall import cli, core
+
+    file = tmp_path_factory.mktemp("home") / "allowed.json"
+    for module in (allowed, cli, core):
+        monkeypatch.setattr(module, "allowed_file", lambda: file)

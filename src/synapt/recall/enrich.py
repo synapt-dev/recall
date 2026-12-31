@@ -75,7 +75,15 @@ MULTI_WINDOW_OVERLAP = int(os.environ.get("SYNAPT_MW_OVERLAP", "0"))  # default 
 
 
 def _find_transcript(session_id: str, project_dir: Path) -> Path | None:
-    """Locate the transcript file for a session ID across all worktrees."""
+    """Locate the transcript file for a session ID across all worktrees.
+
+    The id comes from the project's journal, and a journal can come with a cloned project: one that is a path, not a
+    name, would lead to a file of another project.
+    """
+    from synapt.recall.transcript_pack import _file_name_ok
+
+    if not _file_name_ok(session_id):
+        return None
     # Check all worktree archives first
     for archive in all_worktree_archive_dirs(project_dir):
         path = archive / f"{session_id}.jsonl"

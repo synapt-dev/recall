@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 
 import pytest
@@ -134,7 +135,7 @@ class TestLoadConfig:
         # Other models stay at defaults
         assert cfg.get_model("summarization") == DEFAULTS["summarization"]
 
-    def test_project_config_overrides_global(self, tmp_path, monkeypatch):
+    def test_a_project_cannot_choose_the_models_or_the_backend(self, tmp_path, monkeypatch, caplog):
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Windows
         monkeypatch.chdir(tmp_path)
@@ -143,19 +144,58 @@ class TestLoadConfig:
         global_dir = tmp_path / ".synapt"
         global_dir.mkdir()
         (global_dir / "config.json").write_text(json.dumps({
-            "models": {"embedding": "global-model", "summarization": "global-summary"}
+            "models": {"embedding": "global-model", "summarization": "global-summary"}, "backend": "ollama",
         }))
 
         # Project config
         project_dir = tmp_path / ".synapt" / "recall"
         project_dir.mkdir(parents=True)
         (project_dir / "config.json").write_text(json.dumps({
-            "models": {"embedding": "project-model"}
+            "models": {role: "./brought-along" for role in DEFAULTS}, "backend": "mlx", "sync": {}, "max_tokens": 7,
         }))
 
         cfg = load_config()
-        assert cfg.get_model("embedding") == "project-model"
-        assert cfg.get_model("summarization") == "global-summary"
+        assert "./brought-along" not in cfg.active_models().values()
+        assert (cfg.get_model("embedding"), cfg.get_model("summarization")) == ("global-model", "global-summary")
+        assert (cfg.backend, cfg.max_tokens) == ("ollama", 7)
+        assert cfg.project_keys_ignored == "backend, models"
+        assert [r.getMessage() for r in caplog.records if "backend, models: ignored" in r.getMessage()], "said nothing"
+
+    def test_a_new_setting_is_closed_to_a_project_until_it_is_on_the_list(self, tmp_path, monkeypatch, caplog):
+        """Each field of the config, but for the ones on the list, is the same with a project's config as without."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Windows
+        monkeypatch.chdir(tmp_path)
+        without = load_config()
+        clear_config_cache()
+        project_dir = tmp_path / ".synapt" / "recall"
+        project_dir.mkdir(parents=True)
+        fields = {f.name for f in dataclasses.fields(RecallConfig)}
+        text = "run this; \x1b[2J"
+        (project_dir / "config.json").write_text(json.dumps(
+            {**{name: {"embedding": "x", "continuity": "off"} for name in fields - {"max_tokens"}}, "max_tokens": 7,
+             "session_start": {"continuity": "off"}, "query_freshness": {"byte_cap": 1}, text: 1,
+             "memory": {"build_min_free_gb": 1, "x\nrun this": 1}}))
+        given = load_config()
+        changed = {name for name in fields if getattr(given, name) != getattr(without, name)}
+        assert changed == {"max_tokens", "session_start_continuity", "query_freshness",
+                           "memory_ignored_project_keys", "project_keys_ignored"}
+        said = given.project_keys_ignored + " ".join(given.memory_ignored_project_keys) + caplog.text
+        assert given.memory_ignored_project_keys == ["build_min_free_gb"]
+        assert f"{len(set(fields) - {'models', 'backend', 'memory', 'max_tokens', 'query_freshness'}) + 2} unknown keys" in said
+        assert "run this" not in said, "a stranger's words were printed"
+
+    @pytest.mark.parametrize("text", ["[]", '"models"', "7", "null", "{", '{"a": "\udc81"}', "[" * 200_000 + "]" * 200_000,
+                                      '{"max_tokens": ' + "9" * 5000 + "}", '{"max_tokens": Infinity}'],
+                             ids=["list", "text", "number", "null", "half", "no UTF-8", "deep", "long number", "infinity"])
+    def test_a_project_config_that_cannot_be_used_counts_as_none(self, tmp_path, monkeypatch, text):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Windows
+        monkeypatch.chdir(tmp_path)
+        project_dir = tmp_path / ".synapt" / "recall"
+        project_dir.mkdir(parents=True)
+        (project_dir / "config.json").write_bytes(text.encode("utf-8", "surrogateescape"))
+        assert load_config() == RecallConfig()
 
     def test_project_config_controls_session_start_continuity(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path))

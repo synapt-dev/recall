@@ -255,13 +255,13 @@ def test_a_cache_in_another_folder_than_the_load_reads_is_not_used(monkeypatch, 
     assert [_local_only(kw) for _, _, kw in calls] == [False]
 
 
-def test_a_folder_with_the_models_name_goes_to_the_library_as_given(monkeypatch, hub, tmp_path):
-    _cache_folder(hub, _MINILM, _MINILM_FILES, _MINILM_ABSENT)
-    (tmp_path / "cwd" / "all-MiniLM-L6-v2").mkdir(parents=True)
-    (tmp_path / "cwd" / "all-MiniLM-L6-v2" / "modules.json").write_text(json.dumps(_MODULES))
-    monkeypatch.chdir(tmp_path / "cwd")
-    calls = _embed_calls(monkeypatch)
-    assert [(name, _local_only(kw)) for _, name, kw in calls] == [("all-MiniLM-L6-v2", False)]
+def test_a_model_named_by_its_full_path_goes_to_the_library_as_given(monkeypatch, hub, tmp_path):
+    folder = tmp_path / "mine" / "all-MiniLM-L6-v2"
+    folder.mkdir(parents=True)
+    calls: list = []
+    _fake_sentence_transformers(monkeypatch, calls)
+    emb.LocalEmbeddings(str(folder), device="cpu").embed(["a"])
+    assert [(name, _local_only(kw)) for _, name, kw in calls] == [(str(folder), False)]
 
 
 def test_a_damaged_modules_json_loads_the_old_way_without_an_error(monkeypatch, hub):

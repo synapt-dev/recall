@@ -237,6 +237,8 @@ def test_without_git_it_is_said_only_when_no_file_was_written(project, monkeypat
     else:
         (project / ".gitignore").mkdir()
 
+    _git(project, "init", "-q")
+
     def no_git(*args, **kwargs):
         raise FileNotFoundError("git")
 

@@ -655,11 +655,13 @@ def test_the_line_gives_the_kind_and_the_hint_only():
 # Every place that raises KindOnlyError or a class under it, and the calls its text may be built from: each builds
 # a text from an error's kind and a fixed hint. A new place fails this row until it is read and listed here.
 _RAISE_SITES = {
+    ("_models/_utils.py", "model_to_load"),
     ("_models/llamacpp_client.py", "_resolve_model_path"),
     ("recall/embeddings.py", "_ensure_model"),
     ("recall/embeddings.py", "_request"),
 }
-_BUILDERS = {"error_kind_line", "_load_failed_line", "_child_unavailable_line"}
+# _in_folder_line takes a model's name, which is no library's text, quotes it and adds a fixed hint.
+_BUILDERS = {"error_kind_line", "_load_failed_line", "_child_unavailable_line", "_in_folder_line"}
 
 
 def _kind_only_classes(trees: dict) -> set:
