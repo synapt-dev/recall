@@ -4,6 +4,12 @@ All notable changes to synapt are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **`synapt recall allow` on Windows tries again when another process has its file open.** When several ran at the
+  same moment, one could end with "Access is denied" and its line was not written. A read at such a moment
+  was taken as "nothing allowed". Both now try again for about a second. If the file is still refused then, the
+  command says so and the file stays as it was. The fault came with 0.31.3.
+
 ## [0.31.3] - 2026-12-31
 
 ### Security
