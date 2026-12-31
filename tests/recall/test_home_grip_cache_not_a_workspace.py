@@ -16,6 +16,8 @@ from synapt.recall.core import (
     _gripspace_cache,
     _persist_shared_gripspace_root,
     _read_shared_gripspace_root_marker,
+    _record_root,
+    _recorded_root,
     _worktree_name,
     project_data_dir,
 )
@@ -45,7 +47,7 @@ def test_no_marker_is_written_into_home_from_a_folder_under_it(tmp_path, monkeyp
     with patch("synapt.recall.core.Path.home", return_value=home):
         _gripspace_cache.clear()
         _persist_shared_gripspace_root(team.resolve(), "GRIPSPACE_ROOT")
-    assert not (home / ".synapt" / "gripspace-root").exists()
+    assert _recorded_root(home) is None and _recorded_root(project) is None
 
 
 def _no_env_roots(monkeypatch):
@@ -78,6 +80,7 @@ def test_a_marker_already_in_home_does_not_route_a_read(tmp_path, monkeypatch):
     (team / "member" / ".git").mkdir(parents=True)
     (home / ".synapt").mkdir()
     (home / ".synapt" / "gripspace-root").write_text(f"{team.resolve()}\n")
+    _record_root(home, team.resolve())
     _no_env_roots(monkeypatch)
     monkeypatch.chdir(project)
     with patch("synapt.recall.core.Path.home", return_value=home):
@@ -204,6 +207,7 @@ def test_a_linked_gr1_desk_that_kept_its_own_cache_keeps_its_journal_name(redire
     (desk / ".grip" / "cache" / "app.git").mkdir(parents=True)
     (desk / "app").mkdir()
     (desk / "app" / ".git").write_text(f"gitdir: {worktree}\n")
+    (worktree / "gitdir").write_text(f"{desk / 'app' / '.git'}\n")
     assert _find_gripspace_root(desk) == parent
     assert _worktree_name(desk) == "desk"
 
@@ -212,10 +216,9 @@ def test_a_linked_gr1_desk_that_kept_its_own_cache_keeps_its_journal_name(redire
 def test_a_saved_marker_is_followed_only_to_a_workspace(redirected_home, monkeypatch, contents, live):
     real_home, project = redirected_home
     (project / ".grip" / "state").mkdir(parents=True)
-    (project / ".synapt").mkdir()
     target = real_home / "scratch" / "target"
     (target / ".grip" / contents).mkdir(parents=True)
-    (project / ".synapt" / "gripspace-root").write_text(f"{target.resolve()}\n")
+    _record_root(project, target.resolve())
     monkeypatch.chdir(project)
     expected = (target.resolve(), None) if live else (None, target.resolve())
     assert _read_shared_gripspace_root_marker() == expected

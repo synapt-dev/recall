@@ -1480,3 +1480,4 @@ def test_setup_with_sync_says_that_uploads_now_go_by_themselves(tmp_path, monkey
     assert "a rebuild uploads new transcripts there by itself" in out
     saved_at = out.split("to false in ")[1].split("config.json")[0] + "config.json"
     assert json.loads(open(saved_at, encoding="utf-8").read())["sync"]["auto_sync"] is True
+    archive.require_agreed_upload(tmp_path, "user/repo")  # and the choice is kept

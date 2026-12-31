@@ -38,6 +38,7 @@ from typing import Optional
 from synapt._models._utils import (
     MODEL_FETCH_HINT, ShownValueError, error_kind_line, error_reason, error_trace, sqlite_error_text,
 )
+from synapt.allowed import NotAllowed, _shown, allow, allowed, allowed_file, require_store_stays_inside
 from synapt.no_capture import NO_AUTO_CAPTURE, CaptureStop, _git_top_holding, _no_capture_in
 from synapt.no_capture import capture_stop as _capture_stop
 from synapt.recall._transcript_line import read_entry
@@ -51,6 +52,7 @@ from synapt.recall.progress import ProgressLog, note, phase
 from synapt.recall.storage import RecallDB, _any_word_tokens, _escape_fts_query, _escape_fts_tokens, _placed_after, _sentence_end_rows
 from synapt.recall.vector_math import cosine_similarity
 from synapt.recall.sharded_db import ShardedRecallDB
+from synapt.ask_git import ask_git, main_checkout
 
 # Multiplier for knowledge nodes whose content matches query entities
 ENTITY_BOOST = 1.5
@@ -1616,6 +1618,7 @@ class TranscriptIndex:
         self.chunks = sorted(chunks, key=lambda c: c.timestamp, reverse=True)
         self._oldest_indexed_at = _oldest_indexed_date(self.chunks)
         self._lazy_chunks = lazy_chunks
+        self._loaded_from = cache_dir  # the store's index folder, None when built in memory
 
         # Group by session for progressive search
         self.sessions: dict[str, list[TranscriptChunk]] = {}
@@ -5567,10 +5570,26 @@ class TranscriptIndex:
             return f"Chunk {chunk_id} not found."
         if not chunk.transcript_path or chunk.byte_offset < 0:
             return f"No transcript offset recorded for {chunk_id}."
+        if not self._may_open(Path(chunk.transcript_path)):
+            return f"Not opened: {chunk.transcript_path} is no session of this project."
         try:
             return self._read_raw_turn(chunk)
         except Exception as exc:
             return f"Error reading transcript: {exc}"
+
+    def _may_open(self, transcript: Path) -> bool:
+        """Whether the path in a row of this store may be opened. A store can come with a cloned project, and its
+        rows then name what they like: a session is opened from the store's own copies, or when it says that it
+        was started in this project."""
+        for store in self._loaded_from.resolve().parents if self._loaded_from else ():
+            if store.name == "recall" and store.parent.name == ".synapt":
+                break
+        else:
+            return True  # built in this process, or an index the person named: no project brought it
+        if _lies_in(transcript, store):
+            return True
+        cwd = _first_cwd(transcript)
+        return cwd is not None and _lies_in(Path(cwd), store.parent.parent)
 
     @staticmethod
     def _read_raw_turn(chunk: TranscriptChunk) -> str:
@@ -5728,6 +5747,7 @@ class TranscriptIndex:
         ]
         index = cls(base + overlay, use_embeddings=False, cache_dir=None, db=db, lazy_chunks=True)
         index._suppressed_sessions = suppressed
+        index._loaded_from = old._loaded_from
         return index
 
     @classmethod
@@ -6065,50 +6085,65 @@ class TranscriptIndex:
 # ---------------------------------------------------------------------------
 
 
-def _git_main_worktree_root(path: Path) -> Path | None:
-    """If *path* is inside a git worktree, return the main worktree's root.
+@dataclass(frozen=True)
+class _GitSide:
+    """What the ``.git`` FILE of a checkout leads to: the common git folder of the repository it names, whether it
+    names an entry for a linked worktree there, and whether that repository names the checkout back (*known*)."""
 
-    Uses ``git rev-parse --git-common-dir`` which returns the shared ``.git/``
-    directory for all worktrees.  The main worktree root is the parent of that
-    directory.  Returns *None* if *path* is not in a git repo or is already the
-    main worktree (i.e. ``.git`` is a directory, not a gitdir pointer file).
+    common: Path
+    linked: bool
+    known: bool
+
+
+def _git_side(path: Path) -> _GitSide | None:
+    """The git side of the checkout whose .git FILE is in *path*; None for a .git folder or none.
+
+    An unpacked archive can bring a ``.git`` file that names any repository on this computer. So the other side has
+    to say it as well: the repository's own ``worktrees/<name>/gitdir`` names *path*, or, for a submodule, the
+    ``core.worktree`` of its git folder does. Nothing of a repository that does not is used.
     """
-    return _main_root_of(_git_dirs(path))
-
-
-def _git_dirs(path: Path) -> tuple[Path, Path] | None:
-    """The git folder and the common git folder of the checkout whose .git FILE is in *path*; None for a .git folder
-    or none."""
     git_path = path / ".git"
-    # Fast path: if .git is a real directory, this is the main worktree already
-    if git_path.is_dir():
-        return None
-    # If .git is a file, this is a linked worktree, a submodule or a repository with its git folder elsewhere
-    if not git_path.is_file():
+    # A real directory is the main worktree already; a file is a linked worktree, a submodule or a repository with
+    # its git folder elsewhere
+    if git_path.is_dir() or not git_path.is_file():
         return None
     try:
-        dirs = subprocess.run(
-            ["git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
-            capture_output=True, text=True, cwd=path, timeout=5,
-        )
-        if dirs.returncode != 0:
+        common_dir = ask_git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", text=True, timeout=5)
+        if common_dir is None or common_dir.returncode != 0:
             return None
-        git_dir, common = dirs.stdout.strip().splitlines()
-        return Path(git_dir), Path(common)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+        common = Path(common_dir.stdout.strip())
+        named = path / git_path.read_text(encoding="utf-8", errors="surrogateescape").partition("gitdir:")[2].strip()
+        if named.resolve().parent == (common / "worktrees").resolve():
+            back = (named / "gitdir").read_text(encoding="utf-8", errors="surrogateescape").strip()
+            return _GitSide(common, True, bool(back) and _same_directory(str((named / back).parent), path))
+        if named.resolve() != common.resolve():
+            return _GitSide(common, False, False)
+        for file in ("config", "config.worktree"):  # with a sparse checkout git keeps the setting in the second
+            said = ask_git(path, "config", "--file", str(common / file), "--get", "core.worktree", text=True, timeout=5)
+            submodule = said.stdout.strip() if said is not None else ""
+            if submodule and _same_directory(str(common / submodule), path):
+                return _GitSide(common, False, True)
+        return _GitSide(common, False, False)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
         return None
 
 
-def _main_root_of(dirs: tuple[Path, Path] | None) -> Path | None:
-    """The main worktree root for the folders of :func:`_git_dirs`; None unless they are a linked worktree's."""
-    if dirs is None:
-        return None
-    git_dir, common = dirs
+def _main_root_of(side: _GitSide | None) -> Path | None:
+    """The main worktree root for a :func:`_git_side`; None unless it is a linked worktree its repository knows."""
     # --git-common-dir returns e.g. /Users/me/Development/rd/.git
     # The main worktree root is its parent
     # A submodule, or a repository made with --separate-git-dir, has its git folder as its common folder: no main
     # worktree, it is a project of its own.
-    return common.parent if git_dir != common else None
+    return side.common.parent if side is not None and side.linked and side.known else None
+
+
+def _git_main_worktree_root(path: Path) -> Path | None:
+    """If *path* is a linked git worktree that its repository knows, return the main worktree's root.
+
+    Returns *None* if *path* is not in a git repo, is already the main worktree (``.git`` is a directory, not a
+    gitdir pointer file), is a submodule, or names a repository that does not name it back.
+    """
+    return _main_root_of(_git_side(path))
 
 
 _gripspace_cache: dict[str, tuple[Path | None, float]] = {}
@@ -6187,7 +6222,7 @@ def _find_gripspace_root(path: Path) -> Path | None:
             # to parent gripspace, even if griptrees.json also exists (which
             # happens when `gr` clones the full directory structure).
             if (gitgrip / "griptree.json").exists():
-                root = _resolve_griptree_parent(current)
+                root = _resolve_griptree_parent(current, known=True)
                 if root is not None:
                     _gripspace_cache[cache_key] = (root, time.monotonic())
                     return root
@@ -6453,11 +6488,15 @@ def _nearest_existing_store_root(path: Path, stop_at: Path | None = None) -> Pat
         current = current.parent
 
 
-def _resolve_griptree_parent(griptree_path: Path) -> Path | None:
+def _resolve_griptree_parent(griptree_path: Path, *, known: bool = False) -> Path | None:
     """Resolve a linked griptree back to its parent gripspace root.
 
     Uses the git worktree pointer in any sub-repo to find the main worktree,
     then walks up from there to find the gripspace root.
+
+    With *known*, only a sub-repo that its repository names back counts, and no link: a clone can hold a link to
+    another project's checkout, and an archive a pointer to it. Without, a pointer alone is enough, also a dead one:
+    for the marker, where a parent found means the folder is NOT used.
     """
     # Find any sub-repo with a .git file (linked worktree pointer)
     try:
@@ -6465,32 +6504,40 @@ def _resolve_griptree_parent(griptree_path: Path) -> Path | None:
     except OSError:
         return None
     for child in children:
-        git_path = child / ".git"
-        if git_path.is_file():
-            # .git file contains: "gitdir: /path/to/main/.git/worktrees/<name>/"
-            try:
-                content = git_path.read_text(encoding="utf-8").strip()
-                if content.startswith("gitdir:"):
-                    gitdir = Path(content.split(":", 1)[1].strip())
-                    # gitdir is <main-repo>/.git/worktrees/<name>/
-                    # Walk up to find .git/, then parent is the main repo root
-                    main_repo = gitdir
-                    while main_repo.name != ".git" and main_repo != main_repo.parent:
-                        main_repo = main_repo.parent
-                    if main_repo.name == ".git":
-                        main_repo_root = main_repo.parent
-                        # Walk up from main repo to find gripspace root
-                        candidate = main_repo_root
-                        home = Path.home().resolve()
-                        while candidate != candidate.parent:
-                            if (candidate / ".gitgrip" / "griptrees.json").exists():
-                                return candidate
-                            if candidate == home:
-                                break
-                            candidate = candidate.parent
-            except OSError:
-                continue
+        # The folder that was checked is the one to walk up from: the path as written can pass through another project.
+        if known:
+            main_repo_root = None if child.is_symlink() else main_checkout(child)
+        else:
+            main_repo_root = _main_checkout_as_written(child)
+        # Walk up from main repo to find gripspace root
+        candidate = main_repo_root
+        home = Path.home().resolve()
+        try:
+            while candidate is not None and candidate != candidate.parent:
+                if (candidate / ".gitgrip" / "griptrees.json").exists():
+                    return candidate
+                if candidate == home:
+                    break
+                candidate = candidate.parent
+        except OSError:  # a folder on the way that may not be opened
+            continue
     return None
+
+
+def _main_checkout_as_written(folder: Path) -> Path | None:
+    """The main checkout that the ``.git`` file of *folder* names, taken at its word. Never a reason to use a store."""
+    git_path = folder / ".git"
+    if not git_path.is_file():
+        return None
+    try:
+        content = git_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not content.startswith("gitdir:"):
+        return None
+    # .git file contains: "gitdir: /path/to/main/.git/worktrees/<name>/"
+    named = Path(content.split(":", 1)[1].strip())
+    return next((above.parent for above in (named, *named.parents) if above.name == ".git"), None)
 
 
 # Claude Code cuts a longer project folder name here and adds a hash.
@@ -6541,12 +6588,12 @@ def separator_slug(project_dir: Path | None = None) -> str:
 def _first_cwd(transcript: Path) -> str | None:
     """The directory a Claude Code session was started in, or None when its first lines do not say."""
     try:
-        with open(transcript, encoding="utf-8", errors="replace") as f:
+        with open(transcript, "rb") as f:  # a first line can be long, and only the one with the directory is decoded
             for line in itertools.islice(f, 50):
-                if '"cwd"' not in line:
+                if b'"cwd"' not in line:
                     continue
                 try:
-                    cwd = json.loads(line).get("cwd")
+                    cwd = json.loads(line.decode("utf-8", "replace")).get("cwd")
                 except (ValueError, AttributeError, RecursionError):
                     continue
                 if isinstance(cwd, str) and cwd:
@@ -6567,33 +6614,122 @@ def _same_directory(cwd: str, project: Path) -> bool:
 def _is_another_project(folder: Path, project: Path) -> bool:
     """True when the sessions in *folder* that name a directory all name another one than *project*.
 
-    ``my_app`` and ``my-app`` share one Claude Code folder. One that names none, or holds both, is taken.
+    ``my_app`` and ``my-app`` share one Claude Code folder. One that names none is taken.
     """
-    seen = False
+    cwds = _started_in(folder)
+    return bool(cwds) and not any(_same_directory(cwd, project) for cwd in cwds)
+
+
+def _lies_in(path: Path, project: Path) -> bool:
+    """True when *path*, with its links followed, is *project* or lies below it."""
+    try:
+        real, root = path.resolve(), project.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return real == root or root in real.parents
+
+
+_KEEP_FIRST_CWDS_FROM = 64  # a chat takes about a millisecond to open: fewer are read again each time
+_KEEP_FIRST_CWDS_EVERY = 500  # a hook may be stopped after a few seconds, and the next one goes on from here
+_first_cwds: dict[str, dict[str, list]] = {}
+
+
+def _first_cwds_file(folder: Path) -> Path:
+    """Under the home folder and never in a store: a project may bring its store along, and with it a false answer."""
+    name = hashlib.sha256(str(folder).encode("utf-8", "surrogatepass")).hexdigest()[:24]
+    return Path.home() / ".synapt" / "chat-folders" / f"{name}.json"
+
+
+def _started_in(folder: Path) -> set[str]:
+    """Every directory in which a session in *folder* says it was started.
+
+    Each chat is opened once and its answer kept by file name, size and time, in this process and, for a folder
+    with many, in a file, so that a session start does not open thousands of them.
+    """
+    key = str(folder)
+    kept = _first_cwds.get(key)
+    if kept is None:
+        try:
+            kept = json.loads(_first_cwds_file(folder).read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            kept = {}
+        if not isinstance(kept, dict):
+            kept = {}
+    now: dict[str, list] = {}
+    opened = 0
     for transcript in folder.glob("*.jsonl"):
-        cwd = _first_cwd(transcript)
-        if cwd is None:
-            continue  # it says nothing, so it does not outweigh the ones that do
-        if _same_directory(cwd, project):
-            return False
-        seen = True
-    return seen
+        try:
+            state = transcript.stat()
+        except OSError:
+            continue
+        before = kept.get(transcript.name)
+        if (
+            isinstance(before, list) and before[:2] == [state.st_size, state.st_mtime_ns] and len(before) == 3
+            and (before[2] is None or isinstance(before[2], str))
+        ):
+            now[transcript.name] = before
+            continue
+        opened += 1
+        now[transcript.name] = [state.st_size, state.st_mtime_ns, _first_cwd(transcript)]
+        if opened % _KEEP_FIRST_CWDS_EVERY == 0:
+            _keep_first_cwds(_first_cwds_file(folder), {**kept, **now})
+    _first_cwds[key] = now
+    if opened >= _KEEP_FIRST_CWDS_FROM:
+        _keep_first_cwds(_first_cwds_file(folder), now)
+    return {cwd for _, _, cwd in now.values() if cwd is not None}
+
+
+def _keep_first_cwds(file: Path, now: dict[str, list]) -> None:
+    """Written whole and then put in place. Without it the next process only takes longer."""
+    try:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        fd, new = tempfile.mkstemp(dir=file.parent, prefix=file.name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(now, stream)
+            os.replace(new, file)
+        except BaseException:
+            os.unlink(new)
+            raise
+    except (OSError, ValueError):
+        pass
+
+
+def _started_elsewhere(folder: Path, project: Path) -> str | None:
+    """A directory outside *project* in which a session in *folder* was started, or None when there is none.
+
+    ``work/dev`` and ``work-dev`` get one Claude Code folder. A project may not take the other's sessions, so
+    such a folder is taken by neither. A directory that is gone counts too: its disk may only be unplugged.
+    The repositories of one workspace share a store, so they may share a folder.
+    """
+    root = _find_gripspace_root(project)
+    ours = root if root is not None and _lies_in(project, root) else project
+    for cwd in sorted(_started_in(folder)):
+        if not _same_directory(cwd, project) and not _lies_in(Path(cwd), ours):
+            return cwd
+    return None
 
 
 def _holds_a_session_of(folder: Path, project: Path) -> bool:
     """True when a session in *folder* says that it was started in *project*."""
-    cwds = (_first_cwd(transcript) for transcript in folder.glob("*.jsonl"))
-    return any(cwd is not None and _same_directory(cwd, project) for cwd in cwds)
+    return any(_same_directory(cwd, project) for cwd in _started_in(folder))
 
 
-def claude_project_folders(project_dir: Path | None = None) -> list[Path]:
-    """Every folder in which Claude Code may keep *project_dir*, existing or not, configured root first."""
+def claude_project_folders(
+    project_dir: Path | None = None, left_out: dict[Path, str] | None = None,
+) -> list[Path]:
+    """Every folder in which Claude Code may keep *project_dir*, existing or not, configured root first.
+
+    A folder that is not taken because of a session started elsewhere goes into *left_out*, with that directory.
+    """
     project = (project_dir or Path.cwd()).resolve()
     name, other = project_slug(project), separator_slug(project)
     found: list[Path] = []
     for root in claude_projects_roots(relative_to=project_dir or Path.cwd()):
         if name == other or not _is_another_project(root / name, project):
             found.append(root / name)
+        elif left_out is not None and (elsewhere := _started_elsewhere(root / name, project)) is not None:
+            left_out[root / name] = elsewhere
         if len(name) > _CLAUDE_NAME_LIMIT:
             # An earlier Claude Code ended a cut name in another way. Other
             # projects share the first part, so a session has to say it is ours.
@@ -6604,7 +6740,14 @@ def claude_project_folders(project_dir: Path | None = None) -> list[Path]:
             )
         elif name != other:
             found.append(root / other)
-    return found
+    taken: list[Path] = []
+    for folder in found:
+        elsewhere = _started_elsewhere(folder, project)
+        if elsewhere is None:
+            taken.append(folder)
+        elif left_out is not None:
+            left_out[folder] = elsewhere
+    return taken
 
 
 def _worktree_name(project_dir: Path | None = None) -> str:
@@ -6710,6 +6853,7 @@ def _guard_data_root(operation: str, path: Path) -> Path:
     return path
 
 
+# Recall no longer follows this file, since it comes with the project. Where one stands, session start says so.
 _GRIPSPACE_ROOT_MARKER_RELPATH = Path(".synapt") / "gripspace-root"
 
 
@@ -6766,7 +6910,8 @@ def _griptree_worktree_is_live(griptree_path: Path) -> bool:
     remove``) -- leaving ``griptree.json`` and the ``.git`` pointer behind --
     still resolves a parent from a dead pointer. This confirms the pointer is
     live, so the own-child guard rests on a real membership rather than a stale
-    one.
+    one. It takes the pointer at its word on purpose: a true answer here only makes
+    recall refuse to save a marker, and never leads it into the folder named.
     """
     try:
         children = list(griptree_path.iterdir())
@@ -6849,8 +6994,8 @@ def _warn_inverted_marker_once(marker_dir: Path, target: Path) -> None:
     import sys
 
     print(
-        f"[recall] ignoring an inverted gripspace-root marker at "
-        f"{marker_dir / _GRIPSPACE_ROOT_MARKER_RELPATH}: it names {target}, one "
+        f"[recall] ignoring an inverted gripspace-root marker for "
+        f"{marker_dir} in {allowed_file()}: it names {target}, one "
         f"of this gripspace's own linked griptrees (a parent->child redirect "
         f"that would collapse two desks onto one store). Resolving by walk-up "
         f"instead; remove the marker to silence this.",
@@ -6860,7 +7005,7 @@ def _warn_inverted_marker_once(marker_dir: Path, target: Path) -> None:
 
 def _persist_shared_gripspace_root(resolved: Path, env_var: str) -> None:
     """Record *resolved* as the shared coordinate for the CALLER's own
-    gripspace, so a later call with no env var in its shell (a bare CLI
+    gripspace, in the person's own file (synapt.allowed), so a later call with no env var in its shell (a bare CLI
     invocation) can converge on the same root an env-bound call (the MCP
     server, always gr-spawned) used.
 
@@ -6903,14 +7048,9 @@ def _persist_shared_gripspace_root(resolved: Path, env_var: str) -> None:
         # whose walk-up resolves UP to this root is a call from a DIFFERENT
         # gripspace, and it must not write into the parent's marker dir.
         if Path.cwd().resolve() == self_root:
-            marker = self_root / _GRIPSPACE_ROOT_MARKER_RELPATH
-            if not marker.is_file():
-                _guard_data_root("gripspace_root_marker", marker)
-                try:
-                    marker.parent.mkdir(parents=True, exist_ok=True)
-                    marker.write_text(f"{resolved}\n")
-                except OSError:
-                    pass
+            if _recorded_root(self_root) is None:
+                _guard_data_root("gripspace_root_marker", allowed_file())
+                _record_root(self_root, resolved)
         return
     if not _gripspace_has_registered_repo(self_root):
         import sys
@@ -6937,8 +7077,7 @@ def _persist_shared_gripspace_root(resolved: Path, env_var: str) -> None:
             file=sys.stderr,
         )
         return
-    marker = self_root / _GRIPSPACE_ROOT_MARKER_RELPATH
-    _guard_data_root("gripspace_root_marker", marker)
+    _guard_data_root("gripspace_root_marker", allowed_file())
     # FIRST BINDING WINS (a live instance, 2026-09-23 04:12): the marker
     # this gripspace already carries may name a DIFFERENT live gripspace (a
     # self-binding, or a binding made by an earlier env-bound call), and an
@@ -6952,38 +7091,61 @@ def _persist_shared_gripspace_root(resolved: Path, env_var: str) -> None:
     # replaced. A STALE marker (recorded target gone) may still be rebound:
     # that is the recovery path the staleness machinery exists for, and the
     # env-bound call is the only caller that can perform it.
-    if marker.is_file():
-        try:
-            existing = Path(marker.read_text().strip())
-        except OSError:
-            existing = None
-        if (
-            existing is not None
-            and existing.is_dir()
-            and _is_gripspace_root_marker_dir(existing)
-            and existing.resolve() != resolved
-        ):
-            import sys
-
-            _key = f"{marker}=>{resolved}"
-            if _key in _REBIND_REFUSAL_WARNED:
-                return
-            _REBIND_REFUSAL_WARNED.add(_key)
-            print(
-                f"[recall] refusing to rebind the shared-gripspace-root "
-                f"marker at {marker}: it already names the live gripspace "
-                f"{existing}, and {resolved} (from {env_var}) is a different "
-                f"live root. First binding wins; a rebind is an explicit act "
-                f"-- set SYNAPT_RECALL_ROOT for a one-shot override, or "
-                f"remove the marker by hand to rebind this gripspace.",
-                file=sys.stderr,
-            )
+    existing = _recorded_root(self_root)
+    if existing is not None and existing.is_dir() and _is_gripspace_root_marker_dir(existing):
+        if existing.resolve() == resolved:
             return
+        import sys
+
+        _key = f"{self_root}=>{resolved}"
+        if _key in _REBIND_REFUSAL_WARNED:
+            return
+        _REBIND_REFUSAL_WARNED.add(_key)
+        print(
+            f"[recall] refusing to rebind the shared-gripspace-root "
+            f"marker of {self_root}: it already names the live gripspace "
+            f"{existing}, and {resolved} (from {env_var}) is a different "
+            f"live root. First binding wins; a rebind is an explicit act "
+            f"-- set SYNAPT_RECALL_ROOT for a one-shot override, or run "
+            f"in {self_root}: synapt recall allow --root <folder>",
+            file=sys.stderr,
+        )
+        return
+    _record_root(self_root, resolved)
+
+
+def _recorded_root(workspace: Path) -> Path | None:
+    """The root the person's own file names for *workspace*."""
+    root = allowed(workspace).get("root")
+    return Path(root) if isinstance(root, str) and os.path.isabs(root) else None
+
+
+def _record_root(workspace: Path, root: Path) -> None:
     try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(f"{resolved}\n")
-    except OSError:
+        allow(workspace, root=str(root))
+    except (OSError, NotAllowed):
         pass
+
+
+def unfollowed_root_file(project_dir: Path | None = None) -> str | None:
+    """One line when this workspace has the file recall once followed to another workspace, and the person's own file
+    does not say which root it uses; else None. What the file names is not shown: it may be a stranger's text."""
+    if project_dir is None and any(os.environ.get(name) for name in ("SYNAPT_RECALL_ROOT", "GRIPSPACE_ROOT")):
+        return None
+    workspace = _find_gripspace_root(project_dir or Path.cwd())
+    if workspace is None or _recorded_root(workspace) is not None:
+        return None
+    file = workspace / _GRIPSPACE_ROOT_MARKER_RELPATH
+    if not file.is_file():
+        return None
+    try:
+        if not file.is_symlink() and file.read_text(encoding="utf-8").strip() == str(workspace):
+            return None
+    except (OSError, ValueError):
+        pass
+    return (f"this workspace has a file {_GRIPSPACE_ROOT_MARKER_RELPATH} that names another workspace, and recall no "
+            "longer follows it, so memory shared with that one is not shown here. Only if you share it on purpose, "
+            "run in this workspace: synapt recall allow --root <that folder>")
 
 
 def _is_gripspace_root_marker_dir(path: Path) -> bool:
@@ -6999,8 +7161,8 @@ def _is_gripspace_root_marker_dir(path: Path) -> bool:
 
 
 def _read_shared_gripspace_root_marker() -> tuple[Path | None, Path | None]:
-    """Read a marker an earlier env-bound call persisted in the CALLER's own
-    gripspace, so an env-less call (bare CLI) converges without requiring
+    """Read what an earlier env-bound call persisted for the CALLER's own
+    gripspace in the person's own file, so an env-less call (bare CLI) converges without requiring
     the env var in its own shell.
 
     Returns ``(resolved, stale_target)``: *resolved* is the marker's target
@@ -7014,12 +7176,8 @@ def _read_shared_gripspace_root_marker() -> tuple[Path | None, Path | None]:
     self_root = _find_gripspace_root(Path.cwd())
     if self_root is None:
         return None, None
-    marker = self_root / _GRIPSPACE_ROOT_MARKER_RELPATH
-    if not marker.is_file():
-        return None, None
-    try:
-        recorded = Path(marker.read_text().strip())
-    except OSError:
+    recorded = _recorded_root(self_root)
+    if recorded is None:
         return None, None
     if recorded.is_dir() and _is_gripspace_root_marker_dir(recorded):
         # STRICT on read (require_live=False): an inverted marker naming an own
@@ -7153,8 +7311,8 @@ def _walk_around(root: Path, *, walks: bool) -> tuple[Path | None, Path | None, 
         top = _git_top_holding(root)
     else:
         top = root if os.path.lexists(root / ".git") else None
-    dirs = _git_dirs(top if top is not None else root)
-    main_root = _main_root_of(dirs)
+    side = _git_side(top if top is not None else root)
+    main_root = _main_root_of(side)
     boundary = main_root
 
     # Priority 2: GitGrip gripspace → resolve to gripspace root
@@ -7169,14 +7327,16 @@ def _walk_around(root: Path, *, walks: bool) -> tuple[Path | None, Path | None, 
     walks_on_up = False
     if boundary is None and top is not None:
         boundary = top
-        if dirs is not None:
+        if side is not None and not (side.common.parent / ".git").is_dir():
             # A submodule, or a repository with its git folder elsewhere: a store already made on the way up, past
             # its top, is used as before, so history kept in the project around it is not left behind. Where none
             # is, recall made one beside its git folder, inside the outer project's .git for a submodule: one made
-            # there is still used, since nothing is moved; with neither, the store goes at its own top.
+            # there is still used when that git folder names this checkout back, since nothing is moved; with
+            # neither, the store goes at its own top.
+            # A .git file that names somebody's main checkout, which does not name it back, is none of these.
             walks_on_up = True
-            left_in_git = dirs[1].parent
-            if _nearest_existing_store_root(left_in_git, stop_at=left_in_git) is not None:
+            left_in_git = side.common.parent
+            if side.known and _nearest_existing_store_root(left_in_git, stop_at=left_in_git) is not None:
                 boundary = left_in_git
 
     # Priority 0c (ambient only): an already-initialized store nested
@@ -7190,7 +7350,6 @@ def _walk_around(root: Path, *, walks: bool) -> tuple[Path | None, Path | None, 
     # incident that made this bound load-bearing rather than cosmetic.
     # Skipped when project_data_dir was passed a project_dir: a deliberate
     # root is the caller's own choice, same as its env-override suppression.
-    stop_at = boundary if boundary is not None else root
     # A linked worktree BESIDE its main folder never passes the boundary going
     # up, so a walk bounded there ran on to $HOME or / and took any store it
     # met on the way: a shared projects folder, or debris at the temp folder's
@@ -7201,6 +7360,7 @@ def _walk_around(root: Path, *, walks: bool) -> tuple[Path | None, Path | None, 
     # repository has a .git FILE too, and its "main folder" is then the bare
     # repository's parent; it walks as before. A submodule, or a repository made
     # with --separate-git-dir, walks on up (Priority 3).
+    stop_at = boundary if boundary is not None else root
     main_is_a_checkout = main_root is None or (main_root / ".git").is_dir()
     if walks_on_up:
         stop_at = None
@@ -7517,6 +7677,7 @@ def store_at_root(root: Path) -> Path:
     # directories on disk. A consumer may install a policy that refuses a
     # resolved data root; with none installed this is a no-op.
     _guard_data_root("project_data_dir", new_dir)
+    require_store_stays_inside(root)
 
     if not new_dir.exists():
         _repair_stopped_import(new_dir)
@@ -7659,11 +7820,13 @@ def claude_projects_roots(relative_to: Path | None = None) -> list[Path]:
     return unique
 
 
-def project_transcript_dirs_any_root(project_dir: Path | None = None) -> list[Path]:
+def project_transcript_dirs_any_root(
+    project_dir: Path | None = None, left_out: dict[Path, str] | None = None,
+) -> list[Path]:
     """Every Claude Code transcript directory for one project, across the roots of
     ``claude_projects_roots``, configured root first. Only directories holding a
     transcript are returned."""
-    return [d for d in claude_project_folders(project_dir) if d.is_dir() and any(d.glob("*.jsonl"))]
+    return [d for d in claude_project_folders(project_dir, left_out) if d.is_dir() and any(d.glob("*.jsonl"))]
 
 
 def project_transcript_dir(project_dir: Path | None = None) -> Path | None:
@@ -7677,7 +7840,23 @@ def project_transcript_dir(project_dir: Path | None = None) -> Path | None:
     return found[0] if found else None
 
 
-def project_transcript_dirs(project_dir: Path | None = None) -> list[Path]:
+def chat_folders_left_out(project_dir: Path | None = None) -> list[str]:
+    """One line for each chat folder of this project that is not read because another directory's sessions are in it.
+
+    For a build the person runs. A session start does not say it again each time.
+    """
+    left_out: dict[Path, str] = {}
+    taken = project_transcript_dirs(project_dir, left_out)
+    return [
+        f"Not read: {_shown(folder)}. It holds chats started in {_shown(Path(elsewhere))}, outside this project, "
+        "and recall cannot tell whose memory it is."
+        for folder, elsewhere in left_out.items() if folder not in taken
+    ]
+
+
+def project_transcript_dirs(
+    project_dir: Path | None = None, left_out: dict[Path, str] | None = None,
+) -> list[Path]:
     """Return all Claude Code transcript directories for a project.
 
     When working in a git worktree, Claude Code creates transcripts under
@@ -7689,18 +7868,24 @@ def project_transcript_dirs(project_dir: Path | None = None) -> list[Path]:
     - direct child repos (directories with ``.git``)
     - linked worktrees under ``.worktrees/*`` (also directories with ``.git``)
     - declared griptrees from ``.gitgrip/griptrees.json`` even when they live
-      outside the gripspace root directory
+      outside the gripspace root directory, if the griptree itself points back
+      at this root
+
+    The files of a project may name another project's directory, or link to it. That alone brings none of its
+    sessions here: with links followed, a directory lies in the gripspace or proves that it belongs to it.
     """
     actual_dir = (project_dir or Path.cwd()).resolve()
     dirs: list[Path] = []
     seen: set[Path] = set()
 
-    def _maybe_add_transcript_dir(path: Path) -> None:
+    def _maybe_add_transcript_dir(path: Path, named_by: Path | None = None) -> None:
         if path.resolve() in seen:
+            return
+        if named_by is not None and not _lies_in(path, named_by):
             return
         seen.add(path.resolve())
         # Two projects can share a folder: it is added once.
-        dirs.extend(d for d in project_transcript_dirs_any_root(path) if d not in dirs)
+        dirs.extend(d for d in project_transcript_dirs_any_root(path, left_out) if d not in dirs)
 
     # Always include the actual CWD's transcript dir
     _maybe_add_transcript_dir(actual_dir)
@@ -7725,14 +7910,16 @@ def project_transcript_dirs(project_dir: Path | None = None) -> list[Path]:
             for meta in data.get("griptrees", {}).values():
                 path_str = meta.get("path")
                 if isinstance(path_str, str) and path_str:
-                    _maybe_add_transcript_dir(Path(path_str))
+                    tree = Path(path_str)
+                    own = _marker_target_is_own_child(grip_root, tree, require_live=False)
+                    _maybe_add_transcript_dir(tree, None if own else grip_root)
         try:
             children = sorted(grip_root.iterdir())
         except OSError:
             children = []
         for child in children:
             if child.is_dir() and (child / ".git").exists():
-                _maybe_add_transcript_dir(child)
+                _maybe_add_transcript_dir(child, grip_root)
             elif child.is_dir() and child.name == ".worktrees":
                 try:
                     worktrees = sorted(child.iterdir())
@@ -7740,7 +7927,7 @@ def project_transcript_dirs(project_dir: Path | None = None) -> list[Path]:
                     worktrees = []
                 for wt in worktrees:
                     if wt.is_dir() and (wt / ".git").exists():
-                        _maybe_add_transcript_dir(wt)
+                        _maybe_add_transcript_dir(wt, grip_root)
 
     return dirs
 

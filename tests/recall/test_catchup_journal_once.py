@@ -29,6 +29,7 @@ from synapt.recall.archive import archive_transcripts
 from synapt.recall.config import clear_config_cache
 from synapt.recall.core import project_archive_dir, project_slug, project_transcript_dirs
 from synapt.recall.transcript_copy import CopyBudget
+from synapt.starting import own_python
 
 
 @pytest.fixture
@@ -209,8 +210,9 @@ def test_ctrl_c_in_a_later_copy_goes_through_with_nothing_read_after_it(
     spawned = []
     monkeypatch.setattr(subprocess, "Popen", lambda argv, **k: spawned.append(argv))
     assert cli._spawn_session_start_catchup(project)
-    assert spawned[0][:2] == [sys.executable, "-m"]
-    monkeypatch.setattr(sys, "argv", spawned[0][2:])
+    start = own_python("synapt.recall.cli")
+    assert spawned[0][:len(start)] == start
+    monkeypatch.setattr(sys, "argv", spawned[0][len(start) - 1:])
     _ctrl_c_at(monkeypatch, folders[2])
     opened = []
     real_ids = journal._read_all_session_ids

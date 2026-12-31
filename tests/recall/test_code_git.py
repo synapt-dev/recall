@@ -265,7 +265,7 @@ def test_blame_untracked_path_raises(repo: Path) -> None:
 
 
 def test_module_imports_no_storage_and_no_memory_layer() -> None:
-    """Computed live means computed live: no sqlite, no synapt-internal imports.
+    """Computed live means computed live: no sqlite, no synapt-internal imports but the one that starts git.
 
     Asserted over the parsed import graph rather than trusted to review,
     matching the convention the symbol index established.
@@ -282,7 +282,7 @@ def test_module_imports_no_storage_and_no_memory_layer() -> None:
                 imported.add(node.module)
 
     assert "sqlite3" not in imported
-    assert not any(name == "synapt" or name.startswith("synapt.") for name in imported)
+    assert {name for name in imported if name == "synapt" or name.startswith("synapt.")} == {"synapt.ask_git"}
 
 
 # ---------------------------------------------------------------------------
@@ -292,7 +292,7 @@ def test_module_imports_no_storage_and_no_memory_layer() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_run_git_carries_a_timeout(monkeypatch):
+def test_run_git_carries_a_timeout(repo, monkeypatch):
     """A live-per-call primitive needs a ceiling: a git blocked on index.lock
     or a pathological repo must not hang the caller indefinitely."""
     import synapt.recall.code_git as cg
@@ -304,13 +304,13 @@ def test_run_git_carries_a_timeout(monkeypatch):
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(cg.subprocess, "run", capture)
-    cg._run_git(".", ["log"])
+    cg._run_git(repo, ["log"])
     assert seen.get("timeout") and seen["timeout"] > 0, (
         "no ceiling: a hung git hangs the caller forever"
     )
 
 
-def test_a_timed_out_git_reports_cleanly_without_the_repo_path(tmp_path, monkeypatch):
+def test_a_timed_out_git_reports_cleanly_without_the_repo_path(repo, tmp_path, monkeypatch):
     """Timeout surfaces as the same ValueError contract, path withheld."""
     import synapt.recall.code_git as cg
 
@@ -319,7 +319,7 @@ def test_a_timed_out_git_reports_cleanly_without_the_repo_path(tmp_path, monkeyp
 
     monkeypatch.setattr(cg.subprocess, "run", explode)
     with pytest.raises(ValueError) as e:
-        cg._run_git(tmp_path, ["log"])
+        cg._run_git(repo, ["log"])
     assert "timed out" in str(e.value)
     assert str(tmp_path) not in str(e.value)
 
@@ -334,7 +334,7 @@ def test_error_message_withholds_the_repo_path(tmp_path):
     )
 
 
-def test_git_runs_under_a_pinned_locale(monkeypatch):
+def test_git_runs_under_a_pinned_locale(repo, monkeypatch):
     """Parsers and the error tests above match git's ENGLISH text; an
     unpinned locale is green on this machine and red on a non-English one."""
     import synapt.recall.code_git as cg
@@ -346,7 +346,7 @@ def test_git_runs_under_a_pinned_locale(monkeypatch):
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(cg.subprocess, "run", capture)
-    cg._run_git(".", ["log"])
+    cg._run_git(repo, ["log"])
     env = seen.get("env")
     assert env is not None and env.get("LC_ALL") == "C", (
         "locale unpinned: English-text matching breaks off-locale"

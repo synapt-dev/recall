@@ -139,7 +139,7 @@ def flush_cwd_cache() -> None:
 
 def _project_roots(project_dir: Path | None = None) -> list[Path]:
     """Return project roots whose Codex sessions should be indexed."""
-    from synapt.recall.core import _find_gripspace_root, _git_main_worktree_root
+    from synapt.recall.core import _find_gripspace_root, _git_main_worktree_root, _lies_in
 
     actual_dir = (project_dir or Path.cwd()).resolve()
     roots: list[Path] = []
@@ -163,7 +163,8 @@ def _project_roots(project_dir: Path | None = None) -> list[Path]:
         except OSError:
             children = []
         for child in children:
-            if child.is_dir() and (child / ".git").exists():
+            # A link to another project does not make its sessions ours.
+            if child.is_dir() and (child / ".git").exists() and _lies_in(child, grip_root):
                 _add_root(child)
 
     return roots

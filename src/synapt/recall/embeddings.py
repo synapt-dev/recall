@@ -27,7 +27,10 @@ import threading
 import urllib.request
 from typing import List, Optional
 
-from synapt._models._utils import MODEL_FETCH_HINT, KindOnlyError, ShownValueError, setting_number
+from synapt._models._utils import (
+    MODEL_FETCH_HINT, MODEL_IN_FOLDER_HINT, KindOnlyError, ModelNameInFolder, ShownValueError, model_to_load,
+    setting_number,
+)
 
 # The ONE cosine for the package lives in vector_math, which refuses a width
 # mismatch instead of truncating the dot product. This name is re-exported
@@ -60,6 +63,8 @@ _IMPORT_HINT = "sentence-transformers or a package it needs did not import: rein
 
 
 def _load_hint(exc: Exception) -> str:
+    if isinstance(exc, ModelNameInFolder):
+        return MODEL_IN_FOLDER_HINT
     return _IMPORT_HINT if isinstance(exc, ImportError) else _LOAD_HINT
 
 
@@ -76,7 +81,7 @@ def _child_unavailable_line(error: str) -> str:
     """What the parent says of the child's failed load: the child's reply where it is _load_failed_line's, word for
     word, else the kind alone. EmbeddingUnavailable passes whole wherever it is caught, and a reply that only starts
     like ours could carry any text."""
-    hints = "|".join(re.escape(hint) for hint in (_LOAD_HINT, _IMPORT_HINT))
+    hints = "|".join(re.escape(hint) for hint in (_LOAD_HINT, _IMPORT_HINT, MODEL_IN_FOLDER_HINT))
     ours = rf"EmbeddingUnavailable: model load failed -?\d+s ago, next try in -?\d+s: [^\W\d]\w*\. (?:{hints})"
     if re.fullmatch(ours, error):
         return f"the embedding child failed: {error}"
@@ -215,8 +220,8 @@ def _cached_repo(model_name: str) -> str | None:
     """The repo id whose local cache holds all of `model_name` that sentence-transformers reads, or None.
 
     Accept both fully-qualified (`sentence-transformers/all-MiniLM-L6-v2`) and shorthand
-    (`all-MiniLM-L6-v2`) names. A folder of that name on the disk is what the library loads, so
-    it is left to the library, as is a user who set HF_HUB_OFFLINE. Anything unexpected in the
+    (`all-MiniLM-L6-v2`) names. A full path is left to the library, as is a user who set
+    HF_HUB_OFFLINE. Anything unexpected in the
     cache means the old way, never an error.
     """
     if "HF_HUB_OFFLINE" in os.environ or os.path.isdir(model_name):
@@ -264,6 +269,9 @@ def _load_cached_first(cls, model_name: str, **kwargs):
     LocalEntryNotFoundError is one) and loads again the usual way, which downloads what is missing.
     Any other error, such as running out of memory on the device, is raised at once.
     """
+    # A name without an owner gets the library's own: sentence-transformers for embeddings, cross-encoder for rerankers.
+    owners = () if "/" in model_name else ("sentence-transformers", "cross-encoder")
+    model_name = model_to_load(model_name, *(f"{owner}/{model_name}" for owner in owners))
     repo = _cached_repo(model_name) if _takes_local_files_only(cls) else None
     if repo is not None:
         try:

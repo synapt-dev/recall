@@ -5,9 +5,10 @@ Priority (highest wins): env vars → project config → global config → defau
 
 Config locations:
   - Global: ~/.synapt/config.json
-  - Project: .synapt/recall/config.json (relative to project root)
+  - Project: .synapt/recall/config.json (relative to project root), and there only the
+    keys in PROJECT_MAY_SET. The models and the backend are the person's own choice.
 
-Example config:
+Example global config:
   {
     "models": {
       "embedding": "all-MiniLM-L6-v2",
@@ -38,6 +39,14 @@ DEFAULTS = {
     "consolidation": "mlx-community/Ministral-3-3B-Instruct-2512-4bit",
     "reranker": "cross-encoder/ms-marco-MiniLM-L-6-v2",
 }
+
+# A project's config comes with the project, so somebody else may have written it. A project may hold what recall
+# remembers; it never decides what recall runs, where it sends, or whose key it uses. A model can bring code of its own.
+# So a key counts here only when it is on this list: put one on it only if a stranger may choose its value.
+PROJECT_MAY_SET = ("max_tokens", "query_freshness", "session_start")
+# Read elsewhere, each with its own rule: "memory" below, "sync" in archive.py.
+_PROJECT_KEYS_WITH_A_RULE = ("memory", "sync")
+_MEMORY_KEYS = ("build_min_free_gb",)
 
 # Env var → config key mapping (model overrides)
 _ENV_MAP = {
@@ -94,10 +103,12 @@ class RecallConfig:
     # rather than only logged. Coercing here would also be wrong -- float(True) is 1.0, so a
     # boolean typo would silently become a 1 GB build floor.
     memory: dict[str, tuple[object, str]] = field(default_factory=dict)
-    # `memory.*` keys found in the PROJECT layer, by name. These guards are host properties
+    # `memory.*` keys we know, found in the PROJECT layer, by name. These guards are host properties
     # and never read that layer; they are recorded so `maintenance status` can say so instead
     # of letting a project setting look applied.
     memory_ignored_project_keys: list[str] = field(default_factory=list)
+    # What else the project's config sets in vain, as words to print (see _ignored_words).
+    project_keys_ignored: str = ""
 
     def get_model(self, key: str) -> str:
         """Get a model name by key, with env var override."""
@@ -187,14 +198,21 @@ def _load_json(path: str) -> dict:
     try:
         with open(path) as f:
             return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (OSError, ValueError, RecursionError):  # ValueError: no JSON, no UTF-8, or a number too long to read
         return {}
+
+
+def _ignored_words(keys: set) -> str:
+    """*keys* as words. A key we do not know is counted, not shown: its name is somebody else's text."""
+    known = [key for key in ("backend", "models") if key in keys]
+    others = len(keys) - len(known)
+    return ", ".join(known + ([f"{others} unknown key{'s' if others > 1 else ''}"] if others else []))
 
 
 def load_config() -> RecallConfig:
     """Load and merge configuration from all sources.
 
-    Priority: env vars → project config → global config → defaults.
+    Priority: env vars → project config (PROJECT_MAY_SET only) → global config → defaults.
     Results are cached and reloaded when config files change.
     """
     global _cached_config, _cached_mtime, _cached_project_path
@@ -229,18 +247,20 @@ def load_config() -> RecallConfig:
     if "models" in global_data:
         models.update(global_data["models"])
 
-    # Layer 2: Project config (overrides global)
-    project_data = {}
-    if project_path:
-        project_data = _load_json(project_path)
-        if "models" in project_data:
-            models.update(project_data["models"])
+    # Layer 2: Project config (overrides global, for the keys it may set)
+    project_file = _load_json(project_path) if project_path else {}
+    if not isinstance(project_file, dict):
+        project_file = {}
+    project_data = {key: project_file[key] for key in PROJECT_MAY_SET if key in project_file}
+    project_memory = project_file.get("memory")
+    project_memory = set(project_memory) if isinstance(project_memory, dict) else set()
+    project_keys_ignored = _ignored_words((set(project_file) - {*PROJECT_MAY_SET, *_PROJECT_KEYS_WITH_A_RULE})
+                                          | {("memory", key) for key in project_memory.difference(_MEMORY_KEYS)})
+    if project_keys_ignored:
+        logger.warning("This project's config sets %s: ignored. Set models and backend in ~/.synapt/config.json",
+                       project_keys_ignored)
 
-    backend = (
-        project_data.get("backend")
-        or global_data.get("backend")
-        or "auto"
-    )
+    backend = global_data.get("backend") or "auto"
 
     # Env var for backend override
     env_backend = os.environ.get("SYNAPT_SUMMARY_BACKEND", "").lower()
@@ -252,12 +272,12 @@ def load_config() -> RecallConfig:
     if "max_tokens" in global_data:
         try:
             max_tokens = int(global_data["max_tokens"])
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             logger.warning("Invalid max_tokens in global config, using default")
     if "max_tokens" in project_data:
         try:
             max_tokens = int(project_data["max_tokens"])
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             logger.warning("Invalid max_tokens in project config, using default")
 
     continuity = DEFAULT_SESSION_START_CONTINUITY
@@ -276,7 +296,7 @@ def load_config() -> RecallConfig:
                 continue
             try:
                 query_freshness[key] = float(configured[key])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 logger.warning("Invalid query_freshness.%s, using prior value", key)
 
     # memory: the GLOBAL layer only. These guards are HOST properties, so the
@@ -295,10 +315,7 @@ def load_config() -> RecallConfig:
     elif configured_memory:
         logger.warning("Invalid memory section in the global config, ignoring it")
 
-    memory_ignored_project_keys: list[str] = []
-    project_memory = project_data.get("memory", {})
-    if isinstance(project_memory, dict):
-        memory_ignored_project_keys = sorted(project_memory)
+    memory_ignored_project_keys = sorted(project_memory.intersection(_MEMORY_KEYS))
 
     config = RecallConfig(
         models=models,
@@ -308,6 +325,7 @@ def load_config() -> RecallConfig:
         query_freshness=query_freshness,
         memory=memory,
         memory_ignored_project_keys=memory_ignored_project_keys,
+        project_keys_ignored=project_keys_ignored,
     )
     _cached_config = config
     _cached_mtime = current_mtime

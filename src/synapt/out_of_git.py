@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+
+from synapt.ask_git import ask_git
 
 
 def keep_out_of_git(store: Path) -> None:
@@ -32,7 +35,7 @@ def _git_has_files_of(store: Path) -> bool:
     import subprocess  # not at the top: the session-end checkpoint loads this module and has to stay light
 
     try:
-        asked = subprocess.run(["git", "-C", str(store), "ls-files", "--", "."], capture_output=True, timeout=2)
+        asked = ask_git(store, "--literal-pathspecs", "ls-files", "--", os.path.realpath(store), timeout=2)
     except (OSError, subprocess.SubprocessError):
         return False
-    return asked.returncode == 0 and bool(asked.stdout.strip())
+    return asked is not None and asked.returncode == 0 and bool(asked.stdout.strip())
