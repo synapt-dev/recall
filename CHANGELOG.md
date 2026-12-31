@@ -167,6 +167,10 @@ All notable changes to synapt are documented here.
   saying nothing; `stats` and `setup` name it too. Commands typed by hand still work.
 
 ### Fixed
+- **`synapt recall allow` on Windows tries again when another process has its file open.** When several ran at the
+  same moment, one could end with "Access is denied" and its line was not written. A read at such a moment
+  was taken as "nothing allowed". Both now try again for about a second. If the file is still refused then, the
+  command says so and the file stays as it was. The fault came with 0.31.3.
 - **Recall's log and the lines its commands print no longer quote a damaged text from the store.** When a stored
   text is not valid UTF-8, SQLite's error quotes it whole, and recall wrote that error to its log: a chat turn or a
   saved fact, and a key or an address in it, could end up there. It took a damaged row to happen, for example when
