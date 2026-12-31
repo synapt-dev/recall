@@ -388,6 +388,7 @@ def test_cmd_setup_orchestrates_all_steps(tmp_path):
          patch("synapt.recall.core.Path.cwd", return_value=project_dir), \
          patch("synapt.recall.cli.Path.cwd", return_value=project_dir), \
          patch("synapt.recall.cli.subprocess.run", mock_run), \
+         patch("synapt.recall.cli.program", side_effect=lambda name: name), \
          patch("synapt.recall.cli.shutil.which", return_value="/usr/bin/claude"), \
          patch("synapt.recall.cli._synapt_executable", return_value=_fake_synapt(tmp_path)):
         from synapt.recall.cli import cmd_setup
@@ -491,6 +492,7 @@ def test_cmd_setup_no_transcripts_still_registers_mcp(tmp_path):
          patch("synapt.recall.core.Path.cwd", return_value=project_dir), \
          patch("synapt.recall.cli.Path.cwd", return_value=project_dir), \
          patch("synapt.recall.cli.subprocess.run", mock_run), \
+         patch("synapt.recall.cli.program", side_effect=lambda name: name), \
          patch("synapt.recall.cli.shutil.which", return_value="/usr/bin/claude"), \
          patch("synapt.recall.cli._synapt_executable", return_value=_fake_synapt(tmp_path)):
         from synapt.recall.cli import cmd_setup
@@ -556,6 +558,7 @@ def test_cmd_setup_registers_mcp_with_a_command_that_resolves_on_path(tmp_path):
          patch("synapt.recall.core.Path.cwd", return_value=project_dir), \
          patch("synapt.recall.cli.Path.cwd", return_value=project_dir), \
          patch("synapt.recall.cli.subprocess.run", mock_run), \
+         patch("synapt.recall.cli.program", side_effect=lambda name: name), \
          patch("synapt.recall.cli.shutil.which", return_value="/usr/bin/claude"):
         from synapt.recall.cli import cmd_setup
         args = argparse.Namespace(

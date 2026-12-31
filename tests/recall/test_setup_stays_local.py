@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from synapt.recall.cli import HookSettingsError, _install_global_hooks
+from synapt.starting import on_path
 
 
 def _fake_synapt(root: Path, name: str = "synapt", venv: str = "bin") -> str:
@@ -58,6 +59,7 @@ class _Setup:
         self.project.mkdir()
         self.exe = _fake_synapt(tmp_path) if exe == "AUTO" else exe
         self.run = MagicMock(return_value=MagicMock(returncode=0, stderr="", stdout=""))
+        self.program = lambda name: name  # claude is found, whether or not this machine has it
 
     def __call__(self, **flags) -> None:
         from synapt.recall.cli import cmd_setup
@@ -66,6 +68,7 @@ class _Setup:
              patch("synapt.recall.core.Path.cwd", return_value=self.project), \
              patch("synapt.recall.cli.Path.cwd", return_value=self.project), \
              patch("synapt.recall.cli.subprocess.run", self.run), \
+             patch("synapt.recall.cli.program", side_effect=self.program), \
              patch("synapt.recall.cli.shutil.which", return_value="/usr/bin/claude"), \
              patch("synapt.recall.cli._synapt_executable", return_value=self.exe):
             cmd_setup(_args(**flags))
@@ -98,6 +101,28 @@ def test_register_mcp_is_the_only_path_that_runs_claude(tmp_path, capsys) -> Non
     assert len(calls) == 1 and calls[0][:3] == ["claude", "mcp", "add"]
     assert "Running: claude mcp add" in capsys.readouterr().out
     assert list(setup.home.rglob("*")) == []  # only claude (mocked here) would have written; setup itself did not
+
+
+@pytest.mark.parametrize("there, registered", [("claude.exe", True), ("claude.cmd", False)])
+def test_register_mcp_with_the_lookup_windows_gets(tmp_path, capsys, there, registered) -> None:
+    """claude.exe is started by its full path. With claude.cmd alone nothing is started: setup says so and goes on."""
+    setup = _Setup(tmp_path)
+    folder = tmp_path / "bin with claude"
+    folder.mkdir()
+    (folder / there).touch()
+    setup.program = lambda name: on_path(name + ".exe", str(folder))
+
+    setup(register_mcp=True)
+
+    started = [c[0][0] for c in setup.run.call_args_list if "mcp" in c[0][0]]
+    told = capsys.readouterr()
+    if registered:
+        assert [c[:3] for c in started] == [[str(folder / there), "mcp", "add"]]
+        assert "Registered MCP server" in told.out
+    else:
+        assert started == []
+        assert "MCP registration failed" in told.err and "not registered" in told.out
+    assert "setup complete" in told.out
 
 
 # Row 3 (red on dev): --install-hooks writes three hooks whose command starts with an absolute path to a file.
