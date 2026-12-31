@@ -73,7 +73,7 @@ def test_returns_receipt_before_completion_and_reuses_active_job(monkeypatch, tm
     entered = threading.Event()
     release = threading.Event()
 
-    def blocked_build(project, *, use_embeddings, incremental, progress):
+    def blocked_build(project, *, use_embeddings, incremental, progress, on_saved=None):
         progress("parsing")
         entered.set()
         assert release.wait(2)
@@ -113,7 +113,7 @@ def test_receipt_surfaces_skipped_lines_alongside_config_warnings(monkeypatch, t
     class _FakeIndexWithSkippedLines(_FakeIndex):
         skipped_lines = [{"session_id": "huge", "byte_offset": 0, "size": 6_000_000}]
 
-    def fake_build(project, *, use_embeddings, incremental, progress):
+    def fake_build(project, *, use_embeddings, incremental, progress, on_saved=None):
         progress("parsing")
         return _FakeIndexWithSkippedLines()
 
@@ -141,7 +141,7 @@ def test_receipt_accepts_index_without_optional_build_metadata(monkeypatch, tmp_
         def stats() -> dict:
             return {"chunk_count": 1, "session_count": 1}
 
-    def fake_build(project, *, use_embeddings, incremental, progress):
+    def fake_build(project, *, use_embeddings, incremental, progress, on_saved=None):
         progress("parsing")
         return _IndexWithoutBuildMetadata()
 
@@ -164,7 +164,7 @@ def test_same_process_status_does_not_reprobe_its_own_marker(monkeypatch, tmp_pa
     entered = threading.Event()
     release = threading.Event()
 
-    def blocked_build(project, *, use_embeddings, incremental, progress):
+    def blocked_build(project, *, use_embeddings, incremental, progress, on_saved=None):
         progress("parsing")
         entered.set()
         assert release.wait(2)
@@ -240,7 +240,7 @@ def test_status_cannot_overwrite_a_terminal_receipt_with_interrupted(monkeypatch
     release = threading.Event()
     original_owner_alive = server._receipt_owner_alive
 
-    def blocked_build(project, *, use_embeddings, incremental, progress):
+    def blocked_build(project, *, use_embeddings, incremental, progress, on_saved=None):
         progress("parsing")
         entered.set()
         assert release.wait(2)
@@ -268,7 +268,7 @@ def test_status_cannot_overwrite_a_terminal_receipt_with_interrupted(monkeypatch
 def test_failure_is_a_terminal_durable_receipt(monkeypatch, tmp_path):
     from synapt.recall import cli, server
 
-    def failed_build(project, *, use_embeddings, incremental, progress):
+    def failed_build(project, *, use_embeddings, incremental, progress, on_saved=None):
         progress("indexing")
         raise RuntimeError("fixture boom")
 
@@ -321,7 +321,7 @@ def test_a_failed_build_writes_and_reads_out_its_errors_kind_and_words_of_ours_o
     error quoted: a stored text SQLite quotes, also in the middle of a wrapper's text, or a proxy address."""
     from synapt.recall import cli, server
 
-    def failed_build(project, *, use_embeddings, incremental, progress):
+    def failed_build(project, *, use_embeddings, incremental, progress, on_saved=None):
         progress("indexing")
         raise error
 
@@ -341,7 +341,7 @@ def test_a_failed_build_writes_and_reads_out_its_errors_kind_and_words_of_ours_o
 def test_a_build_stopped_for_memory_keeps_recalls_own_words_on_the_receipt(monkeypatch, tmp_path):
     from synapt.recall import cli, server
 
-    def stopped_build(project, *, use_embeddings, incremental, progress):
+    def stopped_build(project, *, use_embeddings, incremental, progress, on_saved=None):
         progress("stopped_before_save")
         return None
 
@@ -375,7 +375,7 @@ def test_worker_start_failure_rewrites_prewritten_receipt_as_failed(monkeypatch,
 def test_lock_timeout_is_failed_not_reported_as_empty(monkeypatch, tmp_path):
     from synapt.recall import cli, server
 
-    def lock_timeout(project, *, use_embeddings, incremental, progress):
+    def lock_timeout(project, *, use_embeddings, incremental, progress, on_saved=None):
         progress("lock_timeout")
         return None
 
@@ -391,7 +391,7 @@ def test_lock_timeout_is_failed_not_reported_as_empty(monkeypatch, tmp_path):
 def test_no_transcripts_is_a_completed_empty_build(monkeypatch, tmp_path):
     from synapt.recall import cli, server
 
-    def empty_build(project, *, use_embeddings, incremental, progress):
+    def empty_build(project, *, use_embeddings, incremental, progress, on_saved=None):
         progress("parsing")
         return None
 
@@ -408,7 +408,7 @@ def test_no_transcripts_is_a_completed_empty_build(monkeypatch, tmp_path):
 def test_cache_invalidation_warning_preserves_terminal_receipt(monkeypatch, tmp_path):
     from synapt.recall import cli, server
 
-    def build(project, *, use_embeddings, incremental, progress):
+    def build(project, *, use_embeddings, incremental, progress, on_saved=None):
         progress("finalizing")
         return _FakeIndex()
 
@@ -686,7 +686,7 @@ def test_changed_shards_excludes_unchanged_existing_store(monkeypatch, tmp_path)
     index_dir.mkdir(parents=True)
     (index_dir / "data_001.db").write_bytes(b"unchanged")
 
-    def build(project, *, use_embeddings, incremental, progress):
+    def build(project, *, use_embeddings, incremental, progress, on_saved=None):
         progress("indexing")
         (index_dir / "data_002.db").write_bytes(b"changed")
         return _FakeIndex()
@@ -714,7 +714,7 @@ def test_changed_shards_detects_wal_only_change(monkeypatch, tmp_path):
     unchanged.write_bytes(b"unchanged base")
     unchanged_wal.write_bytes(b"unchanged wal")
 
-    def build(project, *, use_embeddings, incremental, progress):
+    def build(project, *, use_embeddings, incremental, progress, on_saved=None):
         progress("indexing")
         changed_wal.write_bytes(b"after with a different size")
         return _FakeIndex()
@@ -760,7 +760,7 @@ def test_progress_write_contends_for_the_receipt_lock_like_every_other_writer(
         with events_lock:
             write_events.append((receipt.get("phase"), time.monotonic()))
 
-    def fake_build(project, *, use_embeddings, incremental, progress):
+    def fake_build(project, *, use_embeddings, incremental, progress, on_saved=None):
         assert proceed.wait(2), "main thread never signaled proceed"
         progress("parsing")  # the write under test, timed against the held lock
         return _FakeIndex()

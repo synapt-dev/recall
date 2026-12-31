@@ -125,6 +125,15 @@ All notable changes to synapt are documented here.
   to add search by meaning: install `"synapt[all]"` (several GB) the way you installed synapt (uv
   tool, pipx or pip). It says nothing about it when an embedding provider is at work. The line takes the place of
   the setup lines about the same; `synapt recall stats` still reports it when asked.
+- **A session start no longer reads again the past sessions that changed nothing.** If your
+  sessions start slowly on a project with many past sessions, this is for you. The catch-up kept
+  opening every past transcript that never got a journal entry, at every start. It now remembers,
+  in the project's own store beside its copied transcripts, which transcripts it read and found
+  nothing in, for the folder it read them for, and skips them while they keep their size and time.
+  Not beside the journal: SYNAPT_RECALL_ROOT or GRIPSPACE_ROOT can send the journal to another
+  store, and this file names this project's transcripts. A transcript that grows or changes, or
+  one that could not be read, is read again. If that file is lost or damaged, the start reads
+  everything as before.
 - **Recall started in a subfolder of a git checkout now uses the checkout's store.** If you already
   use recall from a subfolder of a git checkout, it keeps using the memory saved there; a subfolder
   you have not used before now shares the checkout's memory instead of starting empty. It takes the
@@ -417,6 +426,31 @@ All notable changes to synapt are documented here.
   A damaged row stays damaged; logs, transcripts and build receipts that already hold such a text are not
   touched. Still
   open: the handlers inside tools, the command line's tracebacks, and logs.
+- **A build started with the `recall_build` tool is no longer reported failed when only a receipt write
+  failed after the index was saved.** The build writes a small progress receipt as it goes. When one of
+  those writes was refused after the save (a full disk; on Windows, a reader holding the receipt as it
+  was replaced), `recall_build_status` said the build failed with that error, though the new index was
+  saved and searched. Now a refused progress write is kept in the receipt's `warnings` and the build goes
+  on, and an error in a later step after the save gives `completed` with a warning naming the step; the
+  receipt also says `index_saved`, and only when it did save: a build with nothing new leaves the word out,
+  since nothing was lost. An error before the save, a stop for memory and an interrupt are
+  reported as before. When the last receipt write itself is refused, status says the outcome was not
+  recorded, not that the process exited, and then how this server saw the build end: failed with its
+  reason, or completed. If a build of yours was already
+  marked failed this way, its receipt stays marked failed for good: nothing rewrites a finished receipt.
+  To see that the index is there, run `recall_stats` or search for something from that session. Running
+  `recall_build` again is safe. An older recall reading a new
+  receipt ignores the two new fields.
+- **A session start no longer runs git twice for every past session that changed no file.** At each
+  start recall writes a journal entry for every past session that has none, and an entry is written
+  only when the session changed a file in the project. It used to ask git for the branch and the
+  recent commits for every such session first, and throw both answers away when nothing had changed,
+  so on a project with many past sessions a start could take a very long time. In a linked checkout,
+  finding the workspace's name started git for every session as well. Now git is asked only when an
+  entry will be written, and once for the whole start, since the answers are the same for every
+  entry. The entries, their order and what a start prints are as before, and a git that fails or
+  hangs still leaves an entry with an empty branch and log. `synapt recall journal --write`, the entry written
+  before a compact and the journal tool of the MCP server write the same entries as before.
 - **In a store split with `synapt recall split`, a build that lands while recall is reading no longer
   leaves the session list of the store before it.** Only a store split with the split command is
   concerned; a store in one file has no `CURRENT` and was never affected. In a split store, recall keeps

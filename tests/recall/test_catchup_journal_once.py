@@ -103,10 +103,11 @@ def test_each_unjournaled_file_is_read_whole_once_a_pass(project, tmp_path, monk
         names.append(_session(folders[i % 4], f"s{i:02d}", f"sid-{i:02d}").name)
     assert project_transcript_dirs(project) == folders
 
-    for _ in range(2):  # the first pass fills the archive; the second is every session start after
+    for n in range(2):  # the first pass fills the archive; the second is every session start after
         whole_reads.clear()
         _catchup()
-        assert dict(whole_reads) == {name: 1 for name in names}
+        # The second pass reads none: the catch-up remembers what gave nothing.
+        assert dict(whole_reads) == ({name: 1 for name in names} if n == 0 else {})
     assert _journaled() == []
 
 

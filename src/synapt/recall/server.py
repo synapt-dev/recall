@@ -2268,6 +2268,8 @@ BUILD_HINT = ("its text is left out, as it can hold a network address or a store
               "in a terminal to see where it stopped")
 _BUILD_SERVER_INSTANCE = uuid.uuid4().hex
 _BUILD_THREADS: dict[str, threading.Thread] = {}
+# Builds of this server whose last receipt write was refused: build id -> what the receipt could not say.
+_BUILD_UNRECORDED: dict[str, dict] = {}
 _BUILD_SERVER_MARKERS: dict[str, tuple[str, int]] = {}
 
 
@@ -2286,6 +2288,13 @@ def _write_build_receipt(project: Path, receipt: dict) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     receipt["updated_at"] = datetime.now(timezone.utc).isoformat()
     atomic_json_write(receipt, _build_receipt_path(project, receipt["build_id"]))
+
+
+def _receipt_write_error(exc: Exception) -> str:
+    """What may be said of a refused receipt write: the kind, and the system's own words for it (a full disk)."""
+    if isinstance(exc, OSError) and exc.strerror:
+        return f"{type(exc).__name__}: {exc.strerror}"
+    return kind_and_line(exc, BUILD_HINT)
 
 
 def _read_build_receipt(path: Path) -> dict:
@@ -2356,6 +2365,13 @@ def _read_build_receipt(path: Path) -> dict:
             raise ValueError(f"{state} receipt error is invalid")
     if "cache_warning" in value and not isinstance(value["cache_warning"], str):
         raise ValueError("receipt cache_warning is invalid")
+    # Both are optional: a receipt written before they existed reads as it always did.
+    if "warnings" in value and not (
+        isinstance(value["warnings"], list) and all(isinstance(item, str) for item in value["warnings"])
+    ):
+        raise ValueError("receipt warnings is invalid")
+    if "index_saved" in value and type(value["index_saved"]) is not bool:
+        raise ValueError("receipt index_saved is invalid")
     return value
 
 
@@ -2440,12 +2456,37 @@ def _active_build_receipt(project: Path) -> dict | None:
             continue
         if _receipt_owner_alive(project, receipt):
             return receipt
-        receipt["state"] = "interrupted"
-        receipt["phase"] = "interrupted"
-        receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
-        receipt["error"] = "build process exited before writing a terminal receipt"
+        _mark_receipt_unowned(receipt)
         _write_build_receipt(project, receipt)
     return None
+
+
+def _mark_receipt_unowned(receipt: dict) -> None:
+    """A queued or running receipt whose writer is gone. If this server saw the writer's last receipt write
+    refused, it says the outcome was not recorded: the build may have finished, so neither failed nor exited."""
+    receipt["state"] = "interrupted"
+    receipt["phase"] = "interrupted"
+    receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
+    unrecorded = _BUILD_UNRECORDED.get(str(receipt.get("build_id") or ""))
+    if unrecorded is None:
+        receipt["error"] = "build process exited before writing a terminal receipt"
+        return
+    receipt["error"] = (
+        f"outcome not recorded: the last receipt write failed after phase {unrecorded['phase']} "
+        f"({unrecorded['error']}). recall_stats shows whether the index has it. Running recall_build again is safe."
+        + _unrecorded_seen(unrecorded)
+    )
+    if unrecorded["index_saved"]:
+        receipt["index_saved"] = True
+
+
+def _unrecorded_seen(unrecorded: dict) -> str:
+    """What this server saw of the build's end, when its last receipt write was refused."""
+    if unrecorded.get("state") == "failed":
+        return f" This server saw the build end as failed: {unrecorded.get('outcome') or 'no reason kept'}."
+    if unrecorded.get("state") == "completed":
+        return " This server saw the build end as completed."
+    return ""
 
 
 def _index_file_snapshot(project: Path) -> dict[str, tuple[int, ...]]:
@@ -2473,7 +2514,10 @@ def _run_build_job(project: Path, receipt: dict, incremental: bool) -> None:
 
     before = _index_file_snapshot(project)
 
+    reached = [receipt.get("phase", "queued")]
+
     def report(phase: str) -> None:
+        reached.append(phase)
         receipt["state"] = "running"
         receipt["phase"] = phase
         if "started_at" not in receipt:
@@ -2482,14 +2526,57 @@ def _run_build_job(project: Path, receipt: dict, incremental: bool) -> None:
         # (and, on Windows, atomic_json_write's rename could collide with an
         # open-for-read handle and raise PermissionError) because it was the
         # only writer in this module not holding _BUILD_RECEIPT_LOCK.
-        with _BUILD_RECEIPT_LOCK:
-            _write_build_receipt(project, receipt)
+        # Progress is advice and never decides the outcome: a refused write (a full disk, or that
+        # Windows rename) is kept as a warning and the build goes on.
+        try:
+            with _BUILD_RECEIPT_LOCK:
+                _write_build_receipt(project, receipt)
+        except Exception as exc:
+            receipt.setdefault("warnings", []).append(_after_write(
+                [], [(f"progress receipt at phase {phase}", _receipt_write_error(exc))],
+                "Progress is advice; the build went on.",
+            ))
 
+    def on_saved() -> None:
+        # Called by the build once a new reader searches the new index, not when the save starts. Only true is ever
+        # written: a build with nothing new saves nothing and has lost nothing, and a job killed before its next
+        # write cannot say, so "false" would read as a loss.
+        receipt["index_saved"] = True
+
+    def closing(step: str, read, fallback):
+        # A closing step after the save: an ordinary error there is a warning that names the step, not a failure.
+        # Before the save it still fails the build. The stops this job raises itself are not closing steps.
+        nonlocal step_error
+        try:
+            return read()
+        except Exception as exc:
+            if not receipt.get("index_saved"):
+                raise
+            step_error = kind_and_line(exc, BUILD_HINT)
+            receipt.setdefault("warnings", []).append(_after_write(
+                ["the index (a new search reads it)"], [(f"step {step}", step_error)],
+                "Running recall_build again is safe.",
+            ))
+            return fallback
+
+    step_error = ""
     try:
         report("starting")
-        final_index = _archive_and_build(
-            project, use_embeddings=True, incremental=incremental, progress=report,
-        )
+        try:
+            final_index = _archive_and_build(
+                project, use_embeddings=True, incremental=incremental, progress=report, on_saved=on_saved,
+            )
+        except Exception as exc:
+            # Only an ordinary error, and only once the index is live: a stop for memory, a cancel or an
+            # interrupt is a BaseException and keeps the words and state it has always had.
+            if not receipt.get("index_saved"):
+                raise
+            final_index = None
+            step_error = kind_and_line(exc, BUILD_HINT)
+            receipt.setdefault("warnings", []).append(_after_write(
+                ["the index (a new search reads it)"], [(f"step {receipt['phase']}", step_error)],
+                "Running recall_build again is safe.",
+            ))
         if receipt.get("phase") == "lock_timeout":
             raise ShownRuntimeError("timed out waiting for the build lock")
         if receipt.get("phase") in BUILD_NOT_FINISHED:
@@ -2497,20 +2584,24 @@ def _run_build_job(project: Path, receipt: dict, incremental: bool) -> None:
                 "the build was stopped because the computer ran short of memory. "
                 + BUILD_NOT_FINISHED[receipt["phase"]]
             )
-        after = _index_file_snapshot(project)
+        updated_shards = closing("index snapshot", lambda: sorted(
+            name for name, fingerprint in _index_file_snapshot(project).items()
+            if before.get(name) != fingerprint
+        ), [])
+        if step_error and final_index is None:
+            stats, result = {}, ""
+        elif final_index and final_index.chunks:
+            stats, result = closing("index stats", lambda: (final_index.stats(), "index built"), ({}, ""))
+        else:
+            stats, result = {"chunk_count": 0, "session_count": 0}, "no transcripts found"
         receipt["state"] = "completed"
         receipt["phase"] = "completed"
         receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
-        receipt["updated_shards"] = sorted(
-            name for name, fingerprint in after.items()
-            if before.get(name) != fingerprint
+        receipt["updated_shards"] = updated_shards
+        receipt["stats"] = stats if isinstance(stats, dict) else {}
+        receipt["result"] = (
+            "index saved; a later step did not finish (see warnings)" if step_error else result
         )
-        if final_index and final_index.chunks:
-            receipt["stats"] = final_index.stats()
-            receipt["result"] = "index built"
-        else:
-            receipt["stats"] = {"chunk_count": 0, "session_count": 0}
-            receipt["result"] = "no transcripts found"
         # Visible even on the "no transcripts found" branch: a
         # store whose only source content is one oversize file still needs
         # its skip on the receipt, not just a silent zero-chunk result.
@@ -2538,7 +2629,21 @@ def _run_build_job(project: Path, receipt: dict, incremental: bool) -> None:
                 receipt["cache_warning"] = f"{type(exc).__name__}: {exc}"
             finally:
                 with _BUILD_RECEIPT_LOCK:
-                    _write_build_receipt(project, receipt)
+                    try:
+                        _write_build_receipt(project, receipt)
+                    except Exception as exc:
+                        # The file keeps the last write that held; status says the outcome was not recorded.
+                        _BUILD_UNRECORDED[receipt["build_id"]] = {
+                            "phase": reached[-1],
+                            "error": _receipt_write_error(exc),
+                            "index_saved": bool(receipt.get("index_saved")),
+                            "state": receipt.get("state"),
+                            "outcome": receipt.get("error") if receipt.get("state") == "failed" else "",
+                        }
+                        logging.getLogger("synapt.recall").warning(
+                            "build %s: the last receipt write failed: %s.%s", receipt["build_id"], _receipt_write_error(exc),
+                            _unrecorded_seen(_BUILD_UNRECORDED[receipt["build_id"]]),
+                        )
                     _BUILD_THREADS.pop(receipt["build_id"], None)
         finally:
             # The guarded terminal write normally removes the thread. Keep the
@@ -2644,11 +2749,15 @@ def recall_build_status(build_id: str = "") -> str:
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             return f"Build receipt unreadable: {type(exc).__name__}: {exc}"
         if receipt.get("state") in {"queued", "running"} and not _receipt_owner_alive(project, receipt):
-            receipt["state"] = "interrupted"
-            receipt["phase"] = "interrupted"
-            receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
-            receipt["error"] = "build process exited before writing a terminal receipt"
-            _write_build_receipt(project, receipt)
+            _mark_receipt_unowned(receipt)
+            try:
+                _write_build_receipt(project, receipt)
+            except Exception as exc:
+                # The answer still stands; only its copy on disk is missing.
+                receipt.setdefault("warnings", []).append(_after_write(
+                    [], [("this status in the receipt file", _receipt_write_error(exc))],
+                    "The file still holds the last write that held.",
+                ))
     return json.dumps(receipt, indent=2, sort_keys=True)
 
 
@@ -4332,6 +4441,18 @@ def _contest_text(db, node_id: str, fact) -> str:
 
 class _IndexBehind(Exception):
     """knowledge.jsonl holds the change but the index write failed; a sync finishes it."""
+
+
+def _after_write(saved: list[str], not_saved: list[tuple[str, str]], then: str) -> str:
+    """The words after a write that held: what is saved, then what is not with its error, then one instruction.
+
+    Never leads with "failed": a reader that stops at the first word must not think the write was lost.
+    """
+    parts = [f"Saved: {', '.join(saved)}."] if saved else []
+    parts.extend(f"Not saved: {what} ({error})." for what, error in not_saved)
+    if then:
+        parts.append(then)
+    return " ".join(parts)
 
 
 def _apply_contest_resolution(

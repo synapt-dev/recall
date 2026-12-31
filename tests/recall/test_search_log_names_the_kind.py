@@ -150,7 +150,7 @@ def test_an_error_that_was_never_raised_has_no_place():
 
 
 SAYS_NO_TEXT = {"error_reason", "error_kind_line", "kind_and_line", "sqlite_error_text", "said_for_failure", "error_trace",
-                "_load_hint"}  # _load_hint: one of three fixed sentences, chosen by the error's class
+                "_receipt_write_error", "_load_hint"}  # _load_hint: one of three fixed sentences, chosen by the error's class
 
 
 def _quotes(source: str) -> list[int]:
