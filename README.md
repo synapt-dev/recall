@@ -631,8 +631,9 @@ and copies of transcripts for good, so keep a copy first if you may want them ba
    rm -rf ~/.synapt ~/.synapse-recall
    ```
 
-6. **Remove the program**, the way you installed it: `uv tool uninstall synapt`, `pipx uninstall synapt` or
-   `pip uninstall synapt`.
+6. **Remove the program**, the way you installed it: `uv tool uninstall synapt`, `pipx uninstall synapt`,
+   `pip uninstall synapt` or `brew uninstall synapt`. A program file you downloaded from a release page: delete that
+   file.
 
 What these steps do not reach:
 
