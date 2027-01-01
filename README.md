@@ -57,6 +57,8 @@ synapt init
 
 No uv? `pipx install synapt` works the same way. A plain `pip install` outside a virtualenv is refused by current Debian-family Pythons (`externally-managed-environment`, PEP 668).
 
+**Already have synapt?** Typing the install line again does not update it. Run `uv tool upgrade synapt` (or `pipx upgrade synapt`, or `brew upgrade synapt`), then `synapt --version`, and restart your agent sessions: a running one keeps the old version. If yours is older than 0.31.3, please update: [what that release fixes](https://github.com/synapt-dev/recall/releases/tag/v0.31.3).
+
 That gives you:
 - a project-local `.synapt/` memory store
 - indexed Claude Code and Codex transcripts
