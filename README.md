@@ -570,12 +570,14 @@ and copies of transcripts for good, so keep a copy first if you may want them ba
        shutil.copy2(path, before)
    settings = json.loads(path.read_text(encoding="utf-8"))
    ours = lambda hook: all(word in hook.get("command", "") for word in ("synap", " recall "))
-   for event, groups in list(settings.get("hooks", {}).items()):
-       for group in groups:
-           group["hooks"] = [hook for hook in group.get("hooks", []) if not ours(hook)]
-       settings["hooks"][event] = [group for group in groups if group["hooks"]]
-       if not settings["hooks"][event]:
-           del settings["hooks"][event]
+   kept = {}
+   for event, groups in settings.get("hooks", {}).items():
+       groups = [{**group, "hooks": [hook for hook in group.get("hooks", []) if not ours(hook)]} for group in groups]
+       groups = [group for group in groups if group.get("hooks")]
+       if groups:
+           kept.update({event: groups})
+   if "hooks" in settings:
+       settings.update(hooks=kept)
    path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
    PY
    ```
