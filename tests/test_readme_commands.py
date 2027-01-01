@@ -171,7 +171,7 @@ def test_a_second_run_of_the_hook_step_keeps_the_first_copy(tmp_path, monkeypatc
     for _ in range(2):
         subprocess.run([sys.executable, "-c", step], check=True, timeout=60)
     assert "synapt" not in path.read_text(encoding="utf-8")
-    assert path.with_name("settings.json.before").read_text(encoding="utf-8") == text
+    assert path.with_name("settings.json.before-synapt-removal").read_text(encoding="utf-8") == text
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the README gives these steps for macOS and Linux")
