@@ -549,6 +549,106 @@ write before it does:
 
 `synapt recall setup` remains available as the explicit recall-scoped equivalent.
 
+## Remove recall and all its data
+
+There is no command for this yet. These are the steps by hand, for macOS and Linux. They delete saved facts, journals
+and copies of transcripts for good, so keep a copy first if you may want them back.
+
+1. **Close** Claude Code, Codex and anything else that runs `synapt`, so that nothing writes while you delete.
+
+2. **Take the hooks out** of `~/.claude/settings.json`, if synapt put any there: `synapt init --install-hooks` and
+   `synapt recall install-hook` add them, and the setup of older versions added them without being asked. If you are not
+   sure, run this: it changes only hooks that call synapt, keeps every other setting, and leaves the file as it was
+   beside it, as `settings.json.before-synapt-removal`:
+
+   ```bash
+   python3 - <<'PY'
+   import json, pathlib, shutil
+   path = pathlib.Path.home() / ".claude" / "settings.json"
+   before = path.with_name("settings.json.before-synapt-removal")
+   if not before.exists():
+       shutil.copy2(path, before)
+   settings = json.loads(path.read_text(encoding="utf-8"))
+   ours = lambda hook: all(word in hook.get("command", "") for word in ("synap", " recall "))
+   kept = {}
+   for event, groups in settings.get("hooks", {}).items():
+       groups = [{**group, "hooks": [hook for hook in group.get("hooks", []) if not ours(hook)]} for group in groups]
+       groups = [group for group in groups if group.get("hooks")]
+       if groups:
+           kept.update({event: groups})
+   if "hooks" in settings:
+       settings.update(hooks=kept)
+   path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+   PY
+   ```
+
+3. **Take the server out** of your assistant. For Claude Code, run these in a terminal, in each project; one that finds
+   nothing says so:
+
+   ```bash
+   claude mcp remove synapt -s local
+   claude mcp remove synapt -s project
+   claude mcp remove synapt -s user
+   ```
+
+   A project's `.mcp.json` stays, without our entry; delete it if nothing else is in it. If you installed the plugin:
+
+   ```bash
+   claude plugin uninstall synapt-recall@synapt-plugins
+   claude plugin marketplace remove synapt-plugins
+   ```
+
+   For Codex, delete the `[mcp_servers.synapt]` and `[mcp_servers.synapt.env]` parts of `~/.codex/config.toml`.
+
+   If you linked or copied a file from our plugin folders by hand, to `.codex/hooks.json` or `.claude/settings.json` in a
+   project, take that out too.
+
+4. **Find the data.** Each project has its own `.synapt` folder; the other two names are from older versions:
+
+   ```bash
+   find ~ -type d \( -name .synapt -o -name .synapse-recall -o -path '*/.synapse/recall' \) -prune 2>/dev/null
+   ```
+
+   This looks in your home folder only. If you have projects elsewhere, on another disk for instance, run it once more
+   with that folder in place of `~`.
+
+5. **Delete it**, one folder at a time. Leave the two that lie right in your home, `~/.synapt` and `~/.synapse-recall`,
+   for the end. Put each other path from that list in place of `/path/to/project/.synapt`, and take the `.synapt/`
+   line out of the project's `.gitignore`:
+
+   ```bash
+   rm -rf "/path/to/project/.synapt"
+   ```
+
+   `~/.synapt` holds your settings, team messages and the data of the framework integrations. Other synapt tools can
+   keep files there too, and `~/.synapse-recall` is from an older version. So look first:
+
+   ```bash
+   ls -A ~/.synapt
+   ```
+
+   Do you know everything in that list, and can all of it go? Then:
+
+   ```bash
+   rm -rf ~/.synapt ~/.synapse-recall
+   ```
+
+6. **Remove the program**, the way you installed it: `uv tool uninstall synapt`, `pipx uninstall synapt`,
+   `pip uninstall synapt` or `brew uninstall synapt`. A program file you downloaded from a release page: delete that
+   file.
+
+What these steps do not reach:
+
+- `~/.claude/settings.json.before-synapt-removal` from step 2, a full copy of your old settings: delete it once your
+  assistant works as you want
+- your assistant's own transcripts, in `~/.claude/projects` and `~/.codex/sessions`; recall only read them
+- a Hugging Face dataset, if you set up sync: delete it on their site
+- archives you made with `synapt recall export`, and your backups
+- a store kept elsewhere, through `SYNAPT_RECALL_ROOT` or a `.synapt` that is a link
+- models an extra downloaded, in `~/.cache/huggingface`, which other programs may use too
+- what `uv` and `pip` keep of packages they downloaded, in their own caches
+- pictures and files uploaded in the dashboard, in `synapt-uploads` in the system's temporary folder
+
 ## Product tiers
 
 synapt is one memory system with a clear adoption ladder:
