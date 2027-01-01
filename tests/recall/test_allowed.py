@@ -7,12 +7,13 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
 
 from synapt import allowed, checkpoint
-from synapt.recall import cli
+from synapt.recall import cli, generations
 from synapt.recall.core import TranscriptChunk, project_data_dir, project_worktree_dir
 from synapt.recall.generations import PointerUnreadable, read_current_generation, rebuild_and_publish
 
@@ -257,6 +258,67 @@ def test_many_at_once_each_keep_their_line(tmp_path):
     running = [subprocess.Popen([sys.executable, "-c", code, str(tmp_path / str(i))], env=_home_env(home)) for i in range(12)]
     assert [p.wait(60) for p in running] == [0] * 12
     assert len(json.loads((home / ".synapt" / "allowed.json").read_text(encoding="utf-8"))) == 12
+
+
+@pytest.mark.parametrize("windows, refusals, kept", [(True, 2, True), (True, 99, False), (False, 1, False)])
+def test_a_refused_swap_is_tried_again_on_windows_only(tmp_path, monkeypatch, windows, refusals, kept):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(generations, "_on_windows", lambda: windows)
+    monkeypatch.setattr(generations, "RETRY_BASE_DELAY", 0.0)
+    allowed.allow(tmp_path / "first", upload="a/b")
+    before, swap, left = allowed.allowed_file().read_bytes(), os.replace, [refusals]
+
+    def refuse(old, new):
+        if left[0]:
+            left[0] -= 1
+            raise PermissionError(13, "Access is denied")
+        swap(old, new)
+
+    monkeypatch.setattr(os, "replace", refuse)
+    if kept:
+        allowed.allow(tmp_path / "second", upload="c/d")
+        assert len(json.loads(allowed.allowed_file().read_text(encoding="utf-8"))) == 2
+    else:
+        with pytest.raises(PermissionError):
+            allowed.allow(tmp_path / "second", upload="c/d")
+        assert allowed.allowed_file().read_bytes() == before
+    assert sorted(p.name for p in allowed.allowed_file().parent.iterdir()) == ["allowed.json", "allowed.json.lock"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to swap a file that is open")
+def test_a_file_another_reader_has_open_is_swapped_when_it_closes(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    allowed.allow(tmp_path / "first", upload="a/b")
+    other = tmp_path / "other"
+    other.write_text("{}", encoding="utf-8")
+    held = open(allowed.allowed_file(), encoding="utf-8")
+    try:
+        with pytest.raises(PermissionError):
+            os.replace(other, allowed.allowed_file())
+        threading.Timer(0.2, held.close).start()
+        allowed.allow(tmp_path / "second", upload="c/d")
+    finally:
+        held.close()
+    assert len(json.loads(allowed.allowed_file().read_text(encoding="utf-8"))) == 2
+
+
+@pytest.mark.parametrize("windows, refusals, kept", [(True, 2, True), (True, 99, False), (False, 1, False)])
+def test_a_refused_read_is_tried_again_on_windows_only(tmp_path, monkeypatch, windows, refusals, kept):
+    """A read that falls into another process's swap is no "nothing allowed"."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(generations, "_on_windows", lambda: windows)
+    monkeypatch.setattr(generations, "RETRY_BASE_DELAY", 0.0)
+    allowed.allow(tmp_path / "project", upload="a/b")
+    read, left = Path.read_text, [refusals]
+
+    def refuse(path, *args, **kwargs):
+        if path == allowed.allowed_file() and left[0]:
+            left[0] -= 1
+            raise PermissionError(13, "Permission denied")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", refuse)
+    assert allowed.allowed(tmp_path / "project") == ({"upload": "a/b"} if kept else {})
 
 
 @pytest.mark.parametrize("name", ["..", "../..", "../../../other/index", "/etc", "a/b"])

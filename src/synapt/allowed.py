@@ -33,10 +33,19 @@ def allowed_file() -> Path:
 
 def _read() -> dict:
     """Every line. ValueError when the file is there and is not what we write, so nothing is written over it."""
+    file = allowed_file()
     try:
-        said = json.loads(allowed_file().read_text(encoding="utf-8"))
+        try:
+            text = file.read_text(encoding="utf-8")
+        except PermissionError:  # on Windows also for the moment in which another process swaps the file
+            from synapt.recall.generations import _on_windows, _retry_on_windows
+
+            if not _on_windows():
+                raise
+            text = _retry_on_windows(lambda: file.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
+    said = json.loads(text)
     if not isinstance(said, dict):
         raise ValueError("not a table")
     return said
@@ -58,6 +67,7 @@ def allow(folder: Path, **lines: object) -> None:
     with its next update, and a yes said before it came is no yes to that one.
     """
     from synapt.recall._filelock import lock_exclusive, unlock
+    from synapt.recall.generations import _atomic_replace_with_retry
 
     if lines.get("links") is True:
         lines["links"] = links_leading_out(folder)
@@ -78,7 +88,7 @@ def allow(folder: Path, **lines: object) -> None:
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as stream:
                     json.dump(said, stream, indent=2)
-                os.replace(new, file)
+                _atomic_replace_with_retry(new, file)  # Windows refuses while another process has the old file open
             except BaseException:
                 os.unlink(new)
                 raise
