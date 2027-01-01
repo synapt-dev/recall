@@ -601,29 +601,34 @@ and copies of transcripts for good, so keep a copy first if you may want them ba
 
 1. **Close** Claude Code, Codex and anything else that runs `synapt`, so that nothing writes while you delete.
 
-2. **Take the hooks out** of `~/.claude/settings.json`, if you used `--install-hooks`. This keeps every other setting
-   and leaves the file as it was beside it, as `settings.json.before`:
+2. **Take the hooks out** of `~/.claude/settings.json`, if synapt put any there: `synapt init --install-hooks` and
+   `synapt recall install-hook` add them, and the setup of older versions added them without being asked. If you are not
+   sure, run this: it changes only hooks that call synapt, keeps every other setting, and leaves the file as it was
+   beside it, as `settings.json.before-synapt-removal`:
 
    ```bash
    python3 - <<'PY'
    import json, pathlib, shutil
    path = pathlib.Path.home() / ".claude" / "settings.json"
-   before = path.with_name("settings.json.before")
+   before = path.with_name("settings.json.before-synapt-removal")
    if not before.exists():
        shutil.copy2(path, before)
    settings = json.loads(path.read_text(encoding="utf-8"))
    ours = lambda hook: all(word in hook.get("command", "") for word in ("synap", " recall "))
-   for event, groups in list(settings.get("hooks", {}).items()):
-       for group in groups:
-           group["hooks"] = [hook for hook in group.get("hooks", []) if not ours(hook)]
-       settings["hooks"][event] = [group for group in groups if group["hooks"]]
-       if not settings["hooks"][event]:
-           del settings["hooks"][event]
+   kept = {}
+   for event, groups in settings.get("hooks", {}).items():
+       groups = [{**group, "hooks": [hook for hook in group.get("hooks", []) if not ours(hook)]} for group in groups]
+       groups = [group for group in groups if group.get("hooks")]
+       if groups:
+           kept.update({event: groups})
+   if "hooks" in settings:
+       settings.update(hooks=kept)
    path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
    PY
    ```
 
-3. **Take the server out** of your assistant. In Claude Code, run these in each project; one that finds nothing says so:
+3. **Take the server out** of your assistant. For Claude Code, run these in a terminal, in each project; one that finds
+   nothing says so:
 
    ```bash
    claude mcp remove synapt -s local
@@ -638,7 +643,10 @@ and copies of transcripts for good, so keep a copy first if you may want them ba
    claude plugin marketplace remove synapt-plugins
    ```
 
-   In Codex, delete the `[mcp_servers.synapt]` and `[mcp_servers.synapt.env]` parts of `~/.codex/config.toml`.
+   For Codex, delete the `[mcp_servers.synapt]` and `[mcp_servers.synapt.env]` parts of `~/.codex/config.toml`.
+
+   If you linked or copied a file from our plugin folders by hand, to `.codex/hooks.json` or `.claude/settings.json` in a
+   project, take that out too.
 
 4. **Find the data.** Each project has its own `.synapt` folder; the other two names are from older versions:
 
@@ -670,16 +678,20 @@ and copies of transcripts for good, so keep a copy first if you may want them ba
    rm -rf ~/.synapt ~/.synapse-recall
    ```
 
-6. **Remove the program**, the way you installed it: `uv tool uninstall synapt`, `pipx uninstall synapt` or
-   `pip uninstall synapt`.
+6. **Remove the program**, the way you installed it: `uv tool uninstall synapt`, `pipx uninstall synapt`,
+   `pip uninstall synapt` or `brew uninstall synapt`. A program file you downloaded from a release page: delete that
+   file.
 
 What these steps do not reach:
 
+- `~/.claude/settings.json.before-synapt-removal` from step 2, a full copy of your old settings: delete it once your
+  assistant works as you want
 - your assistant's own transcripts, in `~/.claude/projects` and `~/.codex/sessions`; recall only read them
 - a Hugging Face dataset, if you set up sync: delete it on their site
 - archives you made with `synapt recall export`, and your backups
 - a store kept elsewhere, through `SYNAPT_RECALL_ROOT` or a `.synapt` that is a link
 - models an extra downloaded, in `~/.cache/huggingface`, which other programs may use too
+- what `uv` and `pip` keep of packages they downloaded, in their own caches
 - pictures and files uploaded in the dashboard, in `synapt-uploads` in the system's temporary folder
 
 ## Product tiers
